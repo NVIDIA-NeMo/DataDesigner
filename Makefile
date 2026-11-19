@@ -118,11 +118,15 @@ help:
 	@echo "  bench-cli-startup-verbose - Benchmark CLI startup with import trace"
 	@echo ""
 	@echo "🚀 Publish:"
-	@echo "  publish VERSION=X.Y.Z                        - Publish all packages to PyPI"
-	@echo "  publish VERSION=X.Y.Z DRY_RUN=1              - Dry run (no tags or uploads)"
-	@echo "  publish VERSION=X.Y.Z TEST_PYPI=1            - Publish to TestPyPI"
-	@echo "  publish VERSION=X.Y.Z ALLOW_BRANCH=1         - Publish from non-main branch"
-	@echo "  publish VERSION=X.Y.Z FORCE_TAG=1            - Overwrite existing git tag"
+	@echo "  publish-prepare VERSION=X.Y.Z               - Test, tag locally, build and validate release artifacts"
+	@echo "  publish VERSION=X.Y.Z                        - Dispatch the approved GitHub + Kitmaker release"
+	@echo "  publish VERSION=X.Y.Z DRY_RUN=1              - Publish GitHub assets and validate only (no PyPI upload)"
+	@echo "  publish-portal VERSION=X.Y.Z [DRY_RUN=1]      - Advanced local Portal submission/recovery"
+	@echo "  publish-status RELEASE_UUID=<uuid>          - Inspect a Kitmaker release"
+	@echo "  release VERSION=X.Y.Z                       - Dispatch GitHub assets + Kitmaker validation"
+	@echo "  release VERSION=X.Y.Z PUBLISH=1             - Continue through protected PyPI publication"
+	@echo "  Local Portal commands require KITMAKER_API_TOKEN, KITMAKER_ARTIFACT_BASE_URL, and .kitmaker-projects.json."
+	@echo "  GitHub release commands use the configured approval environments and Vault credential."
 	@echo ""
 	@echo "📦 Per-Package Commands (use suffix: -config, -engine, -slurm, -interface):"
 	@echo "  test-<pkg>                - Run tests for a specific package"
@@ -775,35 +779,58 @@ bench-cli-startup-verbose:
 # PUBLISH
 # ==============================================================================
 
-# Build publish flags based on options
 PUBLISH_FLAGS :=
 ifdef DRY_RUN
 PUBLISH_FLAGS += --dry-run
 endif
-ifdef TEST_PYPI
-PUBLISH_FLAGS += --test-pypi
-endif
 ifdef ALLOW_BRANCH
 PUBLISH_FLAGS += --allow-branch
 endif
-ifdef FORCE_TAG
-PUBLISH_FLAGS += --force-tag
+ifdef PACKAGE
+PUBLISH_FLAGS += --package "$(PACKAGE)"
+endif
+ifdef ARTIFACT
+PUBLISH_FLAGS += --artifact "$(ARTIFACT)"
+endif
+ifdef KITMAKER_CONFIG
+PUBLISH_FLAGS += --config "$(KITMAKER_CONFIG)"
+endif
+ifdef KITMAKER_ARTIFACT_BASE_URL
+PUBLISH_FLAGS += --artifact-base-url "$(KITMAKER_ARTIFACT_BASE_URL)"
 endif
 
-publish:
+publish-portal publish-prepare:
 ifndef VERSION
-	$(error VERSION is required. Usage: make publish VERSION=0.3.9rc1 [DRY_RUN=1] [TEST_PYPI=1] [ALLOW_BRANCH=1] [FORCE_TAG=1])
+	$(error VERSION is required. Use make publish-prepare VERSION=X.Y.Z or make publish-portal VERSION=X.Y.Z)
 endif
 ifdef TEST_PYPI
-	@echo "🚀 Publishing version $(VERSION) to TestPyPI..."
-else
-ifdef DRY_RUN
-	@echo "🚀 Running publish dry-run for version $(VERSION)..."
-else
-	@echo "🚀 Publishing version $(VERSION) to PyPI..."
+	$(error TEST_PYPI is not supported by Kitmaker. Use DRY_RUN=1 for Portal validation)
 endif
+ifdef FORCE_TAG
+	$(error FORCE_TAG is no longer supported. Release tags must not be moved)
 endif
-	$(REPO_PATH)/scripts/publish.sh $(VERSION) $(PUBLISH_FLAGS)
+	@bash "$(REPO_PATH)/scripts/publish.sh" "$(VERSION)" $(if $(filter publish-prepare,$@),--prepare) $(PUBLISH_FLAGS)
+
+publish-status:
+ifndef RELEASE_UUID
+	$(error RELEASE_UUID is required. Usage: make publish-status RELEASE_UUID=<uuid>)
+endif
+	@bash "$(REPO_PATH)/scripts/publish.sh" --status "$(RELEASE_UUID)"
+
+release:
+ifndef VERSION
+	$(error VERSION is required. Usage: make release VERSION=X.Y.Z [PUBLISH=1])
+endif
+	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f publish="$(if $(filter 1,$(PUBLISH)),true,false)" -f validation_attempt="$(or $(VALIDATION_ATTEMPT),1)" $(if $(ARTIFACT),-f artifact="$(ARTIFACT)")
+
+publish:
+ifdef TEST_PYPI
+	$(error TEST_PYPI is not supported by Kitmaker. Use DRY_RUN=1 for Portal validation)
+endif
+ifdef FORCE_TAG
+	$(error FORCE_TAG is not supported. Release tags must not be moved)
+endif
+	@$(MAKE) --no-print-directory release VERSION="$(VERSION)" PUBLISH="$(if $(filter 1,$(DRY_RUN)),0,1)"
 
 # ==============================================================================
 # CLEANUP
@@ -853,7 +880,7 @@ clean-test-coverage:
         generate-colab-notebooks generate-fern-notebooks generate-fern-notebooks-with-outputs help \
         install install-dev install-dev-notebooks install-dev-recipes install-docs-deps install-graphify \
         lint lint-config lint-engine lint-fix lint-fix-config lint-fix-engine lint-fix-interface lint-fix-slurm lint-interface lint-slurm lock-graphify \
-        perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
+        perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish publish-portal publish-prepare publish-status release serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
         health-checks \
         test test-config test-config-isolated test-e2e test-engine test-engine-isolated \
         test-graphify test-interface test-interface-isolated test-isolated test-slurm test-slurm-wheel-install \

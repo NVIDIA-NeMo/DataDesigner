@@ -1,0 +1,116 @@
+name: Kitmaker publication
+
+# Configure these variables on the repository or the environments below:
+# KITMAKER_RUNNER: authorized NVIDIA runner label (default linux-amd64-cpu4).
+# The runner needs Python 3.11+, gh, curl, NVIDIA CA trust and access to Portal/Vault.
+# KITMAKER_CONFIG_JSON: owner_email and four project IDs (never the API token).
+# KITMAKER_VAULT_URL: HTTPS Vault address.
+# KITMAKER_VAULT_ROLE: JWT role bound to this repository, workflow and environment.
+# KITMAKER_VAULT_SECRET: full KV selector, e.g. secret/data/team/kitmaker token.
+# Optional KITMAKER_VAULT_CA_CERT: PEM CA chain trusted by Vault's TLS endpoint.
+# Optional KITMAKER_VAULT_NAMESPACE, KITMAKER_VAULT_AUTH_PATH (default jwt).
+# Optional KITMAKER_VAULT_STATE_SECRET: KV selector for a stable, high-entropy
+# secret encrypting recovery UUIDs. Defaults to the Portal token; retain its old
+# value here when rotating the token if previous releases still need recovery.
+# Store the verified shared Portal token in Vault under that selector.
+# kitmaker-publish MUST require release-team approval; release.yml checks this.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      artifact:
+        type: string
+        default: ""
+      publish:
+        required: true
+        type: boolean
+      check_access:
+        type: boolean
+        default: false
+      validation_attempt:
+        type: string
+        default: "1"
+      manifest_sha256:
+        type: string
+        default: ""
+
+permissions: {}
+
+jobs:
+  kitmaker:
+    runs-on: ${{ vars.KITMAKER_RUNNER || 'linux-amd64-cpu4' }}
+    environment: ${{ inputs.publish && 'kitmaker-publish' || 'kitmaker-validation' }}
+    timeout-minutes: 600
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - name: Check Vault configuration and write non-secret Portal configuration
+        env:
+          CONFIG_JSON: ${{ vars.KITMAKER_CONFIG_JSON }}
+          VAULT_URL: ${{ vars.KITMAKER_VAULT_URL }}
+          VAULT_ROLE: ${{ vars.KITMAKER_VAULT_ROLE }}
+          VAULT_SECRET: ${{ vars.KITMAKER_VAULT_SECRET }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          for name in ("CONFIG_JSON", "VAULT_URL", "VAULT_ROLE", "VAULT_SECRET"):
+              if not os.environ.get(name):
+                  raise SystemExit(f"Missing required Kitmaker configuration: {name}")
+          config = json.loads(os.environ["CONFIG_JSON"])
+          target = Path(os.environ["RUNNER_TEMP"]) / "kitmaker-projects.json"
+          target.write_text(json.dumps(config))
+          with Path(os.environ["GITHUB_ENV"]).open("a") as stream:
+              stream.write(f"KITMAKER_CONFIG={target}\n")
+          PY
+      - name: Retrieve shared Portal token from Vault using GitHub OIDC
+        id: vault
+        uses: hashicorp/vault-action@4c06c5ccf5c0761b6029f56cfb1dcf5565918a3b # v3.4.0
+        with:
+          url: ${{ vars.KITMAKER_VAULT_URL }}
+          method: jwt
+          role: ${{ vars.KITMAKER_VAULT_ROLE }}
+          path: ${{ vars.KITMAKER_VAULT_AUTH_PATH || 'jwt' }}
+          namespace: ${{ vars.KITMAKER_VAULT_NAMESPACE }}
+          caCertificate: ${{ vars.KITMAKER_VAULT_CA_CERT }}
+          exportEnv: false
+          secrets: |
+            ${{ vars.KITMAKER_VAULT_SECRET }} | KITMAKER_API_TOKEN ;
+            ${{ vars.KITMAKER_VAULT_STATE_SECRET && format('{0} | KITMAKER_STATE_SECRET', vars.KITMAKER_VAULT_STATE_SECRET) || '' }}
+      - name: Validate or publish the exact GitHub assets and resume saved UUIDs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KITMAKER_API_TOKEN: ${{ steps.vault.outputs.KITMAKER_API_TOKEN }}
+          KITMAKER_STATE_SECRET: ${{ steps.vault.outputs.KITMAKER_STATE_SECRET }}
+          VERSION: ${{ inputs.version }}
+          OPERATION: ${{ inputs.check_access && 'check-access' || inputs.publish && 'publish' || 'validate' }}
+          ARTIFACT: ${{ inputs.artifact }}
+          VALIDATION_ATTEMPT: ${{ inputs.validation_attempt }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          args=()
+          if [ -n "$ARTIFACT" ]; then args+=(--artifact "$ARTIFACT"); fi
+          if [ -n "$MANIFEST_SHA256" ]; then args+=(--manifest-sha256 "$MANIFEST_SHA256"); fi
+          uv run --script scripts/github_release.py "$OPERATION" "$VERSION" --validation-attempt "$VALIDATION_ATTEMPT" "${args[@]}"
+      - name: Remove temporary Portal configuration
+        if: always()
+        run: rm -f "$RUNNER_TEMP/kitmaker-projects.json"

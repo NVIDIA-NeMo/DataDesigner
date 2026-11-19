@@ -1,0 +1,209 @@
+name: Release Python packages
+
+# Setup before enabling:
+# - Environments release and kitmaker-publish: required GitHub TEAM reviewers,
+#   prevent self-review, disallow admin bypass, and restrict deployment refs.
+# - Protect v* tags against creation/update/deletion except by release owners.
+# - Repository variable KITMAKER_CONFIG_JSON: scripts/kitmaker-projects.example.json
+#   with the real owner email and all four positive project IDs.
+# - Vault variables and NVIDIA runner access: see kitmaker.yml.
+# - Keep GitHub releases mutable: receipts and notebook assets are appended later.
+# No external release or settings changes are made by installing this workflow.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag on main's history, for example v1.1.0rc1"
+        required: true
+        type: string
+      publish:
+        description: "Continue to the protected PyPI publication job after validation"
+        type: boolean
+        default: false
+      artifact:
+        description: "Recovery only: exact filename confirmed missing on BOTH indexes"
+        required: false
+        type: string
+      validation_attempt:
+        description: "Keep 1 to resume; increment only after a terminal Kitmaker validation failure"
+        type: string
+        default: "1"
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - name: Check tag ancestry and release-team approval configuration
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          case "$RELEASE_TAG" in v*) ;; *) echo "::error::Expected a v-prefixed release tag"; exit 1 ;; esac
+          uv run --script scripts/github_release.py resolve "${RELEASE_TAG#v}"
+
+  build:
+    needs: resolve
+    outputs:
+      manifest_sha256: ${{ steps.build.outputs.manifest_sha256 }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - name: Install locked test dependencies
+        run: uv sync --locked --all-packages --group dev
+      - name: Test and build all four wheels and source archives
+        id: build
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          python scripts/kitmaker_release.py "$VERSION" --prepare --allow-branch
+          uv run --script scripts/github_release.py check-artifacts "$VERSION"
+          echo "manifest_sha256=$(sha256sum "dist/kitmaker/$VERSION/kitmaker-manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-distributions
+          path: dist/kitmaker/${{ needs.resolve.outputs.version }}/
+          if-no-files-found: error
+          retention-days: 90
+
+  github-release:
+    needs: [resolve, build, access]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-distributions
+          path: dist/kitmaker/${{ needs.resolve.outputs.version }}/
+      - name: Publish approved assets with PyPI publication marked pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: uv run --script scripts/github_release.py stage "$VERSION" --manifest-sha256 "$MANIFEST_SHA256"
+
+  access:
+    needs: resolve
+    uses: ./.github/workflows/kitmaker.yml
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      publish: false
+      validation_attempt: ${{ inputs.validation_attempt || '1' }}
+      check_access: true
+
+  validate:
+    needs: [resolve, build, github-release]
+    uses: ./.github/workflows/kitmaker.yml
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      artifact: ${{ inputs.artifact || '' }}
+      publish: false
+      validation_attempt: ${{ inputs.validation_attempt || '1' }}
+      manifest_sha256: ${{ needs.build.outputs.manifest_sha256 }}
+
+  publish:
+    if: github.event_name == 'push' || inputs.publish
+    needs: [resolve, build, validate]
+    uses: ./.github/workflows/kitmaker.yml
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      artifact: ${{ inputs.artifact || '' }}
+      publish: true
+      validation_attempt: ${{ inputs.validation_attempt || '1' }}
+      manifest_sha256: ${{ needs.build.outputs.manifest_sha256 }}
+
+  complete:
+    needs: [resolve, build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - name: Verify both indexes and clean-install the slurm extra before promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: uv run --script scripts/github_release.py finish "$VERSION" --manifest-sha256 "$MANIFEST_SHA256"
+      - name: Dispatch follow-up automation for this exact release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          # GITHUB_TOKEN-created releases do not trigger release-event workflows.
+          # Explicit dispatch also keeps follow-up jobs behind PyPI verification.
+          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$ ]]; then
+            gh workflow run build-fern-docs.yml --repo "$GITHUB_REPOSITORY" --ref main \
+              -f release_tag="$RELEASE_TAG" -f source_ref="$RELEASE_TAG"
+          fi
+          gh workflow run pack-tutorials.yml --repo "$GITHUB_REPOSITORY" --ref main -f release_tag="$RELEASE_TAG"
+          gh workflow run health-checks.yml --repo "$GITHUB_REPOSITORY" --ref main -f release_tag="$RELEASE_TAG"

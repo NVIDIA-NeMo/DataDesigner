@@ -4,9 +4,12 @@ on:
   schedule:
     # Every Monday at 08:00 UTC
     - cron: "0 8 * * 1"
-  release:
-    types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Verified release tag to check; defaults to workflow ref"
+        required: false
+        type: string
 
 permissions: {}
 
@@ -18,6 +21,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Install uv
         uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3

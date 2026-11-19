@@ -1,0 +1,466 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+
+"""Prepare DataDesigner artifacts and release the same files through Kitmaker Portal."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import time
+from collections.abc import Callable
+from email.parser import BytesParser
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote, unquote, urlsplit
+from uuid import UUID
+from zipfile import BadZipFile, ZipFile
+
+ROOT = Path(__file__).resolve().parents[1]
+API = "https://kitmaker-portal.nvidia.com/api/v0"
+PROJECTS = ("data-designer-config", "data-designer-engine", "data-designer-slurm", "data-designer")
+
+
+class ReleaseError(Exception):
+    """An actionable preparation, validation, or Portal error."""
+
+
+def run(command: list[str], root: Path = ROOT) -> str:
+    """Run a local preparation command and return its output."""
+    return subprocess.check_output(command, cwd=root, text=True).strip()
+
+
+def artifact_metadata(path: Path) -> tuple[str, str]:
+    """Read a wheel or sdist's declared distribution name and version."""
+    if path.name.endswith(".whl"):
+        with ZipFile(path) as archive:
+            members = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
+            if len(members) != 1:
+                raise ReleaseError(f"Expected one METADATA file in {path.name}")
+            raw = archive.read(members[0])
+    else:
+        with tarfile.open(path) as archive:
+            members = [
+                member for member in archive if member.name.count("/") == 1 and member.name.endswith("/PKG-INFO")
+            ]
+            if len(members) != 1 or (stream := archive.extractfile(members[0])) is None:
+                raise ReleaseError(f"Expected one top-level PKG-INFO in {path.name}")
+            raw = stream.read()
+    metadata = BytesParser().parsebytes(raw)
+    name = re.sub(r"[-_.]+", "-", metadata.get("Name", "")).lower()
+    return name, metadata.get("Version", "")
+
+
+def save_json(path: Path, data: dict[str, Any]) -> None:
+    """Persist release evidence atomically."""
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def prepare(version: str, directory: Path, *, allow_branch: bool, root: Path = ROOT) -> None:
+    """Test and build a clean revision, retaining artifacts and checksums for staging."""
+    if (directory / "manifest.json").exists():
+        raise ReleaseError(f"Already prepared: {directory}. Reuse those files; do not rebuild a staged release.")
+    if run(["git", "status", "--porcelain"], root):
+        raise ReleaseError("Commit or stash working-directory changes before preparing a release.")
+    if not allow_branch and run(["git", "branch", "--show-current"], root) != "main":
+        raise ReleaseError("Prepare on main, or pass --allow-branch for validation of a release branch.")
+    commit = run(["git", "rev-parse", "HEAD"], root)
+    tag = f"v{version}"
+    existing = run(["git", "tag", "--list", tag], root)
+    if existing and run(["git", "rev-parse", f"{tag}^{{commit}}"], root) != commit:
+        raise ReleaseError(f"{tag} points at another commit. Release tags must not be moved.")
+    subprocess.run(["make", "test"], cwd=root, check=True)
+    if run(["git", "status", "--porcelain"], root) or run(["git", "rev-parse", "HEAD"], root) != commit:
+        raise ReleaseError("Source revision changed during tests. Restore a clean checkout and prepare again.")
+    if not existing:
+        run(["git", "tag", tag], root)
+    directory.mkdir(parents=True, exist_ok=True)
+    for project in PROJECTS:
+        subprocess.run(
+            ["uv", "build", "--out-dir", str(directory), str(root / "packages" / project)], cwd=root, check=True
+        )
+    artifacts = []
+    for project in PROJECTS:
+        prefix = project.replace("-", "_")
+        for filename in (f"{prefix}-{version}-py3-none-any.whl", f"{prefix}-{version}.tar.gz"):
+            path = directory / filename
+            if not path.is_file() or artifact_metadata(path) != (project, version):
+                raise ReleaseError(f"Missing artifact or incorrect metadata: {filename}")
+            artifacts.append(
+                {"project": project, "filename": filename, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            )
+    subprocess.run(
+        [
+            "uv",
+            "run",
+            "--with",
+            "twine",
+            "python",
+            "-m",
+            "twine",
+            "check",
+            *[str(directory / a["filename"]) for a in artifacts],
+        ],
+        cwd=root,
+        check=True,
+    )
+    save_json(directory / "manifest.json", {"version": version, "commit": commit, "artifacts": artifacts})
+    print(f"Prepared {len(artifacts)} artifacts in {directory}")
+    print("Install/test these exact wheels and rebuild the sdists before release approval.")
+    print("Upload only the .whl and .tar.gz files to an immutable Artifactory path or public GitHub release.")
+    print(f"Local tag {tag} has not been pushed. Keep manifest.json and Portal receipts locally.")
+
+
+def staged_url(base_url: str, filename: str) -> str:
+    """Require the direct artifact sources supported by Kitmaker."""
+    url = f"{base_url.rstrip('/')}/{quote(filename)}"
+    parts = urlsplit(url)
+    github = parts.hostname == "github.com" and re.fullmatch(r"/[^/]+/[^/]+/releases/download/[^/]+/[^/]+", parts.path)
+    if (
+        parts.scheme != "https"
+        or not parts.hostname
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+        or (not github and "/artifactory/" not in parts.path)
+        or unquote(parts.path.rsplit("/", 1)[-1]) != filename
+    ):
+        raise ReleaseError(
+            "Use an HTTPS Artifactory /artifactory/ path or a public GitHub releases/download/<tag> path."
+        )
+    return url
+
+
+def api_request(path: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Call Portal without exposing credentials in process arguments or release records."""
+    if not token or any(character in token for character in '\r\n"\\'):
+        raise ReleaseError("Set KITMAKER_API_TOKEN to the service-account token retrieved from Vault.")
+    if path.startswith("status/") and os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::add-mask::{path.rsplit('/', 1)[-1]}", flush=True)
+    command = ["curl", "--fail-with-body", "--silent", "--show-error", "--max-time", "60", "--header", "@-"]
+    if payload is not None:
+        command += ["--request", "POST", "--data-binary", json.dumps(payload)]
+    result = subprocess.run(
+        [*command, f"{API}/{path}"],
+        input=f"Authorization: Bearer {token}\nContent-Type: application/json\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = result.stdout.replace(token, "<redacted>")
+    if result.returncode:
+        details = result.stderr if os.environ.get("GITHUB_ACTIONS") == "true" else result.stderr + output
+        raise ReleaseError(f"Portal request failed: {details.replace(token, '<redacted>')}")
+    response = json.loads(output)
+    if path == "projects" and isinstance(response, list):
+        return {"projects": response}
+    if not isinstance(response, dict):
+        raise ReleaseError("Portal returned an unexpected response; inspect the release in Portal before retrying.")
+    return response
+
+
+def verify_staged_artifact(url: str, sha256: str) -> None:
+    """Compare the staged bytes, optionally using a separate Artifactory read token."""
+    command = [
+        "curl",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--max-time",
+        "120",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+    ]
+    options: dict[str, Any] = {"capture_output": True, "check": False}
+    artifact_token = os.environ.get("ARTIFACTORY_TOKEN", "")
+    if artifact_token and "/artifactory/" in urlsplit(url).path:
+        if any(character in artifact_token for character in "\r\n"):
+            raise ReleaseError("ARTIFACTORY_TOKEN contains an invalid newline.")
+        command += ["--header", "@-"]
+        options["input"] = f"Authorization: Bearer {artifact_token}\n".encode()
+    downloaded = subprocess.run([*command, url], **options)
+    if downloaded.returncode or hashlib.sha256(downloaded.stdout).hexdigest() != sha256:
+        raise ReleaseError(f"Staged file is inaccessible or its SHA-256 differs: {url}")
+
+
+def wait_for_release(
+    uuid: str, token: str, receipt_path: Path, receipt: dict[str, Any], timeout: float, interval: float
+) -> None:
+    """Poll a saved UUID without resubmitting, including across unknown intermediate states."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = api_request(f"status/{uuid}", token)
+        receipt["response"] = response
+        portal_status = response.get("status", "unknown")
+        jobs = response.get("jobs", [])
+        successful = (
+            portal_status == "completed"
+            and len(jobs) == len(receipt["identity"]["artifacts"])
+            and all(job.get("status") in {"completed", "success"} for job in jobs)
+        )
+        failed = portal_status == "failed" or any(
+            job.get("status") in {"failed", "canceled", "cancelled"} for job in jobs
+        )
+        receipt["status"] = (
+            "failed"
+            if failed
+            else "completed"
+            if successful
+            else "verifying"
+            if portal_status == "completed"
+            else portal_status
+        )
+        save_json(receipt_path, receipt)
+        print(
+            f"{uuid}: {receipt['status']} ({', '.join(str(job.get('status', 'unknown')) for job in jobs)})", flush=True
+        )
+        if failed:
+            raise ReleaseError(
+                f"Release failed; inspect {receipt_path} and BOTH indexes. Retry only genuinely missing files "
+                "using --artifact after a new dry run. Never replay the full batch or repair with Twine."
+            )
+        if successful:
+            return
+        time.sleep(min(interval, max(0, deadline - time.monotonic())))
+    raise ReleaseError(f"Polling timed out; remote work may continue. Rerun the same command to resume {uuid}.")
+
+
+def release(
+    version: str,
+    directory: Path,
+    config: dict[str, Any],
+    base_url: str,
+    token: str,
+    *,
+    upload: bool,
+    project: str | None = None,
+    filename: str | None = None,
+    timeout: float = 7200,
+    interval: float = 15,
+    checkpoint: Callable[[Path, dict[str, Any]], None] | None = None,
+    restore: Callable[[Path, dict[str, Any]], dict[str, Any] | None] | None = None,
+) -> None:
+    """Validate or publish prepared artifacts, resuming existing UUIDs instead of repeating POSTs."""
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    if manifest["version"] != version:
+        raise ReleaseError("Prepared version differs from the requested version.")
+    owner = config.get("owner_email", "")
+    if not isinstance(owner, str) or not re.fullmatch(r"[^\s@]+@nvidia\.com", owner):
+        raise ReleaseError("owner_email must be the human Portal project owner's NVIDIA email.")
+    artifacts = manifest["artifacts"]
+    expected = {
+        (p, f"{p.replace('-', '_')}-{version}{suffix}") for p in PROJECTS for suffix in ("-py3-none-any.whl", ".tar.gz")
+    }
+    if len(artifacts) != len(expected) or {(a["project"], a["filename"]) for a in artifacts} != expected:
+        raise ReleaseError("The manifest must contain one wheel and one sdist for each of the four projects.")
+    selected = [
+        a for a in artifacts if (not project or a["project"] == project) and (not filename or a["filename"] == filename)
+    ]
+    if not selected:
+        raise ReleaseError("No prepared artifacts match the selected project/filename.")
+    requests = []
+    for name in PROJECTS:
+        entries = [a for a in selected if a["project"] == name]
+        if not entries:
+            continue
+        project_id = config.get("projects", {}).get(name)
+        if type(project_id) is not int or project_id <= 0:
+            raise ReleaseError(f"Set a positive numeric Portal project ID for {name} in the config.")
+        payload = {"project_name": name, "payload": []}
+        for artifact in entries:
+            path = directory / artifact["filename"]
+            if hashlib.sha256(path.read_bytes()).hexdigest() != artifact["sha256"]:
+                raise ReleaseError(f"Prepared artifact changed: {path}. Do not replace staged artifacts.")
+            url = staged_url(base_url, artifact["filename"])
+            verify_staged_artifact(url, artifact["sha256"])
+            payload["payload"].append(
+                {
+                    "pic": owner,
+                    "job_type": "wheel-release-job",
+                    "url": url,
+                    "upload": upload,
+                    "mirroring_strategy": "upload-both",
+                }
+            )
+        identity = {"project_id": project_id, "payload": payload, "artifacts": entries}
+        suffix = f"-{hashlib.sha256(filename.encode()).hexdigest()[:12]}" if filename else ""
+        dry_path = directory / f"{name}{suffix}-dry-run.json"
+        publish_path = directory / f"{name}{suffix}-publish.json"
+        if upload:
+            dry = json.loads(dry_path.read_text(encoding="utf-8")) if dry_path.exists() else {}
+            dry_identity = json.loads(json.dumps(identity))
+            for item in dry_identity["payload"]["payload"]:
+                item["upload"] = False
+            if dry.get("status") != "completed" or dry.get("identity") != dry_identity:
+                raise ReleaseError(f"Run --dry-run for these exact files, URLs and config first: {name}")
+        requests.append((project_id, identity, publish_path if upload else dry_path))
+    for project_id, identity, path in requests:
+        if restore is not None:
+            restored = restore(path, identity)
+            if restored is not None:
+                save_json(path, restored)
+        if path.exists():
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            if (
+                not upload
+                and receipt.get("release_uuid")
+                and receipt.get("status") in {"failed", "completed"}
+                and (receipt.get("identity") != identity or receipt.get("status") == "failed")
+            ):
+                path.replace(path.with_name(f"{path.stem}-{receipt['release_uuid']}.json"))
+        if path.exists():
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            if receipt.get("identity") != identity:
+                raise ReleaseError(
+                    f"Request changed since {path} was created. Restore the original files, URLs and config."
+                )
+            uuid = receipt.get("release_uuid")
+            if not uuid:
+                raise ReleaseError(f"Submission outcome unknown: {path}. Check Portal before any new submission.")
+            if receipt.get("status") == "failed":
+                raise ReleaseError(
+                    f"Prior release failed: {path}. Check both indexes and use --artifact for missing files only."
+                )
+            if receipt.get("status") == "completed":
+                print(f"Already completed: {path.name} ({uuid})")
+                continue
+        else:
+            receipt = {"identity": identity, "status": "submitting"}
+            # An exclusive record prevents an interrupted POST from being blindly replayed.
+            with path.open("x", encoding="utf-8") as stream:
+                json.dump(receipt, stream, indent=2)
+            if checkpoint is not None:
+                checkpoint(path, receipt)
+            response = api_request(f"projects/{project_id}/releases", token, identity["payload"])
+            uuid = str(UUID(response["release_uuid"]))
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::add-mask::{uuid}", flush=True)
+            receipt.update(release_uuid=uuid, status="pending", submission=response)
+            save_json(path, receipt)
+            if checkpoint is not None:
+                checkpoint(path, receipt)
+            print(f"Saved release UUID {uuid} to {path}", flush=True)
+        wait_for_release(uuid, token, path, receipt, timeout, interval)
+    if upload:
+        print(
+            f"Portal completed. Verify exact files on PyPI AND pypi.nvidia.com, then clean-install data-designer[slurm]=={version}."
+        )
+        if checkpoint is None:
+            print(f"After live validation, push v{version} and create the GitHub release as usual.")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Expose preparation, Portal dry runs, publication and read-only status checks."""
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=(
+            "Prepare -> stage artifacts -> --dry-run -> publish. Publication never rebuilds or pushes tags. "
+            "Use ARTIFACTORY_TOKEN for staging paths that require a separate read credential."
+        ),
+    )
+    parser.add_argument("version", nargs="?", help="Release version, e.g. 1.0.1 or 1.1.0rc1")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
+        "--prepare", action="store_true", help="Run tests, create/reuse a local tag, build and validate all eight files"
+    )
+    modes.add_argument("--dry-run", action="store_true", help="Run and wait for Portal checks without publishing")
+    modes.add_argument("--status", metavar="UUID", help="Print the current status of an existing release UUID")
+    parser.add_argument("--allow-branch", action="store_true", help="Allow preparation outside main")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path(os.environ.get("KITMAKER_CONFIG", ROOT / ".kitmaker-projects.json")),
+        help="Project IDs and human owner; copy scripts/kitmaker-projects.example.json",
+    )
+    parser.add_argument(
+        "--artifact-base-url",
+        default=os.environ.get("KITMAKER_ARTIFACT_BASE_URL", ""),
+        help="Immutable staging directory URL (also KITMAKER_ARTIFACT_BASE_URL)",
+    )
+    parser.add_argument(
+        "--output-dir", type=Path, help="Prepared artifact/receipt directory; default dist/kitmaker/<version>"
+    )
+    parser.add_argument("--package", choices=PROJECTS, help="Operate on only this project's artifacts")
+    parser.add_argument(
+        "--artifact", help="Recovery: operate on only this exact missing filename, after inspecting both indexes"
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=7200,
+        help="Polling deadline per project in seconds (remote work is not cancelled)",
+    )
+    parser.add_argument("--poll-interval", type=float, default=15, help="Seconds between status checks")
+    args = parser.parse_args(argv)
+    try:
+        token = os.environ.get("KITMAKER_API_TOKEN", "")
+        if args.status:
+            uuid = str(UUID(args.status))
+            print(json.dumps(api_request(f"status/{uuid}", token), indent=2))
+            return 0
+        if not args.version or not re.fullmatch(r"\d+\.\d+\.\d+(?:(?:a|b|rc|\.post|\.dev)\d+)?", args.version):
+            raise ReleaseError(
+                "Supply a public PEP 440 version such as 1.0.1 or 1.1.0rc1 (without a v prefix or local suffix)."
+            )
+        if not all(math.isfinite(value) and value > 0 for value in (args.timeout, args.poll_interval)):
+            raise ReleaseError("--timeout and --poll-interval must be positive finite numbers.")
+        directory = (args.output_dir or ROOT / "dist" / "kitmaker" / args.version).resolve()
+        if args.prepare:
+            prepare(args.version, directory, allow_branch=args.allow_branch)
+        else:
+            if not token:
+                raise ReleaseError("Set KITMAKER_API_TOKEN to the service-account token retrieved from Vault.")
+            if not args.artifact_base_url:
+                raise ReleaseError(
+                    "Set KITMAKER_ARTIFACT_BASE_URL or --artifact-base-url to the uploaded release directory."
+                )
+            config = json.loads(args.config.read_text(encoding="utf-8"))
+            release(
+                args.version,
+                directory,
+                config,
+                args.artifact_base_url,
+                token,
+                upload=not args.dry_run,
+                project=args.package,
+                filename=args.artifact,
+                timeout=args.timeout,
+                interval=args.poll_interval,
+            )
+    except (
+        ReleaseError,
+        OSError,
+        ValueError,
+        KeyError,
+        BadZipFile,
+        subprocess.CalledProcessError,
+        tarfile.TarError,
+    ) as exc:
+        print(
+            f"Release error: {str(exc).replace(os.environ.get('KITMAKER_API_TOKEN') or chr(0), '<redacted>')}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

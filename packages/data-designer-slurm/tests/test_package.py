@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import runpy
 from pathlib import Path
 
 import data_designer
@@ -24,9 +25,9 @@ def test_slurm_license_matches_repository() -> None:
 
 
 def test_slurm_is_published_before_base_extra() -> None:
-    publish_script = (REPO_ROOT / "scripts" / "publish.sh").read_text()
+    projects = runpy.run_path(str(REPO_ROOT / "scripts" / "kitmaker_release.py"))["PROJECTS"]
 
-    assert publish_script.index('"packages/data-designer-slurm"') < publish_script.index('"packages/data-designer"')
+    assert projects.index("data-designer-slurm") < projects.index("data-designer")
 
 
 def test_slurm_registers_lazy_cli_extension() -> None:

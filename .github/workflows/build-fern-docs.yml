@@ -15,9 +15,6 @@ on:
         description: "Source ref for release docs. Defaults to release_tag when set, otherwise the workflow ref."
         type: string
         required: false
-  release:
-    types:
-      - published
 
 permissions: {}
 
