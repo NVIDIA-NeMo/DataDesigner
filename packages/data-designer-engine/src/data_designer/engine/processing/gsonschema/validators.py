@@ -222,23 +222,42 @@ def _resolve_local_ref(schema_part: Any, defs: dict) -> dict:
     return schema_part
 
 
-def _object_schema(schema_part: Any, defs: dict) -> dict:
-    """Return the object schema for a nested value, looking through `$ref` and `anyOf` (e.g. `Model | None`)."""
+def _alternatives(schema_part: Any, defs: dict) -> list[dict]:
+    """Return the schema and, for unions (`anyOf`/`oneOf`), each alternative, with local `$ref`s resolved."""
     resolved = _resolve_local_ref(schema_part, defs)
-    if "properties" in resolved:
-        return resolved
-    for alternative in resolved.get("anyOf", []):
-        candidate = _resolve_local_ref(alternative, defs)
-        if "properties" in candidate:
-            return candidate
-    return resolved
+    alternatives = [resolved]
+    for key in ("anyOf", "oneOf"):
+        alternatives += [_resolve_local_ref(alternative, defs) for alternative in resolved.get(key, [])]
+    return alternatives
+
+
+def _object_schema(schema_part: Any, defs: dict, value: dict) -> dict:
+    """Return the object schema that fits a nested dict, e.g. the model in `Model | None` or in `A | B`."""
+    candidates = [alternative for alternative in _alternatives(schema_part, defs) if "properties" in alternative]
+    if not candidates:
+        return {}
+
+    def fit(candidate: dict) -> tuple[bool, int]:
+        properties = candidate["properties"]
+        exact = set(candidate.get("required", [])) <= value.keys() <= properties.keys()
+        return exact, len(value.keys() & properties.keys())
+
+    return max(candidates, key=fit)
+
+
+def _array_item_schema(schema_part: Any, defs: dict) -> dict:
+    """Return the item schema of a list field, e.g. of `list[Model] | None`."""
+    for alternative in _alternatives(schema_part, defs):
+        if "items" in alternative:
+            return alternative["items"]
+    return {}
 
 
 def _normalize_decimal_fields(obj: DataObjectT, obj_schema: JSONSchemaT, defs: dict) -> DataObjectT:
     if not isinstance(obj, dict):
         return obj
 
-    props = _object_schema(obj_schema, defs).get("properties", {})
+    props = _object_schema(obj_schema, defs, obj).get("properties", {})
 
     for key, value in obj.items():
         field_schema = _resolve_local_ref(props.get(key, {}), defs)
@@ -246,7 +265,7 @@ def _normalize_decimal_fields(obj: DataObjectT, obj_schema: JSONSchemaT, defs: d
         if isinstance(value, dict):
             obj[key] = _normalize_decimal_fields(value, field_schema, defs)
         elif isinstance(value, list):
-            item_schema = _object_schema(field_schema, defs).get("items", {})
+            item_schema = _array_item_schema(field_schema, defs)
             obj[key] = [_normalize_decimal_fields(v, item_schema, defs) if isinstance(v, dict) else v for v in value]
         elif isinstance(value, (int, float, str)) and not isinstance(value, bool):
             is_decimal, decimal_places = _get_decimal_info_from_anyof(field_schema)

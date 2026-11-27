@@ -500,3 +500,39 @@ def test_normalize_decimal_fields_uses_the_nested_schema() -> None:
     result = validate({"code": 1.25, "inner": {"code": "2.25"}}, Outer.model_json_schema())
 
     assert result == {"code": 1.3, "inner": {"code": "2.25"}}
+
+
+def test_normalize_decimal_fields_picks_the_matching_union_model() -> None:
+    """In a union of models, each value is normalized with the model it matches, not the first one."""
+
+    class Note(BaseModel):
+        text: str
+        price: str
+
+    class Charge(BaseModel):
+        amount: Decimal = Field(decimal_places=2)
+        price: Decimal = Field(decimal_places=1)
+
+    class Entry(BaseModel):
+        entry: Note | Charge
+
+    schema = Entry.model_json_schema()
+
+    note = validate({"entry": {"text": "memo", "price": "2.25"}}, schema)
+    charge = validate({"entry": {"amount": "3.25", "price": 1.25}}, schema)
+
+    assert note == {"entry": {"text": "memo", "price": "2.25"}}
+    assert charge == {"entry": {"amount": 3.25, "price": 1.3}}
+
+
+def test_normalize_decimal_fields_in_optional_list() -> None:
+    """Items of an optional list of models (`list[Model] | None`) are normalized too."""
+
+    class Cart(BaseModel):
+        items: list[_LineItem] | None = None
+
+    result = validate(
+        {"items": [{"name": "ink", "price": 7.257}, {"name": "pad", "price": "2.50"}]}, Cart.model_json_schema()
+    )
+
+    assert result == {"items": [{"name": "ink", "price": 7.26}, {"name": "pad", "price": 2.5}]}
