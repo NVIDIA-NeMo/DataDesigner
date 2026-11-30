@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "release_tag": "v1.1.0",
-  "asset": "fern-notebooks-46494370811-1-source-fallback.tar.gz",
-  "sha256": "c7ba7c921751ea7e80fcb14bfa809ab169718d767da6785cf5c0017f61ad46d6",
-  "mode": "source-fallback",
+  "asset": "fern-notebooks-46494370811-1-executed.tar.gz",
+  "sha256": "999f6d48fef5eea0541c87bfb47f29ef942f98460ee89d8b8e306088cf5c36f4",
+  "mode": "executed",
   "run_id": "46494370811",
   "run_attempt": "1"
 }
