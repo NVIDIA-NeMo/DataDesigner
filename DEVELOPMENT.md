@@ -281,7 +281,7 @@ a finding; a clean scan alone does not establish that every known security issue
 
 #### CA trust remediation exception
 
-For the eMudhra CA compromise, require `certifi>=2026.10.19` in the published
+For the eMudhra CA compromise, require `certifi>=2026.10.23` in the published
 `data-designer-config` dependencies. This exception ensures that normal package
 installs and upgrades enforce the patched CA bundle for config-only users and
 for users of the engine and interface, which depend on config. This minimum lives in the published
