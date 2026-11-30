@@ -23,6 +23,7 @@ from data_designer.engine.column_generators.utils.prompt_renderer import (
     RecordBasedPromptRenderer,
     create_response_recipe,
 )
+from data_designer.engine.processing.utils import deserialize_json_values
 from data_designer.engine.utils.token_counting import count_text_tokens
 
 if TYPE_CHECKING:
@@ -111,6 +112,7 @@ def calculate_input_token_stats(
             jinja_rendering_engine=jinja_rendering_engine,
         )
         for record in df.sample(num_samples, random_state=RANDOM_SEED).to_dict(orient="records"):
+            record = deserialize_json_values(record)
             system_prompt = renderer.render(
                 prompt_template=column_config.system_prompt, record=record, prompt_type=PromptType.SYSTEM_PROMPT
             )
@@ -220,13 +222,21 @@ def ensure_hashable(x: Any) -> str:
 
     if isinstance(x, dict):
         # Sort by keys and convert key-value pairs to tuples
-        return str(sorted([(str(k), ensure_hashable(v)) for k, v in x.items()]))
+        return str(_sort_mixed_types([(str(k), ensure_hashable(v)) for k, v in x.items()]))
 
     if isinstance(x, (list, tuple, set, lazy.np.ndarray)):
         # Recursively make all elements hashable
-        return str(sorted([ensure_hashable(e) for e in x]))
+        return str(_sort_mixed_types([ensure_hashable(e) for e in x]))
 
     return str(x)
+
+
+def _sort_mixed_types(values: list[Any]) -> list[Any]:
+    """Sort values that may mix types, such as strings and `None`, which cannot be compared directly."""
+    try:
+        return sorted(values)
+    except TypeError:
+        return sorted(values, key=lambda value: (type(value).__name__, str(value)))
 
 
 def ensure_boolean(v: bool | str | int | None) -> bool:

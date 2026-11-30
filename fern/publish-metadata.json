@@ -1,11 +1,12 @@
 {
   "schema_version": 1,
   "kind": "fern-docs-website",
-  "action": "devnotes-patch",
+  "action": "release-snapshot",
   "source": {
     "repository": "NVIDIA-NeMo/DataDesigner",
-    "ref": "refs/heads/main",
-    "sha": "0b634a4f0bdf16464345424d7d98c3c1fee69fbb"
+    "ref": "v1.1.0",
+    "sha": "e0c89aec9d5c0286b1a71828c4e2723e570c47c3"
   },
+  "release_tag": "v1.1.0",
   "published_branch": "docs-website"
 }

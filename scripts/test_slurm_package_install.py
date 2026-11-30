@@ -270,6 +270,10 @@ assert help_result.exit_code == 0, help_result.output
 assert ("slurm" in help_result.output) is {slurm!r}
 assert "data_designer.slurm" not in sys.modules
 assert "packaging.requirements" not in sys.modules
+
+for args in (["plugin", "installed"], ["create", "--help"], ["preview", "--help"]):
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, (args, result.output, repr(result.exception))
 """
     if slurm:
         image_fixture = json.loads(
@@ -452,7 +456,7 @@ def main() -> None:
         assert str(base_leaf_requirement.specifier) == f"=={version}"
         assert str(leaf_base_requirement.specifier) == f"=={version}"
         assert leaf_packaging_requirement.specifier == Requirement("packaging>=25,<27").specifier
-        assert leaf_pip_requirement.specifier == Requirement("pip>=25,<27").specifier
+        assert leaf_pip_requirement.specifier == Requirement("pip>=26.3,<27").specifier
         assert leaf_pydantic_requirement.specifier == Requirement("pydantic>=2.12,<3").specifier
         assert leaf_pyyaml_requirement.specifier == Requirement("pyyaml>=6.0.1,<7").specifier
         assert leaf_aiohttp_requirement.specifier == Requirement("aiohttp>=3.14.3,<4").specifier
