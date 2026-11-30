@@ -202,9 +202,15 @@ On one node, TP4 stayed between 4.45 and 4.52 records/s as concurrency rose from
 
 Doubling TP8 concurrency from 2,048 to 4,096 reduced throughput on both layouts. On one node it fell 1.3%. On two nodes it fell 5.5%, from the sweep’s highest rate of 14.76 records/s to 13.94.
 
-Startup explains the cost gap between the two-node TP4 runs at 2,048 and 4,096. During generation, both kept the GPUs about 75% busy and used 0.53 GPU-hours per 1,000 records. The 2,048 run spent five extra minutes before generation started, bringing its total cost to 0.915 GPU-hours per 1,000 records versus 0.753 at 4,096.
+On two nodes with TP4, the GPUs averaged 75.9% busy at concurrency 2,048 and 75.3% at 4,096 over the full client run. Both runs used about 0.53 GPU-hours per 1,000 records during that interval. The 2,048 run spent five extra minutes before generation started, bringing its total cost to 0.915 GPU-hours per 1,000 records versus 0.753 at 4,096.
 
 **For this pipeline, TP8 with a client concurrency of 2,048 seems to be the best overall configuration we tested on both one and two nodes.**
+
+The graph below shows GPU utilization over time for the **one-node TP8 run at concurrency 2,048**.
+
+![GPU utilization over time on one TP8 node at concurrency 2,048. Activity rises to nearly 100% after the first minute and falls late in the run.](/assets/make-every-gpu-hour-count/tp8-gpu-utilization.png)
+
+*The eight H100s averaged 86.8% busy across the full client run, including the quieter first minute, and 97.4% during the middle 60%.*
 
 **1 node · TP4 · 2 replicas**
 
