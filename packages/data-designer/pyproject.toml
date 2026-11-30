@@ -43,7 +43,7 @@ dependencies = [
     "data-designer-config=={{ version }}",
     "data-designer-engine=={{ version }}",
     "click>=8.2.1,<9",
-    "huggingface-hub>=1.0.1,<3",
+    "huggingface-hub>=1.0.1,<2",
     "opentelemetry-api>=1.45.2,<1.46",
     "opentelemetry-exporter-prometheus>=0.66b1,<0.67",
     "opentelemetry-sdk>=1.45.2,<1.46",
