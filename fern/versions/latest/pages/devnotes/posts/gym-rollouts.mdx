@@ -67,7 +67,7 @@ The recipe runs five columns in one Data Designer call. Every row records its qu
 
 We start with one function, `dedupe(rows)`. It returns one record per `order_id`, keeping the newest `updated_at`. Distinct IDs stay in the order they first appeared. When dates tie, the first record wins.
 
-The seed rows tell Kimi which defect to inject and which implementation style to try. We used four prompts for each of three defects: always keep the first record, always keep the last record, or keep the last record when dates tie. A Data Designer LLM text column writes the result to `starter_code`. The CSV inputs and expected outputs come from fixtures we wrote.
+The seed rows tell Kimi which defect to inject and which implementation style to try. We used four prompts for each of three defects: always keep the first record, always keep the last record, or keep the last record when dates tie. For each seed row, Data Designer fills in the prompt with the row's `defect` and `style`, sends it to Kimi K3.1 Pro, and stores the returned Python in the `starter_code` column. The CSV inputs and expected outputs come from fixtures we wrote.
 
 Here's the public input for `ties_keep_last-01`, a row generated from the one-pass loop prompt. The row order matters.
 
@@ -77,7 +77,7 @@ Here's the public input for `ties_keep_last-01`, a row generated from the one-pa
 | A01 | 2026-10-02 | packed |
 | Z01 | 2026-10-03 | shipped |
 
-Kimi generated this condition:
+For `ties_keep_last-01`, the `starter_code` column contains the following condition.
 
 ```python
 elif row["updated_at"] >= latest[order_id]["updated_at"]:
