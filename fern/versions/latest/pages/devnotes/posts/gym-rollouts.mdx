@@ -159,7 +159,7 @@ builder.add_column(dd.ExpressionColumnConfig(
 dataset = designer.create(builder, num_records=len(cases)).load_dataset()
 ```
 
-### Worked example
+### One repair row
 
 For `ties_keep_last-01`, the recipe's `/repair` route stages `clean.py`, `orders.csv`, and `public_test.py` from `tasks/ties_keep_last-01/` and exports Pi's edited file to `episodes/ties_keep_last-01/clean.py`. The recipe's `/verify` route tests that file. It passed the public test and all five held-out cases, so Data Designer accepted the row.
 
@@ -367,7 +367,7 @@ For a larger run, [`data-designer-slurm`](/slurm/overview) can launch Data Desig
 
 ## Try it yourself
 
-Inspect the [worked example](#worked-example) to see the public mismatch, tool calls, and verifier result. To run the prototype, follow the [Python repair rollout recipe](/recipes/code-generation/gym-python-repair). It includes a three-task smoke test and pins Data Designer, the Gym and plugin revisions, and Pi.
+Inspect [one repair row](#one-repair-row) to see the public mismatch, tool calls, and verifier result. To run the prototype, follow the [Python repair rollout recipe](/recipes/code-generation/gym-python-repair). It includes a three-task smoke test and pins Data Designer, the Gym and plugin revisions, and Pi.
 
 The recipe uses OpenRouter for [Kimi K3.1 Pro](https://openrouter.ai/moonshotai/kimi-k3.1-pro) generation and [Nemotron 3.5 Lightning](https://openrouter.ai/nvidia/nemotron-3.5-lightning) repair. All three starters qualified in the single-run smoke test, and all three repairs passed the public test and five held-out tests.
 
