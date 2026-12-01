@@ -119,14 +119,13 @@ help:
 	@echo ""
 	@echo "🚀 Publish:"
 	@echo "  publish-prepare VERSION=X.Y.Z               - Test, tag locally, build and validate release artifacts"
-	@echo "  publish VERSION=X.Y.Z                        - Dispatch the approved GitHub + Kitmaker release"
-	@echo "  publish VERSION=X.Y.Z DRY_RUN=1              - Publish GitHub assets and validate only (no PyPI upload)"
+	@echo "  publish VERSION=X.Y.Z                        - Prepare a draft; Publish release in GitHub approves PyPI"
 	@echo "  publish-portal VERSION=X.Y.Z [DRY_RUN=1]      - Advanced local Portal submission/recovery"
 	@echo "  publish-status RELEASE_UUID=<uuid>          - Inspect a Kitmaker release"
-	@echo "  release VERSION=X.Y.Z                       - Dispatch GitHub assets + Kitmaker validation"
-	@echo "  release VERSION=X.Y.Z PUBLISH=1             - Continue through protected PyPI publication"
+	@echo "  release VERSION=X.Y.Z [SOURCE_REF=branch] [TEST_PYPI=1] - Prepare a draft, optionally test-upload"
+	@echo "  release-retry VERSION=X.Y.Z [DRY_RUN=1]      - Resume an already-published release or validate only"
 	@echo "  Local Portal commands require KITMAKER_API_TOKEN, KITMAKER_ARTIFACT_BASE_URL, and .kitmaker-projects.json."
-	@echo "  GitHub release commands use the configured approval environments and Vault credential."
+	@echo "  Publishing the reviewed GitHub draft is the only human gate; Kitmaker then runs automatically."
 	@echo ""
 	@echo "📦 Per-Package Commands (use suffix: -config, -engine, -slurm, -interface):"
 	@echo "  test-<pkg>                - Run tests for a specific package"
@@ -819,18 +818,27 @@ endif
 
 release:
 ifndef VERSION
-	$(error VERSION is required. Usage: make release VERSION=X.Y.Z [PUBLISH=1])
+	$(error VERSION is required. Usage: make release VERSION=X.Y.Z [SOURCE_REF=branch])
 endif
-	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f publish="$(if $(filter 1,$(PUBLISH)),true,false)" -f validation_attempt="$(or $(VALIDATION_ATTEMPT),1)" $(if $(ARTIFACT),-f artifact="$(ARTIFACT)")
+ifdef PUBLISH
+	$(error Publish the reviewed GitHub draft to approve publication. Use release-retry for an already-public release)
+endif
+	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode=prepare -f test_pypi="$(if $(filter 1,$(TEST_PYPI)),true,false)" $(if $(SOURCE_REF),-f source_ref="$(SOURCE_REF)")
+
+release-retry:
+ifndef VERSION
+	$(error VERSION is required. Usage: make release-retry VERSION=X.Y.Z [DRY_RUN=1] [ARTIFACT=filename])
+endif
+	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode="$(if $(filter 1,$(DRY_RUN)),validate,publish)" -f validation_attempt="$(or $(VALIDATION_ATTEMPT),1)" $(if $(ARTIFACT),-f artifact="$(ARTIFACT)")
 
 publish:
-ifdef TEST_PYPI
-	$(error TEST_PYPI is not supported by Kitmaker. Use DRY_RUN=1 for Portal validation)
-endif
 ifdef FORCE_TAG
 	$(error FORCE_TAG is not supported. Release tags must not be moved)
 endif
-	@$(MAKE) --no-print-directory release VERSION="$(VERSION)" PUBLISH="$(if $(filter 1,$(DRY_RUN)),0,1)"
+ifdef DRY_RUN
+	$(error Draft preparation never uploads to PyPI. Use release-retry DRY_RUN=1 to validate an already-published release)
+endif
+	@$(MAKE) --no-print-directory release VERSION="$(VERSION)"
 
 # ==============================================================================
 # CLEANUP
@@ -880,7 +888,7 @@ clean-test-coverage:
         generate-colab-notebooks generate-fern-notebooks generate-fern-notebooks-with-outputs help \
         install install-dev install-dev-notebooks install-dev-recipes install-docs-deps install-graphify \
         lint lint-config lint-engine lint-fix lint-fix-config lint-fix-engine lint-fix-interface lint-fix-slurm lint-interface lint-slurm lock-graphify \
-        perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish publish-portal publish-prepare publish-status release serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
+        perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish publish-portal publish-prepare publish-status release release-retry serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
         health-checks \
         test test-config test-config-isolated test-e2e test-engine test-engine-isolated \
         test-graphify test-interface test-interface-isolated test-isolated test-slurm test-slurm-wheel-install \

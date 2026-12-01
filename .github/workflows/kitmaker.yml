@@ -5,7 +5,9 @@ name: Kitmaker publication
 # The runner needs Python 3.11+, gh, curl, NVIDIA CA trust and access to Portal/Vault.
 # KITMAKER_CONFIG_JSON: owner_email and four project IDs (never the API token).
 # KITMAKER_VAULT_URL: HTTPS Vault address.
-# KITMAKER_VAULT_ROLE: JWT role bound to this repository, workflow and environment.
+# KITMAKER_VAULT_ROLE: bind to this repository/environment AND
+# job_workflow_ref=NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@refs/heads/main.
+# This prevents feature-branch workflow code from retrieving the Portal token.
 # KITMAKER_VAULT_SECRET: full KV selector, e.g. secret/data/team/kitmaker token.
 # Optional KITMAKER_VAULT_CA_CERT: PEM CA chain trusted by Vault's TLS endpoint.
 # Optional KITMAKER_VAULT_NAMESPACE, KITMAKER_VAULT_AUTH_PATH (default jwt).
@@ -13,7 +15,8 @@ name: Kitmaker publication
 # secret encrypting recovery UUIDs. Defaults to the Portal token; retain its old
 # value here when rotating the token if previous releases still need recovery.
 # Store the verified shared Portal token in Vault under that selector.
-# kitmaker-publish MUST require release-team approval; release.yml checks this.
+# Configure environment kitmaker WITHOUT reviewers or wait timers.
+# Human publication of the GitHub release is the only approval gate.
 
 on:
   workflow_call:
@@ -30,9 +33,6 @@ on:
       publish:
         required: true
         type: boolean
-      check_access:
-        type: boolean
-        default: false
       validation_attempt:
         type: string
         default: "1"
@@ -45,7 +45,7 @@ permissions: {}
 jobs:
   kitmaker:
     runs-on: ${{ vars.KITMAKER_RUNNER || 'linux-amd64-cpu4' }}
-    environment: ${{ inputs.publish && 'kitmaker-publish' || 'kitmaker-validation' }}
+    environment: kitmaker
     timeout-minutes: 600
     permissions:
       actions: read
@@ -54,13 +54,22 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag }}
+          ref: main
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.4"
           python-version: "3.11"
+      - name: Authorize the already-published release using trusted automation
+        id: approved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$RELEASE_TAG" != "v$VERSION" ]; then echo "::error::Release tag/version mismatch"; exit 1; fi
+          uv run --script scripts/github_release.py resolve "$VERSION" --mode validate
       - name: Check Vault configuration and write non-secret Portal configuration
         env:
           CONFIG_JSON: ${{ vars.KITMAKER_CONFIG_JSON }}
@@ -102,10 +111,11 @@ jobs:
           KITMAKER_API_TOKEN: ${{ steps.vault.outputs.KITMAKER_API_TOKEN }}
           KITMAKER_STATE_SECRET: ${{ steps.vault.outputs.KITMAKER_STATE_SECRET }}
           VERSION: ${{ inputs.version }}
-          OPERATION: ${{ inputs.check_access && 'check-access' || inputs.publish && 'publish' || 'validate' }}
+          OPERATION: ${{ inputs.publish && 'publish' || 'validate' }}
           ARTIFACT: ${{ inputs.artifact }}
           VALIDATION_ATTEMPT: ${{ inputs.validation_attempt }}
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          RELEASE_SOURCE_SHA: ${{ steps.approved.outputs.commit }}
         run: |
           args=()
           if [ -n "$ARTIFACT" ]; then args+=(--artifact "$ARTIFACT"); fi

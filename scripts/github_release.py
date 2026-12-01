@@ -73,7 +73,8 @@ def read_manifest(directory: Path, version: str, *, check_files: bool = True) ->
         or any(not re.fullmatch(r"[0-9a-f]{64}", item["sha256"]) for item in artifacts)
     ):
         raise portal.ReleaseError("Invalid release manifest; expected all eight versioned distributions.")
-    if value["commit"] != portal.run(["git", "rev-parse", "HEAD"]):
+    expected_commit = os.environ.get("RELEASE_SOURCE_SHA") or portal.run(["git", "rev-parse", "HEAD"])
+    if value["commit"] != expected_commit:
         raise portal.ReleaseError("The release manifest belongs to a different source revision.")
     if check_files:
         for item in artifacts:
@@ -108,6 +109,9 @@ class GitHubRelease:
         """Read current metadata and the complete asset list, including recovery records."""
         raw = gh("api", f"repos/{self.repo}/releases/tags/{self.tag}", missing_ok=True)
         self.info = json.loads(raw) if raw is not None else {}
+        if not self.info:
+            pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{self.repo}/releases?per_page=100") or b"[]")
+            self.info = next((item for page in pages for item in page if item["tag_name"] == self.tag), {})
         self.assets = set()
         if self.info:
             pages = json.loads(
@@ -125,9 +129,11 @@ class GitHubRelease:
         gh("release", "upload", self.tag, str(path), "--repo", self.repo)
         self.assets.add(path.name)
 
-    def restore_artifacts(self, version: str, expected_sha256: str = "") -> dict[str, Any]:
+    def restore_artifacts(
+        self, version: str, expected_sha256: str = "", *, allow_draft: bool = False
+    ) -> dict[str, Any]:
         """Reuse the original files on a retry; never replace them with a rebuild."""
-        if not self.info or self.info.get("draft") or MANIFEST not in self.assets:
+        if not self.info or (self.info.get("draft") and not allow_draft) or MANIFEST not in self.assets:
             raise portal.ReleaseError("Expected a published GitHub release with its original Kitmaker manifest.")
         self.directory.mkdir(parents=True, exist_ok=True)
         (self.directory / MANIFEST).write_bytes(self.download(MANIFEST))
@@ -240,32 +246,100 @@ class GitHubRelease:
 
 
 def check_environment(name: str) -> None:
-    """Fail closed if a publication environment lacks team approval protection."""
+    """Ensure publication will not unexpectedly wait for a second human approval."""
     value = json.loads(gh("api", f"repos/{repository()}/environments/{name}") or b"{}")
-    rules = [rule for rule in value.get("protection_rules", []) if rule.get("type") == "required_reviewers"]
-    if (
-        value.get("can_admins_bypass", True)
-        or not rules
-        or not rules[0].get("prevent_self_review")
-        or not rules[0].get("reviewers")
-        or any(reviewer.get("type") != "Team" for reviewer in rules[0]["reviewers"])
-    ):
+    if any(rule.get("type") in {"required_reviewers", "wait_timer"} for rule in value.get("protection_rules", [])):
         raise portal.ReleaseError(
-            f"Configure {name}: required team reviewers, prevent self-review, and disable administrator bypass."
+            f"Remove reviewers/wait timers from {name}; publishing the GitHub draft is the approval."
         )
 
 
-def resolve(version: str) -> None:
-    """Allow only an existing release tag on main's history and emit workflow outputs."""
-    commit = portal.run(["git", "rev-parse", f"refs/tags/v{version}^{{commit}}"])
-    portal.run(["git", "merge-base", "--is-ancestor", commit, "origin/main"])
+def prerelease(version: str) -> bool:
+    """Distinguish experimental versions from stable/post releases."""
+    return bool(re.search(r"(?:a|b|rc|\.dev)\d+", version))
+
+
+def check_maintainer() -> None:
+    """Authorize the initiating maintainer without sharing Portal tokens."""
+    actor = os.environ.get("GITHUB_ACTOR", "")
+    if not re.fullmatch(r"[A-Za-z0-9-]+", actor):
+        raise portal.ReleaseError("A GitHub maintainer actor is required.")
+    permissions = json.loads(gh("api", f"repos/{repository()}/collaborators/{actor}/permission") or b"{}")
+    if permissions.get("role_name", permissions.get("permission")) not in {"maintain", "admin"}:
+        raise portal.ReleaseError("The initiating user must have the repository Maintain or Admin role.")
+
+
+def check_source(version: str, commit: str, root: Path | None = None) -> None:
+    """Permit feature-branch prereleases while keeping stable releases and CI trusted."""
+    root = root or portal.ROOT
+    result = subprocess.run(["git", "merge-base", "--is-ancestor", commit, "origin/main"], cwd=root, check=False)
+    if result.returncode not in {0, 1}:
+        raise portal.ReleaseError("Cannot check release source against origin/main.")
+    if result.returncode and not prerelease(version):
+        raise portal.ReleaseError(
+            "Stable releases must come from main; feature branches require an RC/prerelease version."
+        )
+    try:
+        trusted_base = portal.run(["git", "merge-base", commit, "origin/main"], root)
+        for path in (".github/workflows/release.yml", ".github/workflows/kitmaker.yml"):
+            if portal.run(["git", "rev-parse", f"{commit}:{path}"], root) != portal.run(
+                ["git", "rev-parse", f"{trusted_base}:{path}"], root
+            ):
+                raise portal.ReleaseError("Update the release branch with main's release workflows before tagging it.")
+    except subprocess.CalledProcessError as exc:
+        raise portal.ReleaseError("Merge main's release workflows into the release branch before tagging it.") from exc
+
+
+def source_commit(source: str) -> str:
+    """Resolve a repository branch or the SHA frozen into an existing draft."""
+    ref = source if re.fullmatch(r"[0-9a-f]{40}", source) else f"origin/{source}"
+    return portal.run(["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"])
+
+
+def resolve(version: str, mode: str = "prepare", source_ref: str = "") -> None:
+    """Resolve a frozen snapshot; publishing the draft creates its tag and authorizes PyPI publication."""
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise portal.ReleaseError("Dispatch the release workflow from main.")
-    for environment in ("release", "kitmaker-publish"):
-        check_environment(environment)
-    output = f"version={version}\ntag=v{version}\ncommit={commit}\n"
+    check_maintainer()
+    release = GitHubRelease(version, portal.ROOT / "dist" / "kitmaker" / version)
+    tag = f"v{version}"
+    existing = portal.run(["git", "tag", "--list", tag])
+    if existing:
+        commit = portal.run(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"])
+        if source_ref and source_commit(source_ref) != commit:
+            raise portal.ReleaseError("Existing tag points at another source; tags are never moved.")
+    else:
+        if mode != "prepare":
+            raise portal.ReleaseError("Published releases must already have their release tag.")
+        source = source_ref or release.info.get("target_commitish") or "main"
+        commit = source_commit(source)
+    check_source(version, commit)
+    if mode == "prepare":
+        if release.info and not release.info.get("draft"):
+            raise portal.ReleaseError("This release is already published; use retry or validate instead.")
+    else:
+        if not release.info or release.info.get("draft"):
+            raise portal.ReleaseError("Publish the reviewed GitHub draft before invoking Kitmaker.")
+        if os.environ.get("GITHUB_EVENT_NAME") == "release" and os.environ.get("GITHUB_SHA") != commit:
+            raise portal.ReleaseError("Release tag changed after the human publication event.")
+        check_environment("kitmaker")
+    output = f"version={version}\ntag={tag}\ncommit={commit}\nmode={mode}\n"
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
         stream.write(output)
+
+
+def reuse(version: str, directory: Path) -> None:
+    """Carry the original prepared bytes across publication and retries without rebuilding."""
+    release = GitHubRelease(version, directory)
+    prepared = MANIFEST in release.assets
+    if prepared:
+        release.restore_artifacts(version, allow_draft=True)
+    elif any(name.endswith((".whl", ".tar.gz")) for name in release.assets):
+        raise portal.ReleaseError(
+            "Incomplete asset staging; recover the original release-distributions Actions artifact before retrying."
+        )
+    with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
+        stream.write(f"reused={str(prepared).lower()}\n")
 
 
 def check_access() -> None:
@@ -336,35 +410,42 @@ def record_uuid(release: GitHubRelease, manifest: dict[str, Any], args: argparse
     raise portal.ReleaseError("Receipt name does not match the selected project/artifact.")
 
 
-def stage(version: str, directory: Path, expected_sha256: str = "") -> None:
-    """Publish approved distributions as a pending prerelease, reusing existing bytes on retries."""
+def stage(version: str, directory: Path, expected_sha256: str = "", *, draft: bool = True) -> None:
+    """Attach tested assets without publishing drafts automatically."""
     release = GitHubRelease(version, directory)
-    if release.info and not release.info.get("draft"):
-        release.restore_artifacts(version, expected_sha256)
-        return
+    if draft and release.info and not release.info.get("draft"):
+        raise portal.ReleaseError("This release is already public; use the publication retry workflow.")
+    if not draft and (not release.info or release.info.get("draft")):
+        raise portal.ReleaseError("A human must publish the GitHub draft before Kitmaker can run.")
+    if release.info.get("immutable"):
+        raise portal.ReleaseError("Mutable releases are required to attach built assets and recovery records.")
     source = directory / "manifest.json"
     (directory / MANIFEST).write_bytes(source.read_bytes())
     manifest = read_manifest(directory, version)
+    if expected_sha256 and hashlib.sha256((directory / MANIFEST).read_bytes()).hexdigest() != expected_sha256:
+        raise portal.ReleaseError("Prepared manifest differs from the tested build.")
     if not release.info:
         gh(
-            "release",
-            "create",
-            release.tag,
-            "--repo",
-            release.repo,
-            "--draft",
-            "--verify-tag",
-            "--prerelease",
-            "--latest=false",
-            "--title",
-            release.tag,
-            "--notes",
-            PENDING,
-            "--generate-notes",
+            "api",
+            "--method",
+            "POST",
+            f"repos/{release.repo}/releases",
+            "-f",
+            f"tag_name={release.tag}",
+            "-f",
+            f"target_commitish={manifest['commit']}",
+            "-F",
+            "draft=true",
+            "-F",
+            f"prerelease={str(prerelease(version)).lower()}",
+            "-f",
+            f"name={release.tag}",
+            "-f",
+            f"body={PENDING}",
+            "-F",
+            "generate_release_notes=true",
         )
         release.refresh()
-    elif not release.info.get("body", "").startswith(PENDING):
-        raise portal.ReleaseError("Existing draft is not managed by this workflow; inspect it before publishing.")
     for item in [*manifest["artifacts"], {"filename": MANIFEST}]:
         name = item["filename"]
         path = directory / name
@@ -373,10 +454,13 @@ def stage(version: str, directory: Path, expected_sha256: str = "") -> None:
                 raise portal.ReleaseError(f"Existing draft asset differs: {name}; nothing was overwritten.")
         else:
             release.upload(path)
-    gh("release", "edit", release.tag, "--repo", release.repo, "--draft=false", "--prerelease", "--latest=false")
-    release.refresh()
-    if release.info.get("immutable"):
-        raise portal.ReleaseError("This workflow needs mutable releases for submission records and later docs assets.")
+    body = release.info.get("body", "")
+    if PENDING not in body:
+        body = body.rstrip() + "\n\n" + PENDING
+    notes = directory / "release-notes.md"
+    notes.write_text(body)
+    target = ["--target", manifest["commit"]] if draft else []
+    gh("release", "edit", release.tag, "--repo", release.repo, "--notes-file", str(notes), "--latest=false", *target)
 
 
 class IndexLinks(HTMLParser):
@@ -444,6 +528,37 @@ def verify(version: str, manifest: dict[str, Any], timeout: float) -> None:
                 raise
             time.sleep(min(15, max(0, deadline - time.monotonic())))
     install(version, [f"data-designer[slurm]=={version}"])
+
+
+def verify_testpypi(version: str, directory: Path, expected_sha256: str, timeout: float) -> None:
+    """Verify TestPyPI bytes and install its exact wheels with production dependencies."""
+    manifest = read_manifest(directory, version)
+    if expected_sha256 and hashlib.sha256((directory / MANIFEST).read_bytes()).hexdigest() != expected_sha256:
+        raise portal.ReleaseError("TestPyPI manifest differs from the tested build.")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            requirements = []
+            for project in portal.PROJECTS:
+                metadata = json.loads(public_get(f"https://test.pypi.org/pypi/{project}/{version}/json"))
+                files = {item["filename"]: item for item in metadata["urls"]}
+                for item in (artifact for artifact in manifest["artifacts"] if artifact["project"] == project):
+                    remote = files.get(item["filename"], {})
+                    if remote.get("digests", {}).get("sha256") != item["sha256"]:
+                        raise portal.ReleaseError(f"Exact artifact is not yet present on TestPyPI: {item['filename']}")
+                    if item["filename"].endswith(".whl"):
+                        url = remote["url"]
+                        parsed = urlsplit(url)
+                        if parsed.scheme != "https" or parsed.hostname != "test-files.pythonhosted.org":
+                            raise portal.ReleaseError("Unexpected TestPyPI wheel download host.")
+                        extra = "[slurm]" if project == "data-designer" else ""
+                        requirements.append(f"{project}{extra} @ {url}#sha256={item['sha256']}")
+            break
+        except (portal.ReleaseError, subprocess.CalledProcessError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(min(15, max(0, deadline - time.monotonic())))
+    install(version, requirements)
 
 
 def install(version: str, requirements: list[str]) -> None:
@@ -519,7 +634,7 @@ def finish(release: GitHubRelease, version: str) -> None:
     body = release.info.get("body", "").replace(PENDING, "").lstrip()
     notes = release.directory / "release-notes.md"
     notes.write_text(body)
-    prerelease = bool(re.search(r"(?:a|b|rc|\.dev)\d+", version))
+    is_prerelease = prerelease(version)
     gh(
         "release",
         "edit",
@@ -528,8 +643,8 @@ def finish(release: GitHubRelease, version: str) -> None:
         release.repo,
         "--notes-file",
         str(notes),
-        f"--prerelease={str(prerelease).lower()}",
-        f"--latest={str(not prerelease).lower()}",
+        f"--prerelease={str(is_prerelease).lower()}",
+        f"--latest={str(not is_prerelease).lower()}",
     )
 
 
@@ -540,8 +655,10 @@ def main(argv: list[str] | None = None) -> int:
         "operation",
         choices=[
             "resolve",
+            "reuse",
             "check-access",
             "check-artifacts",
+            "verify-testpypi",
             "stage",
             "validate",
             "publish",
@@ -555,6 +672,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--receipt", help="Recovery: local receipt path relative to the release directory")
     parser.add_argument("--uuid", help="Recovery: original UUID confirmed in Portal, never a new request")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--mode", choices=["prepare", "publish", "validate"], default="prepare")
+    parser.add_argument("--source-ref", default="", help="Source branch; defaults to the draft's target or main")
     parser.add_argument("--manifest-sha256", default="", help="Expected manifest digest from the tested Actions build")
     parser.add_argument("--timeout", type=float, default=7200)
     parser.add_argument(
@@ -566,13 +685,17 @@ def main(argv: list[str] | None = None) -> int:
             raise portal.ReleaseError("Use an unprefixed public package version and a positive finite timeout.")
         directory = (args.output_dir or portal.ROOT / "dist" / "kitmaker" / args.version).resolve()
         if args.operation == "resolve":
-            resolve(args.version)
+            resolve(args.version, args.mode, args.source_ref)
+        elif args.operation == "reuse":
+            reuse(args.version, directory)
         elif args.operation == "check-access":
             check_access()
         elif args.operation == "check-artifacts":
             check_artifacts(args.version, directory)
+        elif args.operation == "verify-testpypi":
+            verify_testpypi(args.version, directory, args.manifest_sha256, min(args.timeout, 1200))
         elif args.operation == "stage":
-            stage(args.version, directory, args.manifest_sha256)
+            stage(args.version, directory, args.manifest_sha256, draft=args.mode == "prepare")
         else:
             release = GitHubRelease(args.version, directory, args.validation_attempt)
             manifest = release.restore_artifacts(args.version, args.manifest_sha256)
