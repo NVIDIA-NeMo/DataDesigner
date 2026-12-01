@@ -9,13 +9,12 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 import data_designer.lazy_heavy_imports as lazy
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
-
     import pandas as pd
 
 logger = logging.getLogger(__name__)
@@ -219,25 +218,6 @@ class TemplateContextPreparer:
             )
 
 
-def _find_coerced_scalar_string(original: Any, prepared: Any) -> tuple[str, Any] | None:
-    """Return the first ``(text, converted)`` pair where JSON decoding changed a scalar string."""
-    if isinstance(original, str):
-        if isinstance(prepared, (dict, list)) or prepared == original:
-            return None
-        return original, prepared
-    if isinstance(original, dict) and isinstance(prepared, dict):
-        for key, value in original.items():
-            change = _find_coerced_scalar_string(value, prepared.get(key))
-            if change is not None:
-                return change
-    elif isinstance(original, list) and isinstance(prepared, list):
-        for value, prepared_value in zip(original, prepared):
-            change = _find_coerced_scalar_string(value, prepared_value)
-            if change is not None:
-                return change
-    return None
-
-
 def parse_list_string(text: str) -> list[str]:
     """Parse a list from a string, handling JSON arrays, Python lists, and trailing commas."""
     text = text.strip()
@@ -268,6 +248,25 @@ def parse_list_string(text: str) -> list[str]:
 
     # If all else fails, return the original text
     return [text.strip()]
+
+
+def _find_coerced_scalar_string(original: Any, prepared: Any) -> tuple[str, Any] | None:
+    """Return the first ``(text, converted)`` pair where JSON decoding changed a scalar string."""
+    if isinstance(original, str):
+        if isinstance(prepared, (dict, list)) or prepared == original:
+            return None
+        return original, prepared
+    if isinstance(original, dict) and isinstance(prepared, dict):
+        for key, value in original.items():
+            change = _find_coerced_scalar_string(value, prepared.get(key))
+            if change is not None:
+                return change
+    elif isinstance(original, list) and isinstance(prepared, list):
+        for value, prepared_value in zip(original, prepared):
+            change = _find_coerced_scalar_string(value, prepared_value)
+            if change is not None:
+                return change
+    return None
 
 
 def _clean_whitespace(texts: list[str]) -> list[str]:
