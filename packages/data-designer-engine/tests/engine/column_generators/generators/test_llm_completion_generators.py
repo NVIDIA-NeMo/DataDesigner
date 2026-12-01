@@ -22,6 +22,7 @@ from data_designer.engine.column_generators.generators.llm_completion import (
     LLMTextCellGenerator,
 )
 from data_designer.engine.models.utils import ChatMessage
+from data_designer.engine.processing.utils import CoercedColumnWarnings
 from data_designer.logging import LOG_DOUBLE_INDENT, LOG_INDENT
 
 
@@ -37,6 +38,7 @@ def _create_generator_with_mocks(config_class=LLMTextColumnConfig, **config_kwar
     mock_provider = Mock()
 
     mock_resource_provider.model_registry = mock_model_registry
+    mock_resource_provider.template_coercion_warnings = CoercedColumnWarnings()
     mock_resource_provider.run_config = RunConfig(
         max_conversation_restarts=7,
         max_conversation_correction_steps=2,
@@ -331,6 +333,7 @@ def test_judge_generator_max_conversation_restarts_override():
     mock_inference_params = Mock()
 
     mock_resource_provider.model_registry = mock_model_registry
+    mock_resource_provider.template_coercion_warnings = CoercedColumnWarnings()
     mock_resource_provider.run_config = RunConfig(
         max_conversation_restarts=7,
         max_conversation_correction_steps=2,

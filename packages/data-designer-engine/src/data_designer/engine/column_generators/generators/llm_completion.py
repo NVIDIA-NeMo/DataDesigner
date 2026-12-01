@@ -64,8 +64,8 @@ class ColumnGeneratorWithModelChatCompletion(ColumnGeneratorWithModel[TaskConfig
     def template_context(self) -> TemplateContextPreparer:
         return TemplateContextPreparer(
             keep_scalar_strings=self.resource_provider.run_config.keep_template_scalar_strings,
-            consumer=f"column {self.config.name!r}",
             columns=self.config.required_columns,
+            warned_columns=self.resource_provider.template_coercion_warnings,
         )
 
     def generate(self, data: dict) -> dict:

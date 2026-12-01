@@ -12,6 +12,7 @@ import pytest
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.engine.processing.utils import (
+    CoercedColumnWarnings,
     TemplateContextPreparer,
     concat_datasets,
     dataframe_to_records,
@@ -198,7 +199,7 @@ TEMPLATE_RECORD = {
 def test_template_context_preparer_coerces_by_default_and_warns_once_per_column(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    preparer = TemplateContextPreparer(keep_scalar_strings=False, consumer="column 'out'")
+    preparer = TemplateContextPreparer(keep_scalar_strings=False)
 
     with caplog.at_level(logging.WARNING):
         first = preparer.prepare(TEMPLATE_RECORD)
@@ -206,15 +207,30 @@ def test_template_context_preparer_coerces_by_default_and_warns_once_per_column(
 
     assert first == deserialize_json_values(TEMPLATE_RECORD)
     assert len(caplog.messages) == 3
-    for column in ("version", "flag", "nested"):
-        assert sum(f"Column {column!r}" in message for message in caplog.messages) == 1
-    assert "'1.10' becomes 1.1" in caplog.text
-    assert "column 'out'" in caplog.text
+    for column, kind in (("version", "numbers"), ("flag", "booleans"), ("nested", "None")):
+        assert sum(f"column {column!r} as {kind}." in message for message in caplog.messages) == 1
+    assert "1.10" not in caplog.text
     assert "keep_template_scalar_strings=True" in caplog.text
 
 
+def test_template_context_preparers_share_warned_columns(caplog: pytest.LogCaptureFixture) -> None:
+    warned_columns = CoercedColumnWarnings()
+    first = TemplateContextPreparer(keep_scalar_strings=False, columns=["version"], warned_columns=warned_columns)
+    second = TemplateContextPreparer(
+        keep_scalar_strings=False, columns=["version", "flag"], warned_columns=warned_columns
+    )
+
+    with caplog.at_level(logging.WARNING):
+        first.prepare(TEMPLATE_RECORD)
+        second.prepare(TEMPLATE_RECORD)
+
+    assert len(caplog.messages) == 2
+    assert sum("column 'version'" in message for message in caplog.messages) == 1
+    assert sum("column 'flag'" in message for message in caplog.messages) == 1
+
+
 def test_template_context_preparer_only_warns_about_referenced_columns(caplog: pytest.LogCaptureFixture) -> None:
-    preparer = TemplateContextPreparer(keep_scalar_strings=False, consumer="column 'out'", columns=["name", "meta"])
+    preparer = TemplateContextPreparer(keep_scalar_strings=False, columns=["name", "meta"])
 
     with caplog.at_level(logging.WARNING):
         preparer.prepare(TEMPLATE_RECORD)
@@ -223,7 +239,7 @@ def test_template_context_preparer_only_warns_about_referenced_columns(caplog: p
 
 
 def test_template_context_preparer_keeps_scalar_strings_when_enabled(caplog: pytest.LogCaptureFixture) -> None:
-    preparer = TemplateContextPreparer(keep_scalar_strings=True, consumer="column 'out'")
+    preparer = TemplateContextPreparer(keep_scalar_strings=True)
 
     with caplog.at_level(logging.WARNING):
         result = preparer.prepare(TEMPLATE_RECORD)

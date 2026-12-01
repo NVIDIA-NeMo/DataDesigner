@@ -52,12 +52,12 @@ def test_evaluate_skip_when(expression: str, record: dict, expected: bool) -> No
 def test_evaluate_skip_when_with_template_context(
     expression: str, record: dict, keep_scalar_strings: bool, expected: bool
 ) -> None:
-    template_context = TemplateContextPreparer(keep_scalar_strings=keep_scalar_strings, consumer="skip.when")
+    template_context = TemplateContextPreparer(keep_scalar_strings=keep_scalar_strings)
     assert evaluate_skip_when(expression, record, template_context) is expected
 
 
 def test_should_skip_column_for_record_passes_template_context() -> None:
-    template_context = TemplateContextPreparer(keep_scalar_strings=True, consumer="skip.when")
+    template_context = TemplateContextPreparer(keep_scalar_strings=True)
     record = {"flag": "false"}
     kwargs = {"propagate_skip": False, "required_columns": [], "skip_config_when": "{{ flag }}"}
 

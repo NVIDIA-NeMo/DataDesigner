@@ -35,6 +35,7 @@ from data_designer.engine.dataset_builders.row_group_plan import CompactRowGroup
 from data_designer.engine.dataset_builders.scheduling.completion import CompletionTracker, FrontierDelta
 from data_designer.engine.dataset_builders.utils.execution_graph import ExecutionGraph
 from data_designer.engine.dataset_builders.utils.row_group_buffer import RowGroupBufferManager
+from data_designer.engine.processing.utils import CoercedColumnWarnings
 from data_designer.engine.resources.resource_provider import ResourceProvider
 
 MODEL_ALIAS = "stub"
@@ -411,6 +412,7 @@ def test_prepare_async_run_enables_request_pressure_advisory(monkeypatch: pytest
             keep_template_scalar_strings=True,
         ),
         scheduler_event_sink=None,
+        template_coercion_warnings=CoercedColumnWarnings(),
     )
     processor_runner = MagicMock()
     processor_runner.has_processors_for.return_value = False
@@ -431,6 +433,7 @@ def test_prepare_async_run_enables_request_pressure_advisory(monkeypatch: pytest
     assert captured_kwargs["max_in_flight_tasks"] == 64
     assert captured_kwargs["max_model_task_admission"] == 64
     assert captured_kwargs["keep_template_scalar_strings"] is True
+    assert captured_kwargs["template_coercion_warnings"] is provider.template_coercion_warnings
 
 
 def test_prepare_async_run_uses_compact_plan_for_large_fresh_runs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -453,6 +456,7 @@ def test_prepare_async_run_uses_compact_plan_for_large_fresh_runs(monkeypatch: p
             keep_template_scalar_strings=False,
         ),
         scheduler_event_sink=None,
+        template_coercion_warnings=CoercedColumnWarnings(),
     )
     processor_runner = MagicMock()
     processor_runner.has_processors_for.return_value = False

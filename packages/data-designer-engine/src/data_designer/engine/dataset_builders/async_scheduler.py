@@ -83,7 +83,7 @@ from data_designer.engine.observability import (
     scheduler_event_sink_accepts,
 )
 from data_designer.engine.processing.ginja.exceptions import UserTemplateError
-from data_designer.engine.processing.utils import TemplateContextPreparer, dataframe_to_records
+from data_designer.engine.processing.utils import CoercedColumnWarnings, TemplateContextPreparer, dataframe_to_records
 from data_designer.engine.progress.reporter import (
     DEFAULT_REPORT_INTERVAL,
     AsyncProgressReporter,
@@ -214,6 +214,7 @@ class AsyncTaskScheduler:
         request_pressure_provider: RequestPressureSnapshotProvider | None = None,
         request_pressure_advisory: bool = False,
         keep_template_scalar_strings: bool = False,
+        template_coercion_warnings: CoercedColumnWarnings | None = None,
     ) -> None:
         self._generators = generators
         self._graph = graph
@@ -271,6 +272,7 @@ class AsyncTaskScheduler:
         self._early_shutdown = False
 
         self._keep_template_scalar_strings = keep_template_scalar_strings
+        self._template_coercion_warnings = template_coercion_warnings
         self._skip_template_contexts: dict[str, TemplateContextPreparer] = {}
 
         # Multi-column dedup: group output columns by generator identity.
@@ -2398,8 +2400,8 @@ class AsyncTaskScheduler:
         if context is None:
             context = TemplateContextPreparer(
                 keep_scalar_strings=self._keep_template_scalar_strings,
-                consumer=f"skip.when of column {column!r}",
                 columns=skip_config.columns,
+                warned_columns=self._template_coercion_warnings,
             )
             self._skip_template_contexts[column] = context
         return context

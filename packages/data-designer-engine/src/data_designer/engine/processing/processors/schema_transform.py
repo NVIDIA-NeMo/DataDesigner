@@ -58,8 +58,8 @@ class SchemaTransformProcessor(WithJinja2UserTemplateRendering, Processor[Schema
     def template_context(self) -> TemplateContextPreparer:
         return TemplateContextPreparer(
             keep_scalar_strings=self.resource_provider.run_config.keep_template_scalar_strings,
-            consumer=f"schema transform {self.config.name!r}",
             columns=extract_keywords_from_jinja2_template(self.template_as_str),
+            warned_columns=self.resource_provider.template_coercion_warnings,
         )
 
     def process_after_batch(self, data: pd.DataFrame, *, current_batch_number: int | None) -> pd.DataFrame:

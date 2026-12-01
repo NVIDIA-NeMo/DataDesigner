@@ -14,6 +14,7 @@ from data_designer.config.run_config import JinjaRenderingEngine, RunConfig
 from data_designer.engine.column_generators.generators.expression import ExpressionColumnGenerator
 from data_designer.engine.column_generators.utils.errors import ExpressionTemplateRenderError
 from data_designer.engine.processing.ginja.exceptions import UserTemplateError, UserTemplateUnsupportedFiltersError
+from data_designer.engine.processing.utils import CoercedColumnWarnings
 from data_designer.engine.resources.resource_provider import ResourceProvider
 
 
@@ -28,6 +29,7 @@ def _create_test_generator(config=None, resource_provider=None):
         config = _create_test_config()
     if resource_provider is None:
         resource_provider = Mock(spec=ResourceProvider)
+        resource_provider.template_coercion_warnings = CoercedColumnWarnings()
         resource_provider.run_config = RunConfig()
     return ExpressionColumnGenerator(config=config, resource_provider=resource_provider)
 
@@ -231,13 +233,14 @@ def test_generate_coerces_scalar_strings_by_default_and_warns_once(caplog: pytes
 
     assert result["next"].tolist() == ["6 True", "7 False"]
     assert len(caplog.messages) == 2
-    assert "Column 'n'" in caplog.messages[0]
-    assert "Column 'flag'" in caplog.messages[1]
+    assert "column 'n' as numbers" in caplog.messages[0]
+    assert "column 'flag' as booleans" in caplog.messages[1]
 
 
 def test_generate_keeps_scalar_strings_when_enabled(caplog: pytest.LogCaptureFixture) -> None:
     config = _create_test_config("label", "v{{ version }} {{ flag }} {{ flag == 'true' }} {{ meta.score }}", "str")
     resource_provider = Mock(spec=ResourceProvider)
+    resource_provider.template_coercion_warnings = CoercedColumnWarnings()
     resource_provider.run_config = RunConfig(keep_template_scalar_strings=True)
     generator = _create_test_generator(config, resource_provider)
     df = lazy.pd.DataFrame(
@@ -325,6 +328,8 @@ def test_generate_respects_run_config_jinja_rendering_engine() -> None:
     df = lazy.pd.DataFrame({"col1": [["a", "b"]]})
 
     native_provider = Mock(spec=ResourceProvider)
+
+    native_provider.template_coercion_warnings = CoercedColumnWarnings()
     native_provider.run_config = RunConfig(jinja_rendering_engine=JinjaRenderingEngine.NATIVE)
     native_generator = _create_test_generator(
         _create_test_config("joined", "{{ col1 | join('-') }}", "str"),
@@ -334,6 +339,8 @@ def test_generate_respects_run_config_jinja_rendering_engine() -> None:
     assert native_result["joined"].tolist() == ["a-b"]
 
     secure_provider = Mock(spec=ResourceProvider)
+
+    secure_provider.template_coercion_warnings = CoercedColumnWarnings()
     secure_provider.run_config = RunConfig(jinja_rendering_engine=JinjaRenderingEngine.SECURE)
     secure_generator = _create_test_generator(
         _create_test_config("joined", "{{ col1 | join('-') }}", "str"),
