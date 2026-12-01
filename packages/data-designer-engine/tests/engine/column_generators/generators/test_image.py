@@ -17,6 +17,7 @@ from data_designer.config.models import (
     ModalityDataType,
     VideoContext,
 )
+from data_designer.config.run_config import RunConfig
 from data_designer.config.utils.media_helpers import get_media_base64_context, get_media_url_context
 from data_designer.engine.column_generators.generators.base import GenerationStrategy
 from data_designer.engine.column_generators.generators.image import ImageCellGenerator
@@ -112,6 +113,31 @@ def test_image_cell_generator_generate_in_dataframe_mode(
         assert mock_storage.save_base64_image.call_count == 2
         mock_storage.save_base64_image.assert_any_call("base64_image_1", subfolder_name="test_image")
         mock_storage.save_base64_image.assert_any_call("base64_image_2", subfolder_name="test_image")
+
+
+@pytest.mark.parametrize(
+    ("keep_scalar_strings", "expected_prompt"),
+    [
+        pytest.param(False, "Logo for v1.1, beta=True, flat", id="default-coerces"),
+        pytest.param(True, "Logo for v1.10, beta=true, flat", id="keep-scalar-strings"),
+    ],
+)
+def test_image_cell_generator_scalar_strings_in_prompt(
+    stub_resource_provider: None, keep_scalar_strings: bool, expected_prompt: str
+) -> None:
+    config = ImageColumnConfig(
+        name="test_image", prompt="Logo for v{{ version }}, beta={{ flag }}, {{ meta.style }}", model_alias="test_model"
+    )
+    stub_resource_provider.artifact_storage.media_storage = Mock()
+    stub_resource_provider.run_config = RunConfig(keep_template_scalar_strings=keep_scalar_strings)
+
+    with patch.object(
+        stub_resource_provider.model_registry.get_model.return_value, "generate_image", return_value=["base64_image"]
+    ) as mock_generate:
+        generator = ImageCellGenerator(config=config, resource_provider=stub_resource_provider)
+        generator.generate(data={"version": "1.10", "flag": "true", "meta": '{"style": "flat"}'})
+
+    mock_generate.assert_called_once_with(prompt=expected_prompt, multi_modal_context=None)
 
 
 def test_image_cell_generator_missing_columns_error(stub_image_column_config, stub_resource_provider):

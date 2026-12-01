@@ -1050,6 +1050,7 @@ class DatasetBuilder:
             ),
             request_pressure_provider=self._resource_provider.model_registry.request_admission,
             request_pressure_advisory=True,
+            keep_template_scalar_strings=self._resource_provider.run_config.keep_template_scalar_strings,
         )
         return scheduler, buffer_manager
 

@@ -408,6 +408,7 @@ def test_prepare_async_run_enables_request_pressure_advisory(monkeypatch: pytest
             max_in_flight_tasks=64,
             progress_interval=5.0,
             display_tui=False,
+            keep_template_scalar_strings=True,
         ),
         scheduler_event_sink=None,
     )
@@ -429,6 +430,7 @@ def test_prepare_async_run_enables_request_pressure_advisory(monkeypatch: pytest
     assert captured_kwargs["max_concurrent_row_groups"] == 8
     assert captured_kwargs["max_in_flight_tasks"] == 64
     assert captured_kwargs["max_model_task_admission"] == 64
+    assert captured_kwargs["keep_template_scalar_strings"] is True
 
 
 def test_prepare_async_run_uses_compact_plan_for_large_fresh_runs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -448,6 +450,7 @@ def test_prepare_async_run_uses_compact_plan_for_large_fresh_runs(monkeypatch: p
             max_in_flight_tasks=64,
             progress_interval=5.0,
             display_tui=False,
+            keep_template_scalar_strings=False,
         ),
         scheduler_event_sink=None,
     )

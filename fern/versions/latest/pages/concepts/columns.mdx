@@ -255,6 +255,8 @@ Template capabilities:
 - **Conditional logic**: if/elif/else support
 - **Arithmetic**: Add, subtract, multiply, divide
 
+By default, a text value from another column that parses as a JSON number, boolean or null is converted before rendering, so `"1.10"` renders as `1.1` and `"true"` as `True`. This applies to every template, including LLM prompts and `skip.when`, and Data Designer logs a warning once per affected column. Set `RunConfig(keep_template_scalar_strings=True)` to render text values exactly as written. With that setting, cast numbers stored as text before doing math with them, for example `{{ quantity | int + 1 }}`, and compare text flags explicitly in `skip.when`, for example `when="{{ flag == 'true' }}"`, because `"false"` is a non-empty string. Columns holding a JSON object or array support nested access such as `{{ result.score }}` either way.
+
 ### 🔍 Validation Columns
 
 Validation columns check generated content against rules and return structured pass/fail results.

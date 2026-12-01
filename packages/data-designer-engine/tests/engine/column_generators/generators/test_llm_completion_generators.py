@@ -402,6 +402,25 @@ def test_generate_with_json_deserialization():
     assert result["test_column"] == {"result": "json_output"}
 
 
+@pytest.mark.parametrize(
+    ("keep_scalar_strings", "expected_record"),
+    [
+        pytest.param(False, {"version": 1.1, "flag": True, "meta": {"score": 95}}, id="default-coerces"),
+        pytest.param(True, {"version": "1.10", "flag": "true", "meta": {"score": 95}}, id="keep-scalar-strings"),
+    ],
+)
+def test_generate_scalar_strings_in_prompt_record(keep_scalar_strings: bool, expected_record: dict) -> None:
+    generator, mock_resource_provider, mock_model, _, _, mock_prompt_renderer, mock_response_recipe = (
+        _create_generator_with_mocks(prompt="{{ version }} {{ flag }} {{ meta.score }}")
+    )
+    mock_resource_provider.run_config = RunConfig(keep_template_scalar_strings=keep_scalar_strings)
+    _setup_generate_mocks(mock_prompt_renderer, mock_response_recipe, mock_model)
+
+    generator.generate({"version": "1.10", "flag": "true", "meta": '{"score": 95}'})
+
+    assert mock_prompt_renderer.render.call_args_list[0].kwargs["record"] == expected_record
+
+
 def test_generate_passes_tool_alias() -> None:
     generator, mock_resource_provider, mock_model, _, _, mock_prompt_renderer, mock_response_recipe = (
         _create_generator_with_mocks(tool_alias="search")
