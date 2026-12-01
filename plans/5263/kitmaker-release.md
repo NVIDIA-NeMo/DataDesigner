@@ -29,6 +29,11 @@ gate. Automatic validation and publication follow that click.
    automation remove the pending notice, set latest/prerelease status, and
    dispatch docs, tutorial packaging and health checks for that exact tag.
 
+Installation checks execute release-package code in read-only jobs with no
+publishing or OIDC permissions. The separate promotion job rechecks the exact
+index files before editing the release and dispatching follow-up workflows.
+TestPyPI publication and its installation check use the same separation.
+
 Saving or editing a draft does not trigger GitHub Actions. To build before the
 human publication gate, explicitly run **Release Python packages** with
 `mode=prepare`, or use:
@@ -44,6 +49,16 @@ leaves the draft unpublished. Human notes are preserved. Tag pushes alone do
 not start this workflow. When the human publishes the GitHub release, the
 next run restores the original artifact bytes rather than rebuilding different
 archives; tests and package installation checks still run.
+
+Existing drafts are pinned to the resolved commit before the build starts;
+already-prepared drafts cannot be retargeted to another commit under the same
+version. Staging and promotion refresh release notes immediately before editing
+them so notes changed during a build or validation are preserved.
+
+Draft restoration runs in the trusted main job with write access, which GitHub
+requires to see drafts. An Actions artifact carries those original files into
+the read-only source build job. The original manifest digest remains bound to
+the later staging and Kitmaker jobs.
 
 ## Optional TestPyPI rehearsal
 
@@ -123,10 +138,26 @@ its UUID immediately afterward. They contain request digests, encrypted UUIDs
 and states, never tokens, owner email, raw Portal responses or internal logs.
 An uncertain POST with no saved UUID blocks resubmission. The `record-uuid`
 command accepts an original UUID only after its Portal project and all artifact
-URLs match the saved intent. Fernet protects UUIDs because Portal status lookups
+URLs match the saved intent. Recovery also compares Portal's authenticated
+original request (project release history) against the owner, artifact URLs,
+publication mode and mirroring strategy, and refuses UUIDs already bound to a
+different request. Fernet protects UUIDs because Portal status lookups
 may be anonymous. The wrapping secret defaults to the Portal token; retain it
 via `KITMAKER_VAULT_STATE_SECRET` when rotating tokens while releases still need
 recovery.
+
+An explicit 400/401/403/404/422 rejection is recorded separately, with authenticated
+evidence that Portal did not accept that attempt. After correcting access or
+inputs, rerun the command; a new intent records the next attempt without deleting
+history. Transport failures, HTTP 408/409/429, and server errors remain uncertain
+and cannot be replayed automatically. A rejected attempt never authorizes a
+later attempt whose own outcome is unknown.
+
+Before a new upload, both the local client and GitHub recovery check earlier
+uploads for the same project across batch and single-file receipt names. An
+unknown request or a batch with active jobs must be resolved first. Once any
+single-file publication exists, do not return to a new full-batch upload; retry
+the remaining missing filenames individually.
 
 Retries restore original public artifacts, not rebuilds. If initial GitHub asset
 staging was interrupted, recover the original `release-distributions` Actions

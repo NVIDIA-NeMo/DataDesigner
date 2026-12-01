@@ -86,6 +86,11 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
         "existing_tag": True,
         "changed_workflows": False,
         "hide_draft": False,
+        "read_only": False,
+        "http_error": 0,
+        "active_uuids": set(),
+        "active_job_uuids": set(),
+        "expose_upload_mode": False,
     }
 
     def execute(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
@@ -109,12 +114,13 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                 elif "/collaborators/" in command[-1]:
                     result = {"role_name": state["role"]}
                 elif "/releases?" in command[-1]:
-                    result = [[state["info"]]] if state["info"] else [[]]
+                    visible = state["info"] and not (state["read_only"] and state["info"].get("draft"))
+                    result = [[state["info"]]] if visible else [[]]
                 elif "/environments/" in command[-1]:
                     result = state["environment"]
                 elif "/assets?" in command[-1]:
                     result = [[{"name": name} for name in state["assets"]]]
-                elif state["info"] and not (state["hide_draft"] and state["info"]["draft"]):
+                elif state["info"] and not ((state["hide_draft"] or state["read_only"]) and state["info"]["draft"]):
                     result = state["info"]
                 else:
                     return subprocess.CompletedProcess(command, 1, b"", b"HTTP 404: Not Found")
@@ -138,6 +144,8 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
             elif command[2] == "download":
                 result = state["assets"][command[command.index("--pattern") + 1]]
             elif command[2] == "edit":
+                if "--target" in command:
+                    state["info"]["target_commitish"] = command[command.index("--target") + 1]
                 if "--draft=false" in command:
                     state["info"]["draft"] = False
                 if "--notes-file" in command:
@@ -148,12 +156,23 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                 if "--request" in command:
                     payload = json.loads(command[command.index("--data-binary") + 1])
                     assert any(name.endswith("-submitting.json") for name in state["assets"])
+                    if status := state["http_error"]:
+                        return subprocess.CompletedProcess(
+                            command, 22, '{"detail":"Rejected"}', f"HTTP {status}\nKITMAKER_HTTP_STATUS:{status}\n"
+                        )
                     state["posts"].append(payload)
                     if state["lost_response"]:
                         return subprocess.CompletedProcess(command, 28, "", "Request timed out")
                     result = {"release_uuid": str(UUID(int=len(state["posts"])))}
                 elif command[-1].endswith("/projects"):
                     result = {"projects": []}
+                elif command[-1].endswith("/releases"):
+                    project_id = int(command[-1].split("/")[-2])
+                    result = [
+                        {"uuid": str(UUID(int=index)), "project_id": project_id, "payload": payload}
+                        for index, payload in enumerate(state["posts"], 1)
+                        if RELEASE.portal.PROJECTS.index(payload["project_name"]) + 1 == project_id
+                    ]
                 else:
                     index = UUID(command[-1].rsplit("/", 1)[-1]).int - 1
                     payload = state["posts"][index]
@@ -164,10 +183,19 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                     }
                     if index + 1 in state["failed_uuids"]:
                         result["status"] = "failed"
+                        result["jobs"][-1]["status"] = "failed"
                     elif state["fail_next_validation"]:
                         state["fail_next_validation"] = False
                         state["failed_uuids"].add(index + 1)
                         result["status"] = "failed"
+                        result["jobs"][-1]["status"] = "failed"
+                    if index + 1 in state["active_uuids"]:
+                        result["status"] = "in_progress"
+                    if index + 1 in state["active_job_uuids"]:
+                        result["jobs"][0]["status"] = "failed"
+                        result["jobs"][-1]["status"] = "in_progress"
+                    if state["expose_upload_mode"]:
+                        result["upload"] = payload["payload"][0]["upload"]
                 return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
             assert "input" not in kwargs, "Portal credentials must never reach the artifact host"
             result = state["assets"][command[-1].rsplit("/", 1)[-1]]
@@ -304,6 +332,32 @@ def test_prepared_bytes_are_restored_without_rebuilding(distributions: Path, rem
     assert not any(command[:2] == ["uv", "build"] for command in remote["commands"])
 
 
+def test_draft_restoration_runs_with_write_access_before_read_only_builds(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    jobs = workflow["jobs"]
+    assert jobs["resolve"]["permissions"]["contents"] == "write"
+    assert jobs["build"]["permissions"]["contents"] == "read"
+    assert all(
+        step.get("with", {}).get("ref") == "main"
+        for step in jobs["resolve"]["steps"]
+        if "actions/checkout@" in step.get("uses", "")
+    )
+    assert any(step.get("id") == "reuse" for step in jobs["resolve"]["steps"])
+    assert not any(
+        "reuse" in step.get("run", "") or "GH_TOKEN" in step.get("env", {}) for step in jobs["build"]["steps"]
+    )
+    assert any(step.get("with", {}).get("name") == "prepared-distributions" for step in jobs["build"]["steps"])
+    assert "needs.resolve.outputs.prepared_manifest_sha256" in jobs["build"]["outputs"]["manifest_sha256"]
+    assert invoke("stage", distributions) == 0
+    remote["hide_draft"] = True
+    assert invoke("reuse", distributions) == 0
+    outputs = (distributions / "outputs").read_text()
+    expected = hashlib.sha256((distributions / RELEASE.MANIFEST).read_bytes()).hexdigest()
+    assert "reused=true" in outputs and f"manifest_sha256={expected}" in outputs
+
+
 def test_partial_staging_cannot_be_rebuilt_silently(distributions: Path, remote: dict[str, Any]) -> None:
     assert invoke("stage", distributions) == 0
     del remote["assets"][RELEASE.MANIFEST]
@@ -343,6 +397,18 @@ def test_new_draft_tag_needs_no_git_ref_creation(distributions: Path, remote: di
     assert invoke("resolve", distributions) == 0
     assert any("origin/feature/rc^{commit}" in command for command in remote["commands"])
     assert not any("POST" in command for command in remote["commands"])
+    assert remote["info"]["target_commitish"] == COMMIT
+
+
+def test_prepared_draft_cannot_be_retargeted_to_another_commit(distributions: Path, remote: dict[str, Any]) -> None:
+    assert invoke("stage", distributions) == 0
+    name = RELEASE.MANIFEST
+    metadata = json.loads(remote["assets"][name])
+    metadata["commit"] = "c" * 40
+    remote["assets"][name] = json.dumps(metadata).encode()
+    remote["commands"].clear()
+    assert invoke("resolve", distributions) == 1
+    assert not any(command[1:3] == ["release", "edit"] for command in remote["commands"])
 
 
 @pytest.mark.parametrize("problem", ["draft", "missing_tag", "changed_tag", "off_main_dispatch"])
@@ -499,6 +565,243 @@ def test_new_validation_attempt_cannot_bypass_an_uncertain_submission(
     assert len(remote["posts"]) == 1
 
 
+def test_single_file_retry_cannot_bypass_an_unknown_batch(distributions: Path, remote: dict[str, Any]) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("validate", distributions) == 0
+    remote["lost_response"] = True
+    assert invoke("publish", distributions) == 1
+    remote["lost_response"] = False
+    assert (
+        invoke("publish", distributions / "fresh-runner", "--artifact", f"data_designer_config-{VERSION}.tar.gz") == 1
+    )
+    assert sum(post["payload"][0]["upload"] for post in remote["posts"]) == 1
+
+
+@pytest.mark.parametrize("active", ["active_uuids", "active_job_uuids"])
+def test_single_file_retry_waits_for_every_job_in_earlier_batch(
+    active: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    remote[active].add(5)
+    remote["failed_uuids"].add(5)
+    assert invoke("publish", distributions) == 1
+    assert (
+        invoke("publish", distributions / "fresh-runner", "--artifact", f"data_designer_config-{VERSION}.tar.gz") == 1
+    )
+    assert sum(post["payload"][0]["upload"] for post in remote["posts"]) == 1
+
+
+def test_single_file_retry_is_allowed_after_terminal_partial_failure(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    remote["failed_uuids"].add(5)
+    assert invoke("publish", distributions) == 1
+    assert (
+        invoke("publish", distributions / "fresh-runner", "--artifact", f"data_designer_config-{VERSION}.tar.gz") == 0
+    )
+    assert sum(post["payload"][0]["upload"] for post in remote["posts"]) == 2
+
+
+def test_full_batch_cannot_replay_a_completed_single_file_upload(distributions: Path, remote: dict[str, Any]) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("publish", distributions, "--artifact", f"data_designer_config-{VERSION}.tar.gz") == 0
+    assert invoke("publish", distributions / "fresh-runner") == 1
+    assert sum(post["payload"][0]["upload"] for post in remote["posts"]) == 1
+
+
+@pytest.mark.parametrize("operation", ["validate", "publish"])
+def test_explicit_rejection_is_retriable_from_a_fresh_runner(
+    operation: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    if operation == "publish":
+        assert invoke("validate", distributions) == 0
+    remote["http_error"] = 403
+    assert invoke(operation, distributions) == 1
+    rejected = [name for name in remote["assets"] if name.endswith("-rejected.json")]
+    assert len(rejected) == 1
+    assert b"owner@nvidia.com" not in remote["assets"][rejected[0]]
+    remote["http_error"] = 0
+    fresh = distributions / "fresh-runner"
+    assert invoke(operation, fresh) == 0
+    posts = len(remote["posts"])
+    assert invoke(operation, distributions / "another-runner") == 0
+    assert len(remote["posts"]) == posts
+    assert any("-retry-1-" in name and name.endswith("-accepted.json") for name in remote["assets"])
+
+
+def test_rejected_then_uncertain_retry_cannot_reuse_old_rejection(distributions: Path, remote: dict[str, Any]) -> None:
+    publish_draft(distributions, remote)
+    remote["http_error"] = 403
+    assert invoke("validate", distributions) == 1
+    remote["http_error"] = 0
+    remote["lost_response"] = True
+    assert invoke("validate", distributions / "fresh-runner") == 1
+    remote["lost_response"] = False
+    assert invoke("validate", distributions / "third-runner") == 1
+    assert invoke("validate", distributions / "fourth-runner", "--validation-attempt", "2") == 1
+    assert len(remote["posts"]) == 1
+
+
+def test_repeated_rejections_keep_each_attempt_and_then_resume(distributions: Path, remote: dict[str, Any]) -> None:
+    publish_draft(distributions, remote)
+    remote["http_error"] = 403
+    for _ in range(3):
+        assert invoke("validate", distributions) == 1
+    assert sum(name.endswith("-rejected.json") for name in remote["assets"]) == 3
+    remote["http_error"] = 0
+    assert invoke("validate", distributions) == 0
+    assert len(remote["posts"]) == 4
+    assert any("-retry-3-" in name and name.endswith("-accepted.json") for name in remote["assets"])
+
+
+def test_tampered_rejection_does_not_authorize_resubmission(distributions: Path, remote: dict[str, Any]) -> None:
+    publish_draft(distributions, remote)
+    remote["http_error"] = 403
+    assert invoke("validate", distributions) == 1
+    name = next(name for name in remote["assets"] if name.endswith("-rejected.json"))
+    record = json.loads(remote["assets"][name])
+    record["encrypted_rejection"] = "forged"
+    remote["assets"][name] = json.dumps(record).encode()
+    remote["http_error"] = 0
+    assert invoke("validate", distributions) == 1
+    assert not remote["posts"]
+
+
+@pytest.mark.parametrize("known_uuid", [True, False])
+def test_validation_uuid_cannot_be_recovered_as_publication(
+    known_uuid: bool, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("validate", distributions) == 0
+    remote["lost_response"] = True
+    assert invoke("publish", distributions) == 1
+    remote["lost_response"] = False
+    if not known_uuid:
+        name = next(
+            name
+            for name in remote["assets"]
+            if "data-designer-config-dry-run" in name and name.endswith("-accepted.json")
+        )
+        del remote["assets"][name]
+    before = len(remote["assets"])
+    assert (
+        invoke(
+            "record-uuid", distributions, "--receipt", "data-designer-config-publish.json", "--uuid", str(UUID(int=1))
+        )
+        == 1
+    )
+    assert len(remote["assets"]) == before
+
+
+def test_correct_original_publication_uuid_is_recovered_without_replay(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("validate", distributions) == 0
+    remote["lost_response"] = True
+    assert invoke("publish", distributions) == 1
+    remote["lost_response"] = False
+    assert (
+        invoke(
+            "record-uuid", distributions, "--receipt", "data-designer-config-publish.json", "--uuid", str(UUID(int=5))
+        )
+        == 0
+    )
+    assert invoke("publish", distributions) == 0
+    assert len(remote["posts"]) == 8
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "upload",
+        "pic",
+        "mirroring_strategy",
+        "wrong_project",
+        "missing_record",
+        "missing_payload",
+        "malformed_entries",
+        "malformed_history",
+        "project_name",
+    ],
+)
+def test_recovery_checks_the_authenticated_original_request(
+    change: str, distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("validate", distributions) == 0
+    remote["lost_response"] = True
+    assert invoke("publish", distributions) == 1
+    remote["lost_response"] = False
+    original = RELEASE.portal.api_request
+
+    def request(path: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        result = original(path, token, payload)
+        if path == "projects/1/releases" and payload is None:
+            result = json.loads(json.dumps(result))
+            record = next(item for item in result["releases"] if item["uuid"] == str(UUID(int=5)))
+            if change in {"upload", "pic", "mirroring_strategy"}:
+                record["payload"]["payload"][0][change] = {
+                    "upload": False,
+                    "pic": "other@nvidia.com",
+                    "mirroring_strategy": "claim-project",
+                }[change]
+            elif change == "wrong_project":
+                record["project_id"] = 999
+            elif change == "missing_record":
+                result["releases"].remove(record)
+            elif change == "missing_payload":
+                record["payload"] = None
+            elif change == "malformed_entries":
+                record["payload"]["payload"] = [None, None]
+            elif change == "malformed_history":
+                result["releases"] = None
+            else:
+                record["payload"]["project_name"] = "another-project"
+        return result
+
+    monkeypatch.setattr(RELEASE.portal, "api_request", request)
+    count = len(remote["assets"])
+    assert (
+        invoke(
+            "record-uuid", distributions, "--receipt", "data-designer-config-publish.json", "--uuid", str(UUID(int=5))
+        )
+        == 1
+    )
+    assert len(remote["assets"]) == count
+
+
+def test_recovery_accepts_reordered_payloads_with_portal_default_fields(
+    distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("validate", distributions) == 0
+    remote["lost_response"] = True
+    assert invoke("publish", distributions) == 1
+    remote["lost_response"] = False
+    original = RELEASE.portal.api_request
+
+    def request(path: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        result = original(path, token, payload)
+        if path == "projects/1/releases" and payload is None:
+            result = json.loads(json.dumps(result))
+            for record in result["releases"]:
+                record["payload"]["payload"].reverse()
+                for item in record["payload"]["payload"]:
+                    item.update(size="small", publish_to="both_devzone_pypi")
+        return result
+
+    monkeypatch.setattr(RELEASE.portal, "api_request", request)
+    assert (
+        invoke(
+            "record-uuid", distributions, "--receipt", "data-designer-config-publish.json", "--uuid", str(UUID(int=5))
+        )
+        == 0
+    )
+
+
 def test_changed_publish_configuration_cannot_evade_previous_submission(
     distributions: Path, remote: dict[str, Any]
 ) -> None:
@@ -543,6 +846,52 @@ def test_finish_cannot_promote_an_incomplete_release(failure: str, distributions
     assert not any("--prerelease=false" in command for command in remote["commands"])
 
 
+def test_automated_promotion_checks_indexes_without_executing_package_code(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("promote", distributions) == 0
+    assert "install" not in remote
+    assert RELEASE.PENDING not in remote["info"]["body"]
+    assert not any(command[0] == "uv" for command in remote["commands"])
+
+
+def test_promotion_preserves_notes_edited_during_verification(distributions: Path, remote: dict[str, Any]) -> None:
+    publish_draft(distributions, remote)
+    release = RELEASE.GitHubRelease(VERSION, distributions)
+    remote["info"]["body"] = "Updated by a maintainer\n\n" + RELEASE.PENDING
+    RELEASE.finish(release, VERSION)
+    assert remote["info"]["body"].strip() == "Updated by a maintainer"
+
+
+def test_staging_preserves_notes_edited_while_assets_are_uploaded(
+    distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote["info"] = {"id": 1, "tag_name": "v" + VERSION, "draft": True, "body": "Original notes"}
+    original = RELEASE.subprocess.run
+
+    def execute(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        result = original(command, **kwargs)
+        if command[:3] == ["gh", "release", "upload"]:
+            remote["info"]["body"] = "Updated while uploading"
+        return result
+
+    monkeypatch.setattr(RELEASE.subprocess, "run", execute)
+    assert invoke("stage", distributions) == 0
+    assert remote["info"]["body"].startswith("Updated while uploading")
+
+
+@pytest.mark.parametrize("failure", ["index_missing", "index_bad_hash"])
+def test_promotion_requires_matching_files_after_read_only_installation(
+    failure: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    remote[failure] = True
+    assert invoke("promote", distributions) == 1
+    assert RELEASE.PENDING in remote["info"]["body"]
+    assert "install" not in remote
+
+
 def test_portal_preflight_requires_no_public_release(distributions: Path, remote: dict[str, Any]) -> None:
     assert invoke("check-access", distributions) == 0
     assert not remote["info"] and not remote["assets"] and not remote["posts"]
@@ -579,7 +928,17 @@ def test_release_workflow_protects_publication_and_orders_follow_up_jobs() -> No
     assert "build" in jobs["github-assets"]["needs"]
     assert all("environment" not in jobs[name] for name in ("resolve", "build", "github-assets", "complete"))
     assert "validate" in jobs["publish"]["needs"]
-    assert "publish" in jobs["complete"]["needs"]
+    assert "publish" in jobs["verify"]["needs"]
+    assert "verify" in jobs["complete"]["needs"]
+    assert "test-pypi" in jobs["test-pypi-verify"]["needs"]
+    for name in ("build", "verify", "test-pypi-verify"):
+        assert jobs[name]["permissions"] == {"contents": "read"}
+    assert any(" promote " in step.get("run", "") for step in jobs["complete"]["steps"])
+    assert not any(" finish " in step.get("run", "") for step in jobs["complete"]["steps"])
+    assert not any(
+        "actions/checkout@" in step.get("uses", "") or "uv run" in step.get("run", "")
+        for step in jobs["test-pypi"]["steps"]
+    )
     reusable = yaml.load((workflows / "kitmaker.yml").read_text(), Loader=yaml.BaseLoader)
     assert reusable["jobs"]["kitmaker"]["environment"] == "kitmaker"
     assert jobs["publish"]["uses"].endswith("kitmaker.yml@main")

@@ -57,6 +57,7 @@ def curl(monkeypatch: pytest.MonkeyPatch, prepared: Path) -> dict[str, Any]:
         "requests": [],
         "staged_changed": False,
         "submission_error": False,
+        "http_error": 0,
     }
 
     def request(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
@@ -66,6 +67,10 @@ def curl(monkeypatch: pytest.MonkeyPatch, prepared: Path) -> dict[str, Any]:
             assert TOKEN not in " ".join(command)
             assert f"Bearer {TOKEN}" in kwargs["input"]
             if "--request" in command:
+                if status := state["http_error"]:
+                    return subprocess.CompletedProcess(
+                        command, 22, '{"detail":"Rejected"}', f"HTTP {status}\nKITMAKER_HTTP_STATUS:{status}\n"
+                    )
                 payload = json.loads(command[command.index("--data-binary") + 1])
                 state["posts"].append(payload)
                 if state["submission_error"]:
@@ -161,6 +166,126 @@ def test_unknown_submission_is_not_blindly_retried(
     with pytest.raises(RELEASE.ReleaseError, match="Submission outcome unknown"):
         RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False)
     assert len(curl["posts"]) == 1
+
+
+@pytest.mark.parametrize("upload", [False, True])
+def test_confirmed_rejection_can_retry_without_an_original_uuid(
+    upload: bool, prepared: Path, project_config: dict[str, Any], curl: dict[str, Any]
+) -> None:
+    if upload:
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False)
+    curl["http_error"] = 403
+    with pytest.raises(RELEASE.RequestRejected):
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=upload)
+    curl["http_error"] = 0
+    RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=upload)
+    count = len(curl["posts"])
+    RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=upload)
+    assert len(curl["posts"]) == count
+    archived = list(prepared.glob("*-rejected-*.json"))
+    assert len(archived) == 1
+    assert json.loads(archived[0].read_text())["http_status"] == 403
+
+
+def test_unknown_retry_after_rejection_is_not_treated_as_rejected(
+    prepared: Path, project_config: dict[str, Any], curl: dict[str, Any]
+) -> None:
+    curl["http_error"] = 403
+    with pytest.raises(RELEASE.RequestRejected):
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False)
+    curl["http_error"] = 0
+    curl["submission_error"] = True
+    with pytest.raises(RELEASE.ReleaseError, match="Request timed out"):
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False)
+    curl["submission_error"] = False
+    with pytest.raises(RELEASE.ReleaseError, match="Submission outcome unknown"):
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False)
+    assert len(curl["posts"]) == 1
+
+
+def test_local_single_artifact_retry_cannot_bypass_an_unknown_batch(
+    prepared: Path, project_config: dict[str, Any], curl: dict[str, Any]
+) -> None:
+    RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False)
+    curl["submission_error"] = True
+    with pytest.raises(RELEASE.ReleaseError, match="Request timed out"):
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=True)
+    curl["submission_error"] = False
+    filename = f"data_designer_config-{VERSION}.tar.gz"
+    RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False, filename=filename)
+    with pytest.raises(RELEASE.ReleaseError, match="earlier publication outcome is unknown"):
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=True, filename=filename)
+    assert sum(post["payload"][0]["upload"] for post in curl["posts"]) == 1
+
+
+def test_local_full_batch_cannot_replay_a_completed_single_file_upload(
+    prepared: Path, project_config: dict[str, Any], curl: dict[str, Any]
+) -> None:
+    filename = f"data_designer_config-{VERSION}.tar.gz"
+    RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False, filename=filename)
+    RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=True, filename=filename)
+    RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False)
+    with pytest.raises(RELEASE.ReleaseError, match="prior upload exists"):
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=True)
+    assert sum(post["payload"][0]["upload"] for post in curl["posts"]) == 1
+
+
+@pytest.mark.parametrize(
+    "http_status,is_post,exit_code,rejected",
+    [
+        (400, True, 22, True),
+        (401, True, 22, True),
+        (403, True, 22, True),
+        (404, True, 22, True),
+        (422, True, 22, True),
+        (408, True, 22, False),
+        (409, True, 22, False),
+        (429, True, 22, False),
+        (500, True, 22, False),
+        (503, True, 22, False),
+        (403, False, 22, False),
+        (403, True, 28, False),
+    ],
+)
+def test_only_confirmed_post_rejections_allow_another_attempt(
+    http_status: int, is_post: bool, exit_code: int, rejected: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request = Mock(
+        return_value=subprocess.CompletedProcess(
+            ["curl"], exit_code, TOKEN, f"{TOKEN}\nKITMAKER_HTTP_STATUS:{http_status}\n"
+        )
+    )
+    monkeypatch.setattr(RELEASE.subprocess, "run", request)
+    with pytest.raises(RELEASE.ReleaseError) as exc:
+        RELEASE.api_request("projects/1/releases" if is_post else "status/uuid", TOKEN, {} if is_post else None)
+    assert isinstance(exc.value, RELEASE.RequestRejected) is rejected
+    assert TOKEN not in str(exc.value)
+    assert "--write-out" in request.call_args.args[0]
+
+
+@pytest.mark.parametrize("token", ["", "invalid\ntoken", 'invalid"token', "invalid\\token"])
+def test_invalid_credentials_do_not_create_unknown_submissions(
+    token: str, prepared: Path, project_config: dict[str, Any], curl: dict[str, Any]
+) -> None:
+    with pytest.raises(RELEASE.ReleaseError, match="KITMAKER_API_TOKEN"):
+        RELEASE.release(VERSION, prepared, project_config, STAGING, token, upload=False)
+    assert not curl["requests"]
+    assert not list(prepared.glob("*-dry-run.json"))
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {"status": "in_progress", "jobs": [{"status": "success"}]},
+        {"status": "failed", "jobs": [{"status": "failed"}, {"status": "in_progress"}]},
+        {"status": "completed", "jobs": []},
+        {"status": "completed", "jobs": None},
+        {"status": "unknown", "jobs": [{"status": "success"}]},
+        {"status": "completed", "jobs": [None]},
+    ],
+)
+def test_terminal_status_requires_all_jobs_to_have_stopped(response: dict[str, Any]) -> None:
+    assert not RELEASE.is_terminal(response)
 
 
 def test_polling_timeout_resumes_the_existing_uuid(

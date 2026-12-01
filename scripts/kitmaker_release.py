@@ -31,10 +31,27 @@ from zipfile import BadZipFile, ZipFile
 ROOT = Path(__file__).resolve().parents[1]
 API = "https://kitmaker-portal.nvidia.com/api/v0"
 PROJECTS = ("data-designer-config", "data-designer-engine", "data-designer-slurm", "data-designer")
+REJECTED_HTTP_STATUSES = {400, 401, 403, 404, 422}
 
 
 class ReleaseError(Exception):
     """An actionable preparation, validation, or Portal error."""
+
+
+class RequestRejected(ReleaseError):
+    """A documented client error confirming that Portal did not accept a POST."""
+
+    http_status: int
+
+    def __init__(self, message: str, http_status: int) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+
+
+def validate_token(token: str) -> None:
+    """Reject missing or unsafe credentials before persisting any submission intent."""
+    if not token or any(character in token for character in '\r\n"\\'):
+        raise ReleaseError("Set KITMAKER_API_TOKEN to the service-account token retrieved from Vault.")
 
 
 def run(command: list[str], root: Path = ROOT) -> str:
@@ -148,11 +165,21 @@ def staged_url(base_url: str, filename: str) -> str:
 
 def api_request(path: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """Call Portal without exposing credentials in process arguments or release records."""
-    if not token or any(character in token for character in '\r\n"\\'):
-        raise ReleaseError("Set KITMAKER_API_TOKEN to the service-account token retrieved from Vault.")
+    validate_token(token)
     if path.startswith("status/") and os.environ.get("GITHUB_ACTIONS") == "true":
         print(f"::add-mask::{path.rsplit('/', 1)[-1]}", flush=True)
-    command = ["curl", "--fail-with-body", "--silent", "--show-error", "--max-time", "60", "--header", "@-"]
+    command = [
+        "curl",
+        "--fail-with-body",
+        "--silent",
+        "--show-error",
+        "--max-time",
+        "60",
+        "--header",
+        "@-",
+        "--write-out",
+        "%{stderr}\\nKITMAKER_HTTP_STATUS:%{http_code}\\n",
+    ]
     if payload is not None:
         command += ["--request", "POST", "--data-binary", json.dumps(payload)]
     result = subprocess.run(
@@ -164,11 +191,20 @@ def api_request(path: str, token: str, payload: dict[str, Any] | None = None) ->
     )
     output = result.stdout.replace(token, "<redacted>")
     if result.returncode:
-        details = result.stderr if os.environ.get("GITHUB_ACTIONS") == "true" else result.stderr + output
-        raise ReleaseError(f"Portal request failed: {details.replace(token, '<redacted>')}")
+        match = re.search(r"\nKITMAKER_HTTP_STATUS:(\d{3})\n?$", result.stderr)
+        http_status = int(match[1]) if match else 0
+        stderr = result.stderr[: match.start()] if match else result.stderr
+        details = stderr if os.environ.get("GITHUB_ACTIONS") == "true" else stderr + output
+        message = f"Portal request failed (HTTP {http_status or 'unknown'}): {details.replace(token, '<redacted>')}"
+        if payload is not None and result.returncode == 22 and http_status in REJECTED_HTTP_STATUSES:
+            raise RequestRejected(message, http_status)
+        raise ReleaseError(message)
     response = json.loads(output)
-    if path == "projects" and isinstance(response, list):
-        return {"projects": response}
+    if payload is None and isinstance(response, list):
+        if path == "projects":
+            return {"projects": response}
+        if re.fullmatch(r"projects/\d+/releases", path):
+            return {"releases": response}
     if not isinstance(response, dict):
         raise ReleaseError("Portal returned an unexpected response; inspect the release in Portal before retrying.")
     return response
@@ -243,6 +279,46 @@ def wait_for_release(
     raise ReleaseError(f"Polling timed out; remote work may continue. Rerun the same command to resume {uuid}.")
 
 
+def is_terminal(response: dict[str, Any]) -> bool:
+    """Require a terminal batch and no artifact job that can still publish."""
+    jobs = response.get("jobs")
+    return (
+        response.get("status") in {"completed", "failed"}
+        and isinstance(jobs, list)
+        and bool(jobs)
+        and all(
+            isinstance(job, dict)
+            and job.get("status") in {"completed", "success", "failed", "canceled", "cancelled", "skipped"}
+            for job in jobs
+        )
+    )
+
+
+def guard_local_publication(directory: Path, path: Path, identity: dict[str, Any], token: str) -> None:
+    """Do not let another receipt name bypass an unresolved upload for this project."""
+    for other in directory.glob("*-publish*.json"):
+        if other == path or other.name.startswith("kitmaker-"):
+            continue
+        receipt = json.loads(other.read_text())
+        if receipt["identity"]["payload"]["project_name"] != identity["payload"]["project_name"]:
+            continue
+        if (
+            not receipt.get("release_uuid")
+            and receipt.get("status") == "rejected"
+            and receipt.get("http_status") in REJECTED_HTTP_STATUSES
+        ):
+            continue
+        uuid = receipt.get("release_uuid")
+        if not uuid:
+            raise ReleaseError(f"An earlier publication outcome is unknown: {other}. Recover its original UUID first.")
+        if not is_terminal(api_request(f"status/{uuid}", token)):
+            raise ReleaseError(f"An earlier publication is still running: {other}. Resume its original UUID first.")
+        if path.name == f"{identity['payload']['project_name']}-publish.json":
+            raise ReleaseError(
+                "A prior upload exists for this project. Inspect both indexes and retry only missing artifacts."
+            )
+
+
 def release(
     version: str,
     directory: Path,
@@ -259,6 +335,7 @@ def release(
     restore: Callable[[Path, dict[str, Any]], dict[str, Any] | None] | None = None,
 ) -> None:
     """Validate or publish prepared artifacts, resuming existing UUIDs instead of repeating POSTs."""
+    validate_token(token)
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     if manifest["version"] != version:
         raise ReleaseError("Prepared version differs from the requested version.")
@@ -320,6 +397,14 @@ def release(
         if path.exists():
             receipt = json.loads(path.read_text(encoding="utf-8"))
             if (
+                not receipt.get("release_uuid")
+                and receipt.get("status") == "rejected"
+                and receipt.get("http_status") in REJECTED_HTTP_STATUSES
+            ):
+                path.replace(path.with_name(f"{path.stem}-rejected-{time.time_ns()}.json"))
+        if path.exists():
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            if (
                 not upload
                 and receipt.get("release_uuid")
                 and receipt.get("status") in {"failed", "completed"}
@@ -343,13 +428,22 @@ def release(
                 print(f"Already completed: {path.name} ({uuid})")
                 continue
         else:
+            if upload:
+                guard_local_publication(directory, path, identity, token)
             receipt = {"identity": identity, "status": "submitting"}
             # An exclusive record prevents an interrupted POST from being blindly replayed.
             with path.open("x", encoding="utf-8") as stream:
                 json.dump(receipt, stream, indent=2)
             if checkpoint is not None:
                 checkpoint(path, receipt)
-            response = api_request(f"projects/{project_id}/releases", token, identity["payload"])
+            try:
+                response = api_request(f"projects/{project_id}/releases", token, identity["payload"])
+            except RequestRejected as exc:
+                receipt.update(status="rejected", http_status=exc.http_status)
+                save_json(path, receipt)
+                if checkpoint is not None:
+                    checkpoint(path, receipt)
+                raise
             uuid = str(UUID(response["release_uuid"]))
             if os.environ.get("GITHUB_ACTIONS") == "true":
                 print(f"::add-mask::{uuid}", flush=True)
