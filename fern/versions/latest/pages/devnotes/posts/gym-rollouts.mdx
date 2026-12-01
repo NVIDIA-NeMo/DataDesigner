@@ -17,9 +17,11 @@ A rollout records what an agent tried, what its tools returned, and how the task
 
 {/* more */}
 
-In this example, we deliberately generate faulty Python so we can collect rollouts of an agent diagnosing and fixing a reproducible bug. We ask Kimi K3.1 Pro to inject a specific defect into each starter and keep the scripts that produce a public-test mismatch. Pi, driven by Nemotron 3.5 Lightning, works on each task in a Gym-managed Docker sandbox. We save its commands, tool outputs, and edits, then check the exported file on held-out inputs. After curation, successful trajectories can serve as supervised fine-tuning examples of debugging with tools. The demo verifier runs candidate code in the same process as its checks. For reinforcement learning, keep scoring in a separate, trusted process.
+In this example, we deliberately generate faulty Python so we can collect rollouts of an agent diagnosing and fixing a reproducible bug. We ask Kimi K3.1 Pro to inject a specific defect into each starter. Pi, driven by Nemotron 3.5 Lightning, repairs the starters that reproduce a public-test mismatch in a Gym-managed Docker sandbox. We save its commands, tool outputs, and edits, then check the exported file on held-out inputs. After curation, successful trajectories can serve as supervised fine-tuning examples of debugging with tools. The demo verifier runs candidate code in the same process as its checks. For reinforcement learning, keep scoring in a separate, trusted process.
 
-![Two Data Designer runs connected by qualified tasks. The first generates Python and reproduces the bug. The second runs Pi in Gym and grades the exported repair in fresh containers.](/assets/gym-rollouts/pipeline.png)
+The recipe runs five columns in one Data Designer call. Each row records its qualification and verifier results and links to its rollout evidence. The qualification result determines whether to start a Gym session for that row.
+
+![One Data Designer run with five columns. Generate starter code, qualify it with the public test, run Pi in Gym, verify the exported file, and mark accepted rows. SkipConfig gates the rollout on qualification.](/assets/gym-rollouts/pipeline.png)
 
 ## Step 1. Build a repair task with a reproducible failure
 
@@ -44,11 +46,11 @@ elif row["updated_at"] >= latest[order_id]["updated_at"]:
 
 The second `Z01` record replaces the first because `>=` is true on a tie. The public test expects `Z01/pending` followed by `A01/packed`, and gets `Z01/shipped` followed by `A01/packed`.
 
-We compile each starter and run its family's public test in a network-disabled Docker container. A row qualifies when the test reports an output mismatch. This gives the agent a failure to reproduce and gives us a denominator when we report how many generated tasks made it to repair.
+A custom column compiles each starter, writes the task files, and runs the family's public test in a network-disabled Docker container. It records `qualification.status` as `qualified` when the test reports an output mismatch. This gives the agent a failure to reproduce and lets us count how many generated tasks make it to repair.
 
 ## Step 2. Collect the rollout with Gym
 
-The qualified tasks seed a second Data Designer run. The `rollout` column calls a local service through the Gym plugin. The service seeds a native Gym agent session, puts `clean.py`, `orders.csv`, and `public_test.py` into Pi's workspace, then activates Pi with the repair instructions. Each row gets its own sandbox, and all the sandboxes use the same prebuilt image.
+`SkipConfig` runs the `rollout` column only for qualified rows. The column sends the row ID to the recipe's local `/repair` route. The service starts a Gym agent session, puts `clean.py`, `orders.csv`, and `public_test.py` into Pi's workspace, then activates Pi with the repair instructions. Each rollout gets its own sandbox from the same prebuilt image.
 
 Pi gets the intended behavior and the public test. It can read files, run commands, and edit the workspace. On the `Z01` row, the `edit` tool rejected Pi's arguments. Pi applied the same change with Bash, inspected the file, and reran the test. That recovery is part of the saved rollout.
 
@@ -65,11 +67,23 @@ The service exports the edited file before closing the session. Gym removes the 
 
 A second `gym-resource` column checks the exported file. It reruns the public test and executes five held-out cases in fresh, network-disabled containers. The held-out cases cover newer records in both positions, equal dates, interleaved IDs and ties, and empty input. They also check that the function preserves its input.
 
-The first endpoint returns the rollout and exports the file. `rollout.status` records the plugin call status, while the verifier request reads the repair status from the decoded `rollout.response_json` string. The second endpoint reads the exported file by row ID and returns the test outcome.
+The recipe's `/verify` route reads the exported file by row ID. The plugin records the HTTP call outcome in `rollout.status`. The verifier request maps the repair outcome from `rollout.response_json.status`, which makes `verifier` depend on `rollout`. If qualification skips repair, Data Designer skips verification too and records `accepted = false`.
+
+Here is the column configuration once the builder has the seeds and model configuration. The recipe's `qualify` function uses `@dd.custom_column_generator` to declare its dependencies on `row_id`, `family`, and `starter_code`. It writes the task files and adds the public-test result to the row.
 
 ```python
+import data_designer.config as dd
 from data_designer_gym.config import GymResourceColumnConfig
 
+builder.add_column(dd.LLMTextColumnConfig(
+    name="starter_code", model_alias="generator", prompt=GENERATION_PROMPT,
+))
+builder.add_column(dd.CustomColumnConfig(
+    name="qualification",
+    generator_function=qualify,
+))
+
+skip_unqualified = "{{ qualification.status != 'qualified' }}"
 builder.add_column(
     GymResourceColumnConfig(
         name="rollout",
@@ -77,7 +91,7 @@ builder.add_column(
         route="/repair",
         row_id_column="row_id",
         request_columns={"row_id": "row_id"},
-        max_parallel_requests=3,
+        skip=dd.SkipConfig(when=skip_unqualified),
         timeout=245,
     )
 )
@@ -91,22 +105,29 @@ builder.add_column(
             "row_id": "row_id",
             "repair_status": "rollout.response_json.status",
         },
-        max_parallel_requests=3,
         timeout=60,
         response_protocol="gym-episode",
     )
 )
+builder.add_column(dd.ExpressionColumnConfig(
+    name="accepted",
+    dtype="bool",
+    expr="{{ verifier.episode_status == 'completed' and verifier.reward == 1 and verifier.mask_sample != true }}",
+    skip=dd.SkipConfig(when=skip_unqualified, value=False),
+))
+
+dataset = designer.create(builder, num_records=len(cases)).load_dataset()
 ```
 
 ### Worked example
 
-Data Designer sets `accepted` for a completed, unmasked verifier result with reward 1. The excerpts below select fields from the dataset row and combine them with saved evidence.
+Data Designer sets `accepted` for a completed, unmasked verifier result with reward 1. These excerpts show a row from the original experiment in the current recipe's schema, alongside its saved evidence.
 
 ```json
 {
   "row_id": "ties_keep_last-01",
   "family": "ties_keep_last",
-  "qualification": "qualified",
+  "qualification": { "status": "qualified" },
   "rollout": { "status": "completed" },
   "verifier": {
     "episode_status": "completed",
@@ -238,7 +259,7 @@ Data Designer sets `accepted` for a completed, unmasked verifier result with rew
 
 ## What happened in the run
 
-All 12 generated starters reproduced their public failure. Pi completed all 12 repairs, and Data Designer accepted every row after verification. We ran the same five held-out tests before and after each repair. The starters passed 32 of 60 checks, and the repairs passed all 60.
+In our original 12-task experiment, we ran generation and repair as separate Data Designer runs. All 12 starters reproduced their public failure. Pi completed all 12 repairs, and Data Designer accepted every row after verification. We ran the same five held-out tests before and after each repair. The starters passed 32 of 60 checks, and the repairs passed all 60.
 
 ![Paired held-out results for 12 tasks. Each cell is one check on one task. The starters passed 32 of 60 checks and the repairs passed all 60.](/assets/gym-rollouts/held-out-matrix.png)
 
@@ -270,6 +291,18 @@ In the original run, Gym and Docker ran on an Apple Silicon machine and called h
 
 The saved Gym responses also record the reasoning text exposed to Pi in the `summary` field of each reasoning item. We can curate and export that text with the corresponding tool calls and results for post-training.
 
+## Selecting trajectories with verifier feedback
+
+We used Gym's [Wordle environment](https://github.com/NVIDIA-NeMo/Gym/tree/1bc262ada7a419fdcf60f6b31d85cb717c939682/environments/wordle) to collect several trajectories for the same task. The agent has six guesses to find a hidden word and gets letter feedback after each guess. We exported two fixed puzzles from Gym's example data with `GymTaskProcessorConfig`, collected three rollouts per puzzle with Nemotron 3.5 Lightning using Gym's `--num-repeats 3`, and joined the results back to the task rows with `data-designer-gym ingest`. Gym rewards faster solves and deducts points for guesses that ignore earlier feedback.
+
+| Rollout for `VIRUS` | Outcome | Guesses | Gym reward |
+| --- | --- | ---: | ---: |
+| 1 | Solved | 6 | 0.83 |
+| 2 | Unsolved | 6 | 0.00 |
+| 3 | Solved | 5 | 1.20 |
+
+We filtered the ingested rows to successful, unmasked games and kept the highest reward per `scenario_id`. For `VIRUS`, that was rollout 3. The selected example retains the guesses and tool feedback that led to the solution. The other puzzle, `CHUMP`, was solved in all three rollouts, and the highest-reward one solved it in three guesses.
+
 ## Composing multi-step workflows
 
 A `gym-resource` column can call an individual HTTP route on a Gym service, such as `/verify` or a task-specific tool route. That lets us put Gym calls between generation steps and use the feedback to improve the next candidate.
@@ -282,9 +315,7 @@ With a fixed number of passes, each step can be a column, so the candidates and 
 
 ## Taking the workflow to Slurm
 
-For a larger run, [`data-designer-slurm`](/slurm/overview) can launch the starter-generation recipe on a cluster. Use a Slurm array to split the prompts into shards, then qualify the generated starters and write out the task files. Hosted generators can run from CPU allocations, and the same extension can provision vLLM servers for locally served model aliases.
-
-The Slurm extension requires at least one configured Data Designer model. The repair stage calls Gym through plugin columns and declares zero models. Running repair on Slurm would require a separate worker setup that assigns each worker a disjoint seed shard and connects it to reachable Gym services. The measurements above are from the local run.
+For a larger run, [`data-designer-slurm`](/slurm/overview) can launch Data Designer workers on a cluster and provision vLLM servers for model aliases. To run this workflow across workers, give each worker disjoint seed rows, a separate artifact directory, a container runtime for the tests, and access to the Gym and recipe services. The measurements above are from local runs.
 
 ## What's next
 
@@ -296,7 +327,7 @@ The Slurm extension requires at least one configured Data Designer model. The re
 
 Inspect the [worked example](#worked-example) to see the public mismatch, tool calls, and verifier result. To run the prototype, follow the [Python repair rollout recipe](/recipes/code-generation/gym-python-repair). It includes a three-task smoke test and pins Data Designer, the Gym and plugin revisions, and Pi.
 
-The recipe uses OpenRouter for [Kimi K3.1 Pro](https://openrouter.ai/moonshotai/kimi-k3.1-pro) generation and [Nemotron 3.5 Lightning](https://openrouter.ai/nvidia/nemotron-3.5-lightning) repair. All three repairs passed the verifier in a separate OpenRouter smoke run.
+The recipe uses OpenRouter for [Kimi K3.1 Pro](https://openrouter.ai/moonshotai/kimi-k3.1-pro) generation and [Nemotron 3.5 Lightning](https://openrouter.ai/nvidia/nemotron-3.5-lightning) repair. All three starters qualified in the single-run smoke test, and all three repairs passed the public test and five held-out tests.
 
 If you already have Harbor-format tasks, Gym's [Harbor environment server](https://github.com/NVIDIA-NeMo/Gym/tree/main/environment_servers/harbor) can read the task files, run the agent and verifier, and return a scored episode in one call. Our CSV example keeps verification as its own column so you can inspect the artifact handoff and see where the reward comes from.
 

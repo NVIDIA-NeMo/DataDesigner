@@ -20,7 +20,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock, Thread
+from threading import BoundedSemaphore, Lock, Thread
 from time import perf_counter
 from typing import Any
 from urllib.error import URLError
@@ -139,20 +139,20 @@ def make_cases(repeats: int) -> list[dict[str, str]]:
     ]
 
 
-def qualify(row: dict[str, Any], run: Path) -> dict[str, Any]:
-    folder = run / "tasks" / row["row_id"]
-    folder.mkdir(parents=True)
-    result = {**row, "qualification": "missing_source", "qualification_s": 0.0}
+def check_public_failure(row: dict[str, Any], run: Path) -> dict[str, Any]:
+    result = {"status": "missing_source", "qualification_s": 0.0, "public_result": None, "source": None}
     if not isinstance(row["starter_code"], str) or not row["starter_code"].strip():
         return result
     source = row["starter_code"].strip()
     if source.startswith("```") and source.endswith("```") and "\n" in source:
         source = source.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    result["starter_code"] = source
     try:
         compile(source, "clean.py", "exec")
     except SyntaxError as exc:
-        return {**result, "qualification": "syntax_error", "public_result": str(exc)}
+        return {**result, "status": "syntax_error", "public_result": str(exc)}
+
+    source += "\n"
+    result["source"] = source
     family = row["family"]
     suffix = row["row_id"][-2:]
     a = f"Z{suffix}"
@@ -163,7 +163,9 @@ def qualify(row: dict[str, Any], run: Path) -> dict[str, Any]:
         "ties_keep_last": ("03", "03"),
     }[family]
     winner = 2 if family == "keep_first" else 0
-    (folder / "clean.py").write_text(source + "\n")
+    folder = run / "tasks" / row["row_id"]
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "clean.py").write_text(source)
     (folder / "orders.csv").write_text(
         f"order_id,updated_at,status\n{a},2026-10-{first},pending\n{b},2026-10-02,packed\n{a},2026-10-{last},shipped\n"
     )
@@ -174,7 +176,7 @@ def qualify(row: dict[str, Any], run: Path) -> dict[str, Any]:
     except subprocess.TimeoutExpired:
         return {
             **result,
-            "qualification": "timeout",
+            "status": "timeout",
             "qualification_s": perf_counter() - started,
         }
     status = "runtime_error"
@@ -186,17 +188,22 @@ def qualify(row: dict[str, Any], run: Path) -> dict[str, Any]:
         status = "timeout"
     return {
         **result,
-        "qualification": status,
+        "status": status,
         "qualification_s": perf_counter() - started,
         "public_result": test.stdout.strip() or test.stderr.strip(),
     }
 
 
-def generate(run: Path, repeats: int, model: str = GENERATOR_MODEL, max_tokens: int = 4096) -> None:
-    if not os.environ.get(API_KEY_ENV):
-        raise SystemExit(f"Set {API_KEY_ENV} before generation.")
-    run.mkdir(parents=True, exist_ok=False)
-    cases = make_cases(repeats)
+def build_workflow(
+    run: Path, endpoint: str, cases: list[dict[str, str]], model: str, max_tokens: int, concurrency: int
+) -> dd.DataDesignerConfigBuilder:
+    qualification_slots = BoundedSemaphore(concurrency)
+
+    @dd.custom_column_generator(required_columns=["row_id", "family", "starter_code"])
+    def qualify(row: dict[str, Any]) -> dict[str, Any]:
+        with qualification_slots:
+            return {**row, "qualification": check_public_failure(row, run)}
+
     builder = dd.DataDesignerConfigBuilder(
         model_configs=[
             dd.ModelConfig(
@@ -210,31 +217,41 @@ def generate(run: Path, repeats: int, model: str = GENERATOR_MODEL, max_tokens: 
         ],
     ).with_seed_dataset(dd.DataFrameSeedSource(df=pd.DataFrame(cases)), sampling_strategy="ordered")
     builder.add_column(dd.LLMTextColumnConfig(name="starter_code", model_alias="generator", prompt=GENERATION_PROMPT))
-    start = perf_counter()
-    designer = DataDesigner(
-        artifact_path=run / "generation",
-        model_providers=[dd.ModelProvider(name="openrouter", endpoint=MODEL_BASE_URL, api_key=API_KEY_ENV)],
-    )
-    designer.set_run_config(dd.RunConfig(otel_metrics_port=None))
-    sampled = designer.create(builder, num_records=len(cases)).load_dataset()
-    generation_s = perf_counter() - start
-    starters = {r["row_id"]: r["starter_code"] for r in sampled.to_dict("records")}
-    rows = [qualify({**case, "starter_code": starters.get(case["row_id"])}, run) for case in cases]
-    (run / "stage1.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-    (run / "generation.json").write_text(
-        json.dumps(
-            {
-                "target_rows": len(cases),
-                "generated_rows": len(starters),
-                "generation_s": generation_s,
-                "model": model,
-                "max_tokens": max_tokens,
-            },
-            indent=2,
+    builder.add_column(dd.CustomColumnConfig(name="qualification", generator_function=qualify))
+    skip_unqualified = "{{ qualification.status != 'qualified' }}"
+    builder.add_column(
+        GymResourceColumnConfig(
+            name="rollout",
+            endpoint=endpoint,
+            route="/repair",
+            row_id_column="row_id",
+            request_columns={"row_id": "row_id"},
+            skip=dd.SkipConfig(when=skip_unqualified),
+            max_parallel_requests=concurrency,
+            timeout=245,
         )
-        + "\n"
     )
-    print(pd.DataFrame(rows).groupby(["family", "qualification"]).size().to_string())
+    builder.add_column(
+        GymResourceColumnConfig(
+            name="verifier",
+            endpoint=endpoint,
+            route="/verify",
+            row_id_column="row_id",
+            request_columns={"row_id": "row_id", "repair_status": "rollout.response_json.status"},
+            max_parallel_requests=concurrency,
+            timeout=60,
+            response_protocol="gym-episode",
+        )
+    )
+    builder.add_column(
+        dd.ExpressionColumnConfig(
+            name="accepted",
+            dtype="bool",
+            expr="{{ verifier.episode_status == 'completed' and verifier.reward == 1 and verifier.mask_sample != true }}",
+            skip=dd.SkipConfig(when=skip_unqualified, value=False),
+        )
+    )
+    return builder
 
 
 class RepairBatch:
@@ -423,12 +440,11 @@ class RepairBatch:
         return {"result": result}
 
 
-def run_dd(run: Path, gym_endpoint: str, label: str, concurrency: int) -> None:
-    rows = [json.loads(line) for line in (run / "stage1.jsonl").read_text().splitlines()]
-    seeds = [row for row in rows if row["qualification"] == "qualified"]
-    if not seeds:
-        raise SystemExit("No qualified rows.")
-    batch = RepairBatch(run, gym_endpoint, label, seeds)
+def run_dd(
+    run: Path, gym_endpoint: str, label: str, repeats: int, model: str, max_tokens: int, concurrency: int
+) -> None:
+    cases = make_cases(repeats)
+    batch = RepairBatch(run, gym_endpoint, label, cases)
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -456,54 +472,29 @@ def run_dd(run: Path, gym_endpoint: str, label: str, concurrency: int) -> None:
         worker.start()
         try:
             address = f"http://127.0.0.1:{server.server_port}"
-            builder = dd.DataDesignerConfigBuilder(model_configs=[]).with_seed_dataset(
-                dd.DataFrameSeedSource(df=pd.DataFrame(seeds)),
-                sampling_strategy="ordered",
+            builder = build_workflow(run, address, cases, model, max_tokens, concurrency)
+            designer = DataDesigner(
+                artifact_path=run / "dataset",
+                model_providers=[dd.ModelProvider(name="openrouter", endpoint=MODEL_BASE_URL, api_key=API_KEY_ENV)],
             )
-            builder.add_column(
-                GymResourceColumnConfig(
-                    name="rollout",
-                    endpoint=address,
-                    route="/repair",
-                    row_id_column="row_id",
-                    request_columns={"row_id": "row_id"},
-                    max_parallel_requests=concurrency,
-                    timeout=245,
-                )
-            )
-            builder.add_column(
-                GymResourceColumnConfig(
-                    name="verifier",
-                    endpoint=address,
-                    route="/verify",
-                    row_id_column="row_id",
-                    request_columns={
-                        "row_id": "row_id",
-                        "repair_status": "rollout.response_json.status",
-                    },
-                    max_parallel_requests=concurrency,
-                    timeout=60,
-                    response_protocol="gym-episode",
-                )
-            )
-            builder.add_column(
-                dd.ExpressionColumnConfig(
-                    name="accepted",
-                    dtype="bool",
-                    expr="{{ verifier.episode_status == 'completed' and verifier.reward == 1 and verifier.mask_sample != true }}",
-                )
-            )
+            designer.set_run_config(dd.RunConfig(otel_metrics_port=None))
             start = perf_counter()
-            result = DataDesigner(artifact_path=run / "repair").create(builder, num_records=len(seeds)).load_dataset()
-            result.to_json(run / "stage2.jsonl", orient="records", lines=True)
+            result = designer.create(builder, num_records=len(cases)).load_dataset()
+            wall_s = perf_counter() - start
+            result.to_json(run / "rows.jsonl", orient="records", lines=True)
             leftovers = len(batch.containers())
-            (run / "repair_run.json").write_text(
+            (run / "run_summary.json").write_text(
                 json.dumps(
                     {
-                        "qualified_rows": len(seeds),
+                        "proposed_rows": len(cases),
                         "output_rows": len(result),
+                        "qualified_rows": sum(
+                            isinstance(cell, dict) and cell.get("status") == "qualified"
+                            for cell in result["qualification"]
+                        ),
+                        "accepted_rows": int(result["accepted"].sum()),
                         "concurrency": concurrency,
-                        "wall_s": perf_counter() - start,
+                        "wall_s": wall_s,
                         "active_batch_containers_after": leftovers,
                     },
                     indent=2,
@@ -554,9 +545,10 @@ def gym_servers(run: Path, gym: Path, tokens: list[str]) -> Iterator[None]:
                     servers.wait()
 
 
-def repair(run: Path, gym: Path, concurrency: int) -> None:
+def run_recipe(run: Path, gym: Path, repeats: int, model: str, max_tokens: int, concurrency: int) -> None:
     if not os.environ.get(API_KEY_ENV):
         raise SystemExit(f"Set {API_KEY_ENV} before starting Gym.")
+    run.mkdir(parents=True, exist_ok=False)
     label = uuid4().hex
     overlay = run / "batch-gym.yaml"
     overlay.write_text(
@@ -611,37 +603,24 @@ def repair(run: Path, gym: Path, concurrency: int) -> None:
     ]
     tokens = ["+config_paths=" + json.dumps([str(p) for p in paths], separators=(",", ":"))]
     with gym_servers(run, gym, tokens):
-        run_dd(run, ENDPOINT, label, concurrency)
+        run_dd(run, ENDPOINT, label, repeats, model, max_tokens, concurrency)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="stage", required=True)
-
-    generation = commands.add_parser("generate", help="Generate and qualify starters.")
-    generation.add_argument("run", type=Path)
-    generation.add_argument("--repeats", type=int, choices=range(1, len(STYLES) + 1), default=len(STYLES))
-    generation.add_argument("--model", default=GENERATOR_MODEL)
-    generation.add_argument("--max-tokens", type=int, default=4096)
-
-    repairs = commands.add_parser("repair", help="Collect and verify repair rollouts.")
-    repairs.add_argument("run", type=Path)
-    repairs.add_argument("--gym-runtime", type=Path, required=True)
-    repairs.add_argument("--concurrency", type=int, choices=range(1, 5), default=3)
-
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--repeats", type=int, choices=range(1, len(STYLES) + 1), default=len(STYLES))
+    parser.add_argument("--model", default=GENERATOR_MODEL)
+    parser.add_argument("--max-tokens", type=int, default=4096)
+    parser.add_argument("--gym-runtime", type=Path, required=True)
+    parser.add_argument("--concurrency", type=int, choices=range(1, 5), default=3)
     args = parser.parse_args()
-    run = args.run.resolve()
-    if args.stage == "generate":
-        if args.max_tokens < 1:
-            generation.error("--max-tokens must be positive")
-        generate(run, args.repeats, args.model, args.max_tokens)
-    else:
-        gym = args.gym_runtime.resolve()
-        if not (gym / ".venv" / "bin" / "gym").is_file():
-            repairs.error("--gym-runtime must point to the prepared Gym directory")
-        if not (run / "stage1.jsonl").is_file():
-            repairs.error("run generate first")
-        repair(run, gym, args.concurrency)
+    if args.max_tokens < 1:
+        parser.error("--max-tokens must be positive")
+    gym = args.gym_runtime.resolve()
+    if not (gym / ".venv" / "bin" / "gym").is_file():
+        parser.error("--gym-runtime must point to the prepared Gym directory")
+    run_recipe(args.run.resolve(), gym, args.repeats, args.model, args.max_tokens, args.concurrency)
 
 
 if __name__ == "__main__":
