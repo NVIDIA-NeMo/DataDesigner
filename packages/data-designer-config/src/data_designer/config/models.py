@@ -489,13 +489,13 @@ class BaseInferenceParams(ConfigBase, ABC):
 
 
 class ChatCompletionInferenceParams(BaseInferenceParams):
-    """Configuration for LLM inference parameters.
+    """Inference parameters for text generation through Chat Completions or Responses.
 
     Attributes:
         generation_type: Type of generation, always "chat-completion" for this class.
         temperature: Sampling temperature (0.0-2.0). Can be a fixed value or a distribution for dynamic sampling.
         top_p: Nucleus sampling probability (0.0-1.0). Can be a fixed value or a distribution for dynamic sampling.
-        max_tokens: Maximum number of tokens to generate in the response.
+        max_tokens: Maximum number of tokens to generate. Mapped to max_output_tokens for Responses.
     """
 
     generation_type: Literal[GenerationType.CHAT_COMPLETION] = GenerationType.CHAT_COMPLETION
@@ -645,6 +645,8 @@ class ModelConfig(ConfigBase):
             The generation_type is determined by the type of inference_parameters.
         provider: Name of the model provider. Must match the ``name`` field of a
             ``ModelProvider`` registered with the surrounding ``DataDesigner`` instance.
+        api: Endpoint for OpenAI-compatible generation: "chat-completions" (default) or "responses".
+            Both use ChatCompletionInferenceParams.
         skip_health_check: Whether to skip the health check for this model. Defaults to False.
     """
 
@@ -653,6 +655,13 @@ class ModelConfig(ConfigBase):
     inference_parameters: InferenceParamsT = Field(default_factory=ChatCompletionInferenceParams)
     provider: str
     skip_health_check: bool = False
+    api: Literal["chat-completions", "responses"] = "chat-completions"
+
+    @model_validator(mode="after")
+    def validate_api_generation_type(self) -> Self:
+        if self.api == "responses" and self.generation_type != GenerationType.CHAT_COMPLETION:
+            raise ValueError("api=responses requires chat-completion inference parameters.")
+        return self
 
     @property
     def generation_type(self) -> GenerationType:
