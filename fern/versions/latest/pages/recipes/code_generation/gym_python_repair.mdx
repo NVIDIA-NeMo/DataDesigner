@@ -3,7 +3,7 @@ title: "Gym Python Repair"
 description: "Generate buggy Python and collect verified repair rollouts with Data Designer and NeMo Gym."
 ---
 
-This recipe generates deliberately broken CSV deduplicators with Kimi K3.1 Pro and checks that each starter reproduces its intended bug. A `gym-resource` column runs Pi with Nemotron 3.5 Lightning in a Gym-managed Docker sandbox. A second `gym-resource` column grades the exported repair in separate, network-disabled containers.
+This recipe generates deliberately broken CSV deduplicators with Kimi K3.1 Pro and keeps starters that fail their family's public test with an output mismatch. A `gym-resource` column runs Pi with Nemotron 3.5 Lightning in a Gym-managed Docker sandbox. A second `gym-resource` column grades the exported repair in separate, network-disabled containers.
 
 See [Collecting Agent Rollouts with NeMo Data Designer and Gym](/dev-notes/gym-rollouts) for a worked example and results from the 12-task experiment.
 
@@ -22,7 +22,7 @@ cd docs/assets/recipes/code_generation/gym_python_repair
 RECIPE_DIR="$PWD"
 GYM_RUNTIME="$(mktemp -d)"
 curl -fsSL https://codeload.github.com/NVIDIA-NeMo/Gym/tar.gz/1bc262ada7a419fdcf60f6b31d85cb717c939682 \
-  | tar -xz -C "$GYM_RUNTIME" --strip-components=1
+  | tar -xzp -C "$GYM_RUNTIME" --strip-components=1
 git -C "$GYM_RUNTIME" apply "$RECIPE_DIR/docker-desktop.patch"
 
 uv venv --python 3.12 .venv-dd
@@ -53,6 +53,8 @@ docker build --tag dd-gym-poc-direct:pi-1.5.2 - < Dockerfile
 `repair` starts Gym's head server, Pi agent server, and model proxy from the prepared runtime and waits up to four minutes for Gym to start. It then starts the local service that handles Data Designer's `/repair` and `/verify` requests. The command stops these services when the batch ends. Check `$RUN/gym.log` if Gym fails to start.
 
 ## Inspect the results
+
+For the three-task smoke test, check for three accepted rows in `stage2.jsonl`, all five held-out cases passing for each row, and zero task containers remaining.
 
 - `stage1.jsonl` records the generated starter, public-test output, and qualification for each proposed row.
 - `stage2.jsonl` records the rollout, verifier outcome, and `accepted` flag for each qualifying row. Acceptance requires a completed, unmasked verifier result with reward 1.

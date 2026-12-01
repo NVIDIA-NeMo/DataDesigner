@@ -30,6 +30,7 @@ from data_designer.engine.analysis.utils.column_statistics_calculations import (
     ensure_boolean,
     ensure_hashable,
 )
+from data_designer.engine.utils.token_counting import count_text_tokens
 
 
 @pytest.fixture
@@ -232,6 +233,45 @@ def test_calculate_input_token_stats_respects_native_jinja_engine(
     assert result["input_tokens_stddev"] == 0.0
 
 
+@pytest.mark.parametrize("jinja_rendering_engine", list(JinjaRenderingEngine))
+@pytest.mark.parametrize(
+    ("source", "prompt"),
+    [
+        ('{"text": "Synthetic test transcript."}', "{{ _detector_source.text }}"),
+        ('[{"text": "Synthetic test transcript."}]', "{{ _detector_source[0].text }}"),
+    ],
+    ids=["json-object", "json-list"],
+)
+def test_calculate_input_token_stats_deserializes_json_values(
+    source: str,
+    prompt: str,
+    jinja_rendering_engine: JinjaRenderingEngine,
+) -> None:
+    column_config = LLMTextColumnConfig(
+        name="_raw_detected_entities",
+        prompt=prompt,
+        system_prompt="{{ instructions.text }}",
+        model_alias="test_model_alias",
+    )
+    df = lazy.pd.DataFrame(
+        {
+            "_detector_source": [source],
+            "instructions": ['{"text": "Detect entities."}'],
+        }
+    )
+    original_df = df.copy(deep=True)
+
+    result = calculate_input_token_stats(column_config, df, jinja_rendering_engine=jinja_rendering_engine)
+
+    expected_tokens = count_text_tokens("Detect entities.\n\nSynthetic test transcript.")
+    assert result == {
+        "input_tokens_mean": float(expected_tokens),
+        "input_tokens_median": float(expected_tokens),
+        "input_tokens_stddev": 0.0,
+    }
+    lazy.pd.testing.assert_frame_equal(df, original_df)
+
+
 def test_calculate_output_token_stats(stub_column_config, stub_df_responses):
     result = calculate_output_token_stats(stub_column_config, stub_df_responses)
     assert "output_tokens_mean" in result
@@ -316,6 +356,42 @@ def test_ensure_hashable():
     with pytest.raises(TypeError):
         hash(lazy.np.array([1, 2, 3]))
     assert isinstance(hash(ensure_hashable(lazy.np.array([1, 2, 3]))), int)
+
+
+def test_ensure_hashable_with_mixed_type_elements():
+    assert ensure_hashable(["a", None]) == ensure_hashable([None, "a"])
+    assert ensure_hashable([1, "x"]) == ensure_hashable(["x", 1])
+    assert isinstance(hash(ensure_hashable({"k": [None, 1]})), int)
+
+
+def test_calculate_general_column_info_list_column_with_null_elements():
+    # A null inside a list is a value, not a missing row: only the last row counts as null.
+    df = lazy.pa.Table.from_pydict({"tags": [["a", None], ["b"], [None, "a"], None]}).to_pandas(
+        types_mapper=lazy.pd.ArrowDtype
+    )
+
+    result = calculate_general_column_info("tags", df)
+
+    assert result["num_records"] == 4
+    assert result["num_null"] == 1
+    assert result["num_unique"] == 2
+    assert result["simple_dtype"] == "list[string]"
+
+
+def test_calculate_general_column_info_list_column_with_mixed_type_elements():
+    df = lazy.pd.DataFrame({"tags": [[1, "x"], ["x", 1], [2], None]})
+
+    result = calculate_general_column_info("tags", df)
+
+    assert result["num_records"] == 4
+    assert result["num_null"] == 1
+    assert result["num_unique"] == 2
+
+
+def test_ensure_hashable_keeps_sorted_output_for_comparable_elements():
+    assert ensure_hashable([3, 1, 2]) == "[1, 2, 3]"
+    assert ensure_hashable(["b", "a"]) == "['a', 'b']"
+    assert ensure_hashable({"b": 2, "a": 1}) == "[('a', 1), ('b', 2)]"
 
 
 def test_ensure_boolean():

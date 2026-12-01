@@ -17,7 +17,7 @@ A rollout records what an agent tried, what its tools returned, and how the task
 
 {/* more */}
 
-In this example, we deliberately generate faulty Python so we can collect rollouts of an agent diagnosing and fixing a reproducible bug. We ask Kimi K3.1 Pro to inject a specific defect into each starter and keep the scripts that reproduce the expected public failure. Pi, driven by Nemotron 3.5 Lightning, works on each task in a Gym-managed Docker sandbox. We save its commands, tool outputs, and edits, then check the exported file on held-out inputs. After curation, successful trajectories can serve as supervised fine-tuning examples of debugging with tools. The same verifier can also supply a reward for reinforcement learning on new repair rollouts.
+In this example, we deliberately generate faulty Python so we can collect rollouts of an agent diagnosing and fixing a reproducible bug. We ask Kimi K3.1 Pro to inject a specific defect into each starter and keep the scripts that produce a public-test mismatch. Pi, driven by Nemotron 3.5 Lightning, works on each task in a Gym-managed Docker sandbox. We save its commands, tool outputs, and edits, then check the exported file on held-out inputs. After curation, successful trajectories can serve as supervised fine-tuning examples of debugging with tools. The demo verifier runs candidate code in the same process as its checks. For reinforcement learning, keep scoring in a separate, trusted process.
 
 ![Two Data Designer runs connected by qualified tasks. The first generates Python and reproduces the bug. The second runs Pi in Gym and grades the exported repair in fresh containers.](/assets/gym-rollouts/pipeline.png)
 
@@ -44,7 +44,7 @@ elif row["updated_at"] >= latest[order_id]["updated_at"]:
 
 The second `Z01` record replaces the first because `>=` is true on a tie. The public test expects `Z01/pending` followed by `A01/packed`, and gets `Z01/shipped` followed by `A01/packed`.
 
-We compile each starter and run its public test in a network-disabled Docker container. A row qualifies only if the code runs and produces the expected mismatch. A syntax error, an empty completion, or a passing test takes the row out of the repair run. This gives the agent a real failure to reproduce and gives us a denominator when we report how many generated tasks made it to repair.
+We compile each starter and run its family's public test in a network-disabled Docker container. A row qualifies when the test reports an output mismatch. This gives the agent a failure to reproduce and gives us a denominator when we report how many generated tasks made it to repair.
 
 ## Step 2. Collect the rollout with Gym
 
@@ -65,7 +65,7 @@ The service exports the edited file before closing the session. Gym removes the 
 
 A second `gym-resource` column checks the exported file. It reruns the public test and executes five held-out cases in fresh, network-disabled containers. The held-out cases cover newer records in both positions, equal dates, interleaved IDs and ties, and empty input. They also check that the function preserves its input.
 
-The verifier depends on the rollout's status. Here's the dependency in the Data Designer configuration. The first endpoint returns the rollout and exports the file. The second endpoint reads that file by row ID and returns the test outcome.
+The first endpoint returns the rollout and exports the file. `rollout.status` records the plugin call status, while the verifier request reads the repair status from the decoded `rollout.response_json` string. The second endpoint reads the exported file by row ID and returns the test outcome.
 
 ```python
 from data_designer_gym.config import GymResourceColumnConfig
@@ -100,7 +100,7 @@ builder.add_column(
 
 ### Worked example
 
-Data Designer sets `accepted` for a completed, unmasked verifier result with reward 1. Here are selected fields from the resulting row.
+Data Designer sets `accepted` for a completed, unmasked verifier result with reward 1. The excerpts below select fields from the dataset row and combine them with saved evidence.
 
 ```json
 {
@@ -118,7 +118,7 @@ Data Designer sets `accepted` for a completed, unmasked verifier result with rew
 ```
 
 <details markdown>
-<summary>Full worked row with task files and tool calls</summary>
+<summary>Worked row and saved evidence</summary>
 
 ```json
 {
@@ -238,13 +238,13 @@ Data Designer sets `accepted` for a completed, unmasked verifier result with rew
 
 ## What happened in the run
 
-All 12 generated starters reproduced their public failure. Pi completed all 12 repairs, and Data Designer accepted every row after verification. We also ran the same five held-out tests against each starter, so we could compare the same inputs before and after repair.
+All 12 generated starters reproduced their public failure. Pi completed all 12 repairs, and Data Designer accepted every row after verification. We ran the same five held-out tests before and after each repair. The starters passed 32 of 60 checks, and the repairs passed all 60.
 
 ![Paired held-out results for 12 tasks. Each cell is one check on one task. The starters passed 32 of 60 checks and the repairs passed all 60.](/assets/gym-rollouts/held-out-matrix.png)
 
 The interleaved-ID case is the most revealing. It combines a later update, a newer record followed by an older one, and a tie. Zero of the 12 starters passed it. All 12 repairs did. Empty input already passed across the batch. Showing both cases makes the source of the gain easy to see.
 
-In the original hosted run on Apple Silicon, Pi took a median of 19.4 seconds per row and made a median of 10 tool calls. Repair and verification took 89.2 seconds with up to three concurrent repairs and a prebuilt image.
+In the original run, Gym and Docker ran on an Apple Silicon machine and called hosted models. Pi took a median of 19.4 seconds per activation and made a median of 10 tool calls. Once Gym was ready, the repair and verification batch took 89.2 seconds with up to three concurrent repairs and a prebuilt image.
 
 ![Pi activation time and tool-call count for each of the 12 repairs. A dashed line marks the 19.4-second median.](/assets/gym-rollouts/repair-runtime.png)
 
@@ -284,7 +284,7 @@ With a fixed number of passes, each step can be a column, so the candidates and 
 
 For a larger run, [`data-designer-slurm`](/slurm/overview) can launch the starter-generation recipe on a cluster. Use a Slurm array to split the prompts into shards, then qualify the generated starters and write out the task files. Hosted generators can run from CPU allocations, and the same extension can provision vLLM servers for locally served model aliases.
 
-The repair recipe uses plugin columns, so on today's Slurm extension we'd split qualified tasks into disjoint seed shards and submit a [single-task DD run per shard](/slurm/run-configuration#scale-runs). Install the Gym plugin in the worker environment and point the columns to repair and verifier services reachable from the cluster. The services need access to the staged task files and a durable location for the exported repairs and evidence. Cap active rows per worker and size the total across runs against both model request limits and the available repair and verifier sandboxes. The measurements above are from the local run.
+The Slurm extension requires at least one configured Data Designer model. The repair stage calls Gym through plugin columns and declares zero models. Running repair on Slurm would require a separate worker setup that assigns each worker a disjoint seed shard and connects it to reachable Gym services. The measurements above are from the local run.
 
 ## What's next
 

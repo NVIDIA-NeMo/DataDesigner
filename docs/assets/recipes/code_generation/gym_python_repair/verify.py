@@ -22,8 +22,7 @@ def check(
     return dedupe(rows) == [original[index] for index in winners] and rows == original
 
 
-dedupe = runpy.run_path("/workspace/clean.py")["dedupe"]
-cases = {
+CASES = {
     "older_then_newer": ([order("B9", 1, "old"), order("B9", 4, "new")], [1]),
     "newer_then_older": ([order("X1", 4, "new"), order("X1", 2, "old")], [0]),
     "equal_dates_first_wins": (
@@ -43,11 +42,19 @@ cases = {
     ),
     "empty_input": ([], []),
 }
-report = {}
-for name, (rows, winners) in cases.items():
-    try:
-        report[name] = {"passed": check(dedupe, rows, winners)}
-    except Exception as error:  # noqa: BLE001 - Record exceptions from the candidate.
-        report[name] = {"passed": False, "error": type(error).__name__}
-print(json.dumps(report))
-raise SystemExit(0 if all(result["passed"] for result in report.values()) else 1)
+
+
+def main() -> None:
+    dedupe = runpy.run_path("/workspace/clean.py")["dedupe"]
+    report = {}
+    for name, (rows, winners) in CASES.items():
+        try:
+            report[name] = {"passed": check(dedupe, rows, winners)}
+        except Exception as error:  # noqa: BLE001 - Record exceptions from the candidate.
+            report[name] = {"passed": False, "error": type(error).__name__}
+    print(json.dumps(report))
+    raise SystemExit(0 if all(result["passed"] for result in report.values()) else 1)
+
+
+if __name__ == "__main__":
+    main()

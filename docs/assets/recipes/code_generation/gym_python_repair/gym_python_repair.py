@@ -31,6 +31,7 @@ import pandas as pd
 import requests
 import yaml
 from data_designer_gym.config import GymResourceColumnConfig
+from verify import CASES
 
 import data_designer.config as dd
 from data_designer.interface import DataDesigner
@@ -56,6 +57,7 @@ The caller will run additional tests separately.
 """
 
 PUBLIC_MISMATCH = "PUBLIC_MISMATCH:"
+PUBLIC_PASS = "public example passed"
 FAMILIES = {
     "keep_first": "keep the first record for every ID, ignoring subsequent dates",
     "keep_last": "keep the last record for every ID, ignoring which date is newest",
@@ -82,7 +84,7 @@ actual = dedupe(rows)
 if actual != expected:
     print(f"PUBLIC_MISMATCH: expected {{expected!r}}, got {{actual!r}}")
     raise SystemExit(1)
-print("public example passed")
+print({pass_message!r})
 """
 
 
@@ -165,7 +167,7 @@ def qualify(row: dict[str, Any], run: Path) -> dict[str, Any]:
     (folder / "orders.csv").write_text(
         f"order_id,updated_at,status\n{a},2026-10-{first},pending\n{b},2026-10-02,packed\n{a},2026-10-{last},shipped\n"
     )
-    (folder / "public_test.py").write_text(PUBLIC_TEST.format(winner=winner))
+    (folder / "public_test.py").write_text(PUBLIC_TEST.format(winner=winner, pass_message=PUBLIC_PASS))
     started = perf_counter()
     try:
         test = execute_sample(folder, "public_test.py")
@@ -388,13 +390,21 @@ class RepairBatch:
         try:
             public = execute_sample(folder, "public_test.py")
             hidden = execute_sample(folder, "verify.py")
-            cases = json.loads(hidden.stdout.splitlines()[-1]) if hidden.stdout.strip() else {}
-            passed = public.returncode == 0 and hidden.returncode == 0
+            output = hidden.stdout.strip()
+            cases = json.loads(output.splitlines()[-1]) if output else {}
+            public_pass = public.returncode == 0 and public.stdout.splitlines()[-1:] == [PUBLIC_PASS]
+            held_out_pass = (
+                hidden.returncode == 0
+                and isinstance(cases, dict)
+                and cases.keys() == CASES.keys()
+                and all(isinstance(case, dict) and case.get("passed") is True for case in cases.values())
+            )
+            passed = public_pass and held_out_pass
             status = "passed" if passed else "failed"
             result = {
                 "status": status,
-                "public_pass": public.returncode == 0,
-                "held_out_pass": hidden.returncode == 0,
+                "public_pass": public_pass,
+                "held_out_pass": held_out_pass,
                 "cases": cases,
                 "reward": float(passed),
                 "mask_sample": False,
