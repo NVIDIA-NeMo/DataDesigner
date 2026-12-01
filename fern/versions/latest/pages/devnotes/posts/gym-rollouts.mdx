@@ -13,17 +13,57 @@ A rollout records what an agent tried, what its tools returned, and how the task
 
 [NeMo Gym](https://github.com/NVIDIA-NeMo/Gym) runs agents in environments that give them tools and define how to check their work. An environment might give an agent access to an API or a workspace in a sandbox. Gym can run the interaction and return the trajectory along with an outcome such as a verifier's reward.
 
-[NeMo Data Designer](https://github.com/NVIDIA-NeMo/DataDesigner) already supports tool-use trajectories through MCP. With the [Gym plugin](https://github.com/NVIDIA-NeMo/DataDesignerPlugins/tree/main/plugins/data-designer-gym), we can now call Gym from a Data Designer column and keep the execution evidence with the row that started the call. A `gym-resource` column returns structured results from a resource or a full episode, and a `gym-harness` column returns the agent's final response with linked evidence. Downstream columns can use those results to verify a candidate, assign a score, or decide which rows to keep.
+[NeMo Data Designer](https://github.com/NVIDIA-NeMo/DataDesigner) already supports tool-use trajectories through MCP. The [Gym plugin](https://github.com/NVIDIA-NeMo/DataDesignerPlugins/tree/main/plugins/data-designer-gym) lets Data Designer call Gym during a pipeline run and keep the execution evidence with the row that started the call.
 
 {/* more */}
 
+## How the plugin works
+
+Start the Gym services for your environment, then point a `gym-resource` column at a route they expose. Data Designer reads the request inputs from each row, calls the route, and writes the result back as a new column. A route can perform a single operation or run a full episode. In a full episode, Gym runs the agent, executes its tool calls, and invokes the verifier.
+
+Suppose each row has a stable `row_id` and an `episode_request` column with the task and episode identity expected by a Gym environment server. This configuration calls `/run` on a server that returns Gym's episode response format.
+
+```python
+from data_designer_gym.config import GymResourceColumnConfig
+
+builder.add_column(
+    GymResourceColumnConfig(
+        name="episode",
+        endpoint="http://localhost:8000",
+        route="/run",
+        row_id_column="row_id",
+        request_column="episode_request",
+        response_protocol="gym-episode",
+    )
+)
+```
+
+The plugin stores the full request and response in a dataset artifact. The row gets the path to that artifact along with fields a downstream column can read. Here's an excerpt for a verifier that awards 1 on success.
+
+```json
+{
+  "row_id": "task-001",
+  "episode": {
+    "status": "completed",
+    "episode_status": "completed",
+    "reward": 1.0,
+    "mask_sample": false,
+    "artifact": "gym/<column-key>/<attempt-id>.json"
+  }
+}
+```
+
+`status` describes the call, and `episode_status` describes the episode. A completed episode can have reward 0. Data Designer can use the reward and mask to decide which trajectories to keep, or feed execution results into another column.
+
+## Collecting Python repair rollouts
+
 In this example, we deliberately generate faulty Python so we can collect rollouts of an agent diagnosing and fixing a reproducible bug. We ask Kimi K3.1 Pro to inject a specific defect into each starter. Pi, driven by Nemotron 3.5 Lightning, repairs the starters that reproduce a public-test mismatch in a Gym-managed Docker sandbox. We save its commands, tool outputs, and edits, then check the exported file on held-out inputs. After curation, successful trajectories can serve as supervised fine-tuning examples of debugging with tools. The demo verifier runs candidate code in the same process as its checks. For reinforcement learning, keep scoring in a separate, trusted process.
 
-The recipe runs five columns in one Data Designer call. Each row records its qualification and verifier results and links to its rollout evidence. The qualification result determines whether to start a Gym session for that row.
+The recipe runs five columns in one Data Designer call. Every row records its qualification result. Qualified rows go through repair and verification, keeping the verifier result and a link to the rollout evidence.
 
 ![One Data Designer run with five columns. Generate starter code, qualify it with the public test, run Pi in Gym, verify the exported file, and mark accepted rows. SkipConfig gates the rollout on qualification.](/assets/gym-rollouts/pipeline.png)
 
-## Step 1. Build a repair task with a reproducible failure
+### Step 1. Build a repair task with a reproducible failure
 
 We start with one function, `dedupe(rows)`. It returns one record per `order_id`, keeping the newest `updated_at`. Distinct IDs stay in the order they first appeared. When dates tie, the first record wins.
 
@@ -48,7 +88,7 @@ The second `Z01` record replaces the first because `>=` is true on a tie. The pu
 
 A custom column compiles each starter, writes the task files, and runs the family's public test in a network-disabled Docker container. It records `qualification.status` as `qualified` when the test reports an output mismatch. This gives the agent a failure to reproduce and lets us count how many generated tasks make it to repair.
 
-## Step 2. Collect the rollout with Gym
+### Step 2. Collect the rollout with Gym
 
 `SkipConfig` runs the `rollout` column only for qualified rows. The column sends the row ID to the recipe's local `/repair` route. The service starts a Gym agent session, puts `clean.py`, `orders.csv`, and `public_test.py` into Pi's workspace, then activates Pi with the repair instructions. Each rollout gets its own sandbox from the same prebuilt image.
 
@@ -63,7 +103,7 @@ Pi gets the intended behavior and the public test. It can read files, run comman
 
 The service exports the edited file before closing the session. Gym removes the sandbox on close. The dataset row keeps the rollout status and points to saved evidence. The experiment also saves the tool calls and their outputs, the edited file, and the diff by row ID.
 
-## Step 3. Grade the exported file
+### Step 3. Grade the exported file
 
 A second `gym-resource` column checks the exported file. It reruns the public test and executes five held-out cases in fresh, network-disabled containers. The held-out cases cover newer records in both positions, equal dates, interleaved IDs and ties, and empty input. They also check that the function preserves its input.
 
@@ -121,7 +161,9 @@ dataset = designer.create(builder, num_records=len(cases)).load_dataset()
 
 ### Worked example
 
-Data Designer sets `accepted` for a completed, unmasked verifier result with reward 1. These excerpts show a row from the original experiment in the current recipe's schema, alongside its saved evidence.
+For `ties_keep_last-01`, the recipe's `/repair` route stages `clean.py`, `orders.csv`, and `public_test.py` from `tasks/ties_keep_last-01/` and exports Pi's edited file to `episodes/ties_keep_last-01/clean.py`. The recipe's `/verify` route tests that file. It passed the public test and all five held-out cases, so Data Designer accepted the row.
+
+These excerpts show the row from the original experiment in the current recipe's schema, alongside its saved evidence.
 
 ```json
 {
@@ -257,7 +299,7 @@ Data Designer sets `accepted` for a completed, unmasked verifier result with rew
 
 </details>
 
-## What happened in the run
+### What happened in the run
 
 In our original 12-task experiment, we ran generation and repair as separate Data Designer runs. All 12 starters reproduced their public failure. Pi completed all 12 repairs, and Data Designer accepted every row after verification. We ran the same five held-out tests before and after each repair. The starters passed 32 of 60 checks, and the repairs passed all 60.
 
