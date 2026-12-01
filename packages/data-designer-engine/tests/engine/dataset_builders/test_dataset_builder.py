@@ -1556,11 +1556,11 @@ def test_build_if_possible_starts_fresh_on_dropped_column_artifact_policy_mismat
 
 
 def test_build_resume_always_raises_when_keep_template_scalar_strings_changes(
-    stub_resource_provider,
-    stub_test_config_builder,
-    tmp_path,
-    caplog,
-):
+    stub_resource_provider: Mock,
+    stub_test_config_builder: DataDesignerConfigBuilder,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """resume=ALWAYS rejects a template string mode change; metadata without the key counts as False."""
     dataset_dir = tmp_path / "dataset"
     _write_metadata(
@@ -1582,10 +1582,10 @@ def test_build_resume_always_raises_when_keep_template_scalar_strings_changes(
 
 
 def test_build_if_possible_starts_fresh_when_keep_template_scalar_strings_changes(
-    stub_resource_provider,
-    stub_test_config_builder,
-    tmp_path,
-):
+    stub_resource_provider: Mock,
+    stub_test_config_builder: DataDesignerConfigBuilder,
+    tmp_path: Path,
+) -> None:
     """resume=IF_POSSIBLE starts fresh when the template string mode differs."""
     dataset_dir = tmp_path / "dataset"
     _write_metadata(
@@ -1613,7 +1613,9 @@ def test_build_if_possible_starts_fresh_when_keep_template_scalar_strings_change
     assert final_path != dataset_dir / "parquet-files"
 
 
-def test_set_metadata_defaults_records_keep_template_scalar_strings(stub_resource_provider, stub_test_config_builder):
+def test_set_metadata_defaults_records_keep_template_scalar_strings(
+    stub_resource_provider: Mock, stub_test_config_builder: DataDesignerConfigBuilder
+) -> None:
     stub_resource_provider.run_config = RunConfig(keep_template_scalar_strings=True)
     builder = DatasetBuilder(
         data_designer_config=stub_test_config_builder.build(),
