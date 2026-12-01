@@ -16,10 +16,11 @@ without attribution or share-alike requirements.
 https://www.wikidata.org/wiki/Wikidata:Licensing
 https://creativecommons.org/publicdomain/zero/1.0/
 
-Numbering validation: individually documented facts about in-service geographic
-area codes and their jurisdictions. The embedded source manifest attributes each
-assignment. U.S. copyright does not protect facts. No source maps, text, or data
-files are redistributed.
+Numbering validation: Python phonenumbers 9.0.44, Apache-2.0. The
+package ports metadata from the Libphonenumber Authors. The US numbering
+metadata cites NANPA upstream. The embedded source manifest credits five
+supplemental geographic assignments from state utility agencies.
+https://github.com/daviddrysdale/python-phonenumbers/blob/v9.0.44/LICENSE
 https://www.copyright.gov/help/faq/faq-protect.html
 
 Transformation: verify geographic numbering and state, prefer nearby same-state

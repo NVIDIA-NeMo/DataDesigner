@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -36,10 +37,13 @@ def test_phone_data_provenance(phone_data: pd.DataFrame) -> None:
     assert lineage["candidate_selection"] == "population_weighted_zip_then_uniform_area_code"
     assert lineage["source_manifest"] == json.loads(manifest_bytes)
     assert set(lineage["source_manifest"]) == {"sources", "area_code_validation"}
-    assignments = lineage["source_manifest"]["area_code_validation"]["assignments"]
-    verified_codes = [code for records in assignments.values() for record in records for code in record["codes"]]
-    assert len(verified_codes) == len(set(verified_codes))
-    assert set(verified_codes) == set(phone_data.area_codes.explode())
+    numbering = lineage["source_manifest"]["area_code_validation"]
+    lockfile = tomllib.loads((ROOT / "uv.lock").read_text())
+    assert any(
+        package["name"] == numbering["package"]["name"] and package["version"] == numbering["package"]["version"]
+        for package in lockfile["package"]
+    )
+    assert set(map(int, numbering["supplements"]["assignments"])) <= set(phone_data.area_codes.explode())
     assert lineage["source_manifest_sha256"] == hashlib.sha256(manifest_bytes).hexdigest()
     assert lineage["rebuild_script_sha256"] == hashlib.sha256((PROVENANCE / "rebuild.py").read_bytes()).hexdigest()
     assert re.fullmatch(
