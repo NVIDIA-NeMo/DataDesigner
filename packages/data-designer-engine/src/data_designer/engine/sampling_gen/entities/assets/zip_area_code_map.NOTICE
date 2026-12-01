@@ -16,13 +16,11 @@ without attribution or share-alike requirements.
 https://www.wikidata.org/wiki/Wikidata:Licensing
 https://creativecommons.org/publicdomain/zero/1.0/
 
-Numbering validation: The Libphonenumber Authors. The numbering XML (copyright
-2009) and English +1 geocoding (copyright 2011) are licensed under Apache-2.0.
-The numbering XML cites NANPA upstream. The embedded source manifest pins the
-two files and credits five supplemental factual assignments from state utility
-agencies.
-https://github.com/google/libphonenumber/tree/2a2aee91ebd03897a1d3894692b3e553bff35944
-https://www.apache.org/licenses/LICENSE-2.0
+Numbering validation: individually documented facts about in-service geographic
+area codes and their jurisdictions. The embedded source manifest attributes each
+assignment. U.S. copyright does not protect facts. No source maps, text, or data
+files are redistributed.
+https://www.copyright.gov/help/faq/faq-protect.html
 
 Transformation: verify geographic numbering and state, prefer nearby same-state
 literal postal-code associations, and otherwise use

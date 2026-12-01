@@ -12,10 +12,8 @@ import io
 import json
 import re
 import struct
-from collections import defaultdict
 from pathlib import Path
 from urllib.request import urlopen
-from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 import numpy as np
@@ -66,7 +64,7 @@ def sphere(coordinates: np.ndarray) -> np.ndarray:
     )
 
 
-def load_state_polygons(data: bytes) -> list[tuple[str, str, list[np.ndarray]]]:
+def load_state_polygons(data: bytes) -> list[tuple[str, list[np.ndarray]]]:
     """Read the pinned Census Polygon/DBF pair using its fixed field layout."""
     with ZipFile(io.BytesIO(data)) as archive:
         shp = archive.read("tl_2023_us_state.shp")
@@ -79,17 +77,15 @@ def load_state_polygons(data: bytes) -> list[tuple[str, str, list[np.ndarray]]]:
     if header_size < 33 or (header_size - 33) % 32 or len(dbf) < header_size + count * record_size:
         raise ValueError("Invalid Census DBF layout")
     field_offset = 1
-    fields = {}
-    required_fields = {b"STUSPS": 2, b"NAME": 100}
+    state_offset = None
     for offset in range(32, header_size - 1, 32):
         descriptor = dbf[offset : offset + 32]
-        name = descriptor[:11].split(b"\0")[0]
-        if name in required_fields:
-            if descriptor[11:12] != b"C" or descriptor[16] != required_fields[name]:
-                raise ValueError(f"Invalid Census character field: {name!r}")
-            fields[name] = slice(field_offset, field_offset + descriptor[16])
+        if descriptor[:11].split(b"\0")[0] == b"STUSPS":
+            if descriptor[11:12] != b"C" or descriptor[16] != 2:
+                raise ValueError("Expected the Census STUSPS character field")
+            state_offset = field_offset
         field_offset += descriptor[16]
-    if fields.keys() != required_fields.keys() or field_offset != record_size:
+    if state_offset is None or field_offset != record_size:
         raise ValueError("Missing Census state field")
     states = []
     offset = 100
@@ -114,18 +110,18 @@ def load_state_polygons(data: bytes) -> list[tuple[str, str, list[np.ndarray]]]:
         rings = list(np.split(points, starts[1:]))
         if any(not np.array_equal(ring[0], ring[-1]) for ring in rings):
             raise ValueError("Unclosed Census polygon ring")
-        states.append((record[fields[b"STUSPS"]].decode("ascii"), record[fields[b"NAME"]].decode().strip(), rings))
+        states.append((record[state_offset : state_offset + 2].decode("ascii"), rings))
         offset = end
     if offset != len(shp):
         raise ValueError("Census geometry/attribute record count mismatch")
     return sorted(states)
 
 
-def states_for(frame: pd.DataFrame, x: str, y: str, states: list[tuple[str, str, list[np.ndarray]]]) -> np.ndarray:
+def states_for(frame: pd.DataFrame, x: str, y: str, states: list[tuple[str, list[np.ndarray]]]) -> np.ndarray:
     """Assign planar point coverage, including ring boundaries and excluding holes."""
     result = np.full(len(frame), "", dtype=object)
     points = frame[[x, y]].to_numpy(dtype="float64")
-    for abbreviation, _, rings in states:
+    for abbreviation, rings in states:
         inside = np.zeros(len(points), dtype=bool)
         boundary = np.zeros(len(points), dtype=bool)
         for ring in rings:
@@ -157,56 +153,20 @@ def states_for(frame: pd.DataFrame, x: str, y: str, states: list[tuple[str, str,
     return result
 
 
-def load_numbering_states(
-    metadata: bytes, geocoding: bytes, state_names: dict[str, str], supplements: dict[int, str]
-) -> dict[int, str]:
-    """Resolve active geographic +1 codes to US states and territories."""
-    region_codes = {}
-    for territory in ET.fromstring(metadata).findall(".//territory[@countryCode='1']"):
-        region = territory.attrib["id"]
-        if region not in {"US", "AS", "GU", "MP", "PR", "VI"}:
-            continue
-        patterns = [
-            re.compile("".join(territory.findtext(f"{kind}/nationalNumberPattern").split()))
-            for kind in ("fixedLine", "mobile")
-        ]
-        # The pinned patterns constrain area codes and exchanges, with unrestricted final digits.
-        region_codes[region] = {
-            code
-            for code in range(200, 1000)
-            if any(pattern.fullmatch(f"{code}{exchange}0000") for pattern in patterns for exchange in range(200, 1000))
-        }
-
-    state_labels = {**state_names, **{state: state for state in state_names.values()}}
-    state_labels.update({"Washington State": "WA", "Washington D.C.": "DC"})
-    area_states = {}
-    exchange_states: dict[int, set[str]] = defaultdict(set)
-    for line in geocoding.decode().splitlines():
-        prefix, separator, label = line.partition("|")
-        if not separator or not re.fullmatch(r"1[2-9][0-9]{2,9}", prefix):
-            continue
-        code = int(prefix[1:4])
-        if code not in region_codes["US"]:
-            continue
-        state = state_labels.get(label.strip().rsplit(", ", 1)[-1])
-        if state is None:
-            continue
-        if len(prefix) == 4:
-            area_states[code] = state
-        else:
-            exchange_states[code].add(state)
-
-    for code in sorted(region_codes.pop("US") - area_states.keys()):
-        states = exchange_states[code]
-        if len(states) != 1:
-            raise ValueError(f"No unambiguous state for geographic area code {code}: {sorted(states)}")
-        area_states[code] = next(iter(states))
-    for region, codes in region_codes.items():
-        area_states.update(dict.fromkeys(codes, region))
-    for code, state in supplements.items():
-        if state not in state_names.values() or (code in area_states and area_states[code] != state):
-            raise ValueError(f"Invalid supplemental area-code association: {code}, {state}")
-    return area_states | supplements
+def load_numbering_states(assignments: dict[str, list[dict]], census_states: set[str]) -> dict[int, str]:
+    """Read the documented in-service geographic area codes in the manifest."""
+    numbering_states = {}
+    for state, records in assignments.items():
+        if state not in census_states:
+            raise ValueError(f"Unknown numbering jurisdiction: {state}")
+        for record in records:
+            if not record["sources"]:
+                raise ValueError(f"Missing numbering sources for {state}")
+            for code in record["codes"]:
+                if not isinstance(code, int) or not 200 <= code <= 999 or code in numbering_states:
+                    raise ValueError(f"Invalid or duplicate geographic area code: {code}")
+                numbering_states[code] = state
+    return numbering_states
 
 
 def validate_localities(localities: pd.DataFrame, numbering_states: dict[int, str]) -> pd.DataFrame:
@@ -326,10 +286,7 @@ def rebuild(cache: Path, output: Path, report_dir: Path, offline: bool = False) 
     inputs = {name: read_source(name, source, cache, offline) for name, source in manifest["sources"].items()}
     states = load_state_polygons(inputs["census-state-boundaries-full-2023.zip"])
     numbering_states = load_numbering_states(
-        inputs["libphonenumber-metadata.xml"],
-        inputs["libphonenumber-geocoding-en-1.txt"],
-        {name: abbreviation for abbreviation, name, _ in states},
-        {row["area_code"]: row["state"] for row in manifest["area_code_supplements"]["assignments"]},
+        manifest["area_code_validation"]["assignments"], {abbreviation for abbreviation, _ in states}
     )
 
     raw = json.loads(inputs["wikidata-us-dialing-codes.json"])["results"]["bindings"]

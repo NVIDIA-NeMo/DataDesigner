@@ -118,41 +118,32 @@ def test_different_locality_points_are_not_combined(geography: tuple[pd.DataFram
     assert result.area_codes.iloc[0] == [413]
 
 
-def test_numbering_states_use_geographic_patterns_and_state_evidence() -> None:
-    metadata = rb"""<phoneNumberMetadata><territories>
-        <territory id="US" countryCode="1">
-            <fixedLine><nationalNumberPattern>(201|203)[2-9]\d{6}</nationalNumberPattern></fixedLine>
-            <mobile><nationalNumberPattern>212[2-9]\d{6}</nationalNumberPattern></mobile>
-            <tollFree><nationalNumberPattern>877[2-9]\d{6}</nationalNumberPattern></tollFree>
-        </territory>
-        <territory id="PR" countryCode="1">
-            <fixedLine><nationalNumberPattern>787[2-9]\d{6}</nationalNumberPattern></fixedLine>
-            <mobile><nationalNumberPattern>939[2-9]\d{6}</nationalNumberPattern></mobile>
-        </territory>
-        <territory id="CA" countryCode="1">
-            <fixedLine><nationalNumberPattern>639[2-9]\d{6}</nationalNumberPattern></fixedLine>
-        </territory>
-    </territories></phoneNumberMetadata>"""
-    geocoding = b"""1201|New Jersey
-1201555|New York, NY
-1203200|New Haven, CT
-1212|New York, NY
-1486|New York
-1639|Saskatchewan
-1877|New York
-"""
-    states = {"New Jersey": "NJ", "Connecticut": "CT", "New York": "NY", "Puerto Rico": "PR", "Texas": "TX"}
-    assert load_numbering_states(metadata, geocoding, states, {621: "TX"}) == {
-        201: "NJ",
-        203: "CT",
-        212: "NY",
-        621: "TX",
-        787: "PR",
-        939: "PR",
-    }
+@pytest.mark.parametrize(
+    ("assignments", "message"),
+    [
+        ({"SK": [{"codes": [639], "sources": ["source"]}]}, "Unknown numbering jurisdiction"),
+        ({"NY": [{"codes": [212], "sources": []}]}, "Missing numbering sources"),
+        ({"NY": [{"codes": [99], "sources": ["source"]}]}, "Invalid or duplicate geographic area code"),
+        (
+            {"NY": [{"codes": [212], "sources": ["source"]}], "MA": [{"codes": [212], "sources": ["source"]}]},
+            "Invalid or duplicate geographic area code",
+        ),
+    ],
+)
+def test_numbering_states_reject_invalid_assignments(assignments: dict[str, list[dict]], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        load_numbering_states(assignments, {"NY", "MA", "PA", "PR"})
 
 
-@pytest.mark.parametrize(("code", "reason"), [(486, "unverified_numbering"), (610, "unverified_state")])
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (486, "unverified_numbering"),
+        (639, "unverified_numbering"),
+        (877, "unverified_numbering"),
+        (610, "unverified_state"),
+    ],
+)
 def test_unverified_localities_cannot_donate(
     geography: tuple[pd.DataFrame, pd.DataFrame], code: int, reason: str
 ) -> None:
@@ -160,7 +151,12 @@ def test_unverified_localities_cannot_donate(
     localities.loc[2, ["latitude", "longitude"]] = localities.loc[0, ["latitude", "longitude"]].to_numpy()
     localities.loc[4] = ("Q5", code, 42.0, -72.0, "MA")
     postcodes = [{"place": {"value": "Q5"}, "postcode": {"value": "01000"}, "code": {"value": str(code)}}]
-    localities = validate_localities(localities, {212: "NY", 413: "MA", 610: "PA", 617: "MA", 781: "MA"})
+    assignments = {
+        "NY": [{"codes": [212], "sources": ["source"]}],
+        "MA": [{"codes": [413, 617, 781], "sources": ["source"]}],
+        "PA": [{"codes": [610], "sources": ["source"]}],
+    }
+    localities = validate_localities(localities, load_numbering_states(assignments, set(assignments)))
 
     result, _, _ = assign_area_codes(data, localities[localities.validation == ""], postcodes)
     coverage = reconcile_area_codes(localities.area_code, localities, set(data.state), result).set_index("area_code")
@@ -237,17 +233,14 @@ def census_geometry() -> bytes:
     struct.pack_into(">i", shp, 24, (108 + len(content)) // 2)
     struct.pack_into("<ii", shp, 28, 1000, 5)
     shp += struct.pack(">ii", 1, len(content) // 2) + content
-    dbf = bytearray(97)
+    dbf = bytearray(65)
     dbf[0] = 3
-    struct.pack_into("<IHH", dbf, 4, 1, 97, 103)
+    struct.pack_into("<IHH", dbf, 4, 1, 65, 3)
     dbf[32:38] = b"STUSPS"
     dbf[43] = ord("C")
     dbf[48] = 2
-    dbf[64:68] = b"NAME"
-    dbf[75] = ord("C")
-    dbf[80] = 100
-    dbf[96] = 13
-    dbf += b" MA" + b"Massachusetts".ljust(100) + b"\x1a"
+    dbf[64] = 13
+    dbf += b" MA\x1a"
     stream = io.BytesIO()
     with ZipFile(stream, "w") as archive:
         archive.writestr("tl_2023_us_state.shp", shp)
@@ -257,7 +250,6 @@ def census_geometry() -> bytes:
 
 def test_census_geometry_covers_boundaries_holes_and_multipart(census_geometry: bytes) -> None:
     states = load_state_polygons(census_geometry)
-    assert states[0][:2] == ("MA", "Massachusetts")
     points = pd.DataFrame([(0, 0), (0.5, 0.5), (2, 2), (1, 2), (4, 4), (6, 6), (8, 8)], columns=["x", "y"])
     assert states_for(points, "x", "y", states).tolist() == ["MA", "MA", "", "MA", "MA", "MA", ""]
 
@@ -274,7 +266,7 @@ def test_census_geometry_rejects_unsupported_input(census_geometry: bytes, damag
     elif damage == "missing_field":
         dbf[32:38] = b"OTHER_"
     elif damage == "deleted_record":
-        dbf[97] = ord("*")
+        dbf[65] = ord("*")
     else:
         struct.pack_into("<2d", shp, len(shp) - 16, 6, 6)
     stream = io.BytesIO()
@@ -287,7 +279,7 @@ def test_census_geometry_rejects_unsupported_input(census_geometry: bytes, damag
 
 def test_state_assignment_keeps_point_order_and_shared_boundaries(census_geometry: bytes) -> None:
     states = load_state_polygons(census_geometry)
-    states.append(("ZZ", "Example", [np.array([(4, 0), (8, 0), (8, 4), (4, 4), (4, 0)])]))
+    states.append(("ZZ", [np.array([(4, 0), (8, 0), (8, 4), (4, 4), (4, 0)])]))
     points = pd.DataFrame([(0.5, 0.5), (2, 2), (4, 2), (6, 2)] * 20, columns=["x", "y"])
     expected = ["MA", "", "ZZ", "ZZ"] * 20
     assert states_for(points, "x", "y", states).tolist() == expected
