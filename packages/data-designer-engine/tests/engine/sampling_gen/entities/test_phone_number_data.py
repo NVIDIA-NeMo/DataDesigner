@@ -35,7 +35,7 @@ def test_phone_data_provenance() -> None:
     assert lineage["format_version"] == 2
     assert lineage["candidate_selection"] == "population_weighted_zip_then_uniform_area_code"
     assert lineage["source_manifest"] == json.loads(manifest_bytes)
-    assert set(lineage["source_manifest"]) == {"sources"}
+    assert set(lineage["source_manifest"]) == {"sources", "area_code_supplements"}
     assert lineage["source_manifest_sha256"] == hashlib.sha256(manifest_bytes).hexdigest()
     assert lineage["rebuild_script_sha256"] == hashlib.sha256((PROVENANCE / "rebuild.py").read_bytes()).hexdigest()
     assert re.fullmatch(
@@ -46,7 +46,8 @@ def test_phone_data_provenance() -> None:
 
 
 def test_phone_data_area_code_reconciliation(phone_data: pd.DataFrame) -> None:
-    report = json.loads((PROVENANCE / "build_report.json").read_text())["area_code_coverage"]
+    build_report = json.loads((PROVENANCE / "build_report.json").read_text())
+    report = build_report["area_code_coverage"]
     csv = (PROVENANCE / "area_code_reconciliation.csv").read_bytes()
     assert hashlib.sha256(csv).hexdigest() == report["reconciliation_sha256"]
     coverage = pd.read_csv(PROVENANCE / "area_code_reconciliation.csv").set_index("area_code")
@@ -61,6 +62,8 @@ def test_phone_data_area_code_reconciliation(phone_data: pd.DataFrame) -> None:
     pd.testing.assert_frame_equal(coverage.loc[expected.index, expected.columns], expected)
     assert np.isclose(coverage.output_population.sum(), phone_data["count"].sum())
     assert (coverage.loc[coverage.status != "selected", "output_zipcodes"] == 0).all()
+    for reason, rejected in build_report["locality_validation_rejections"].items():
+        assert coverage[f"{reason}_records"].sum() == rejected
 
 
 def test_phone_data_coverage_and_weights(phone_data: pd.DataFrame) -> None:
@@ -102,6 +105,25 @@ def test_packaged_zip_retains_alternatives(phone_data: pd.DataFrame, zipcode: st
     for code in expected:
         with patch("random.choice", side_effect=lambda values: str(code) if str(code) in values else values[0]):
             assert get_area_code(zipcode) == str(code)
+
+
+@pytest.mark.parametrize(
+    ("zipcode", "valid", "discarded"),
+    [("98933", 509, {590}), ("46201", 317, {486}), ("95417", 707, {639}), ("10012", 212, {610, 877})],
+)
+def test_packaged_zip_excludes_unverified_candidates(
+    phone_data: pd.DataFrame, zipcode: str, valid: int, discarded: set[int]
+) -> None:
+    candidates = set(phone_data.set_index("zipcode").loc[zipcode, "area_codes"])
+    assert valid in candidates
+    assert candidates.isdisjoint(discarded)
+
+
+@pytest.mark.parametrize(
+    ("zipcode", "code"), [("44057", 436), ("77002", 621), ("14139", 624), ("96006", 837), ("61602", 861)]
+)
+def test_packaged_zip_retains_supplemental_overlay(phone_data: pd.DataFrame, zipcode: str, code: int) -> None:
+    assert code in phone_data.set_index("zipcode").loc[zipcode, "area_codes"]
 
 
 @pytest.mark.parametrize("candidates", [None, [212, 646]])

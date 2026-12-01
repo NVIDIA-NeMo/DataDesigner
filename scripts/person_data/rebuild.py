@@ -12,8 +12,10 @@ import io
 import json
 import re
 import struct
+from collections import defaultdict
 from pathlib import Path
 from urllib.request import urlopen
+from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
 import numpy as np
@@ -35,7 +37,7 @@ SOURCE_REVISION_URL = (
 
 
 def read_source(name: str, source: dict[str, str], cache: Path, offline: bool = False) -> bytes:
-    """Read a pinned snapshot, downloading immutable Census files when needed."""
+    """Read a pinned snapshot, downloading immutable inputs when needed."""
     if "snapshot" in source:
         data = gzip.decompress((ROOT / source["snapshot"]).read_bytes())
     elif (cache / name).exists():
@@ -64,7 +66,7 @@ def sphere(coordinates: np.ndarray) -> np.ndarray:
     )
 
 
-def load_state_polygons(data: bytes) -> list[tuple[str, list[np.ndarray]]]:
+def load_state_polygons(data: bytes) -> list[tuple[str, str, list[np.ndarray]]]:
     """Read the pinned Census Polygon/DBF pair using its fixed field layout."""
     with ZipFile(io.BytesIO(data)) as archive:
         shp = archive.read("tl_2023_us_state.shp")
@@ -77,15 +79,17 @@ def load_state_polygons(data: bytes) -> list[tuple[str, list[np.ndarray]]]:
     if header_size < 33 or (header_size - 33) % 32 or len(dbf) < header_size + count * record_size:
         raise ValueError("Invalid Census DBF layout")
     field_offset = 1
-    state_offset = None
+    fields = {}
+    required_fields = {b"STUSPS": 2, b"NAME": 100}
     for offset in range(32, header_size - 1, 32):
         descriptor = dbf[offset : offset + 32]
-        if descriptor[:11].split(b"\0")[0] == b"STUSPS":
-            if descriptor[11:12] != b"C" or descriptor[16] != 2:
-                raise ValueError("Expected the Census STUSPS character field")
-            state_offset = field_offset
+        name = descriptor[:11].split(b"\0")[0]
+        if name in required_fields:
+            if descriptor[11:12] != b"C" or descriptor[16] != required_fields[name]:
+                raise ValueError(f"Invalid Census character field: {name!r}")
+            fields[name] = slice(field_offset, field_offset + descriptor[16])
         field_offset += descriptor[16]
-    if state_offset is None or field_offset != record_size:
+    if fields.keys() != required_fields.keys() or field_offset != record_size:
         raise ValueError("Missing Census state field")
     states = []
     offset = 100
@@ -110,18 +114,18 @@ def load_state_polygons(data: bytes) -> list[tuple[str, list[np.ndarray]]]:
         rings = list(np.split(points, starts[1:]))
         if any(not np.array_equal(ring[0], ring[-1]) for ring in rings):
             raise ValueError("Unclosed Census polygon ring")
-        states.append((record[state_offset : state_offset + 2].decode("ascii"), rings))
+        states.append((record[fields[b"STUSPS"]].decode("ascii"), record[fields[b"NAME"]].decode().strip(), rings))
         offset = end
     if offset != len(shp):
         raise ValueError("Census geometry/attribute record count mismatch")
     return sorted(states)
 
 
-def states_for(frame: pd.DataFrame, x: str, y: str, states: list[tuple[str, list[np.ndarray]]]) -> np.ndarray:
+def states_for(frame: pd.DataFrame, x: str, y: str, states: list[tuple[str, str, list[np.ndarray]]]) -> np.ndarray:
     """Assign planar point coverage, including ring boundaries and excluding holes."""
     result = np.full(len(frame), "", dtype=object)
     points = frame[[x, y]].to_numpy(dtype="float64")
-    for abbreviation, rings in states:
+    for abbreviation, _, rings in states:
         inside = np.zeros(len(points), dtype=bool)
         boundary = np.zeros(len(points), dtype=bool)
         for ring in rings:
@@ -151,6 +155,67 @@ def states_for(frame: pd.DataFrame, x: str, y: str, states: list[tuple[str, list
                 boundary[indices] |= np.any(on_segment, axis=1)
         result[inside | boundary] = abbreviation
     return result
+
+
+def load_numbering_states(
+    metadata: bytes, geocoding: bytes, state_names: dict[str, str], supplements: dict[int, str]
+) -> dict[int, str]:
+    """Resolve active geographic +1 codes to US states and territories."""
+    region_codes = {}
+    for territory in ET.fromstring(metadata).findall(".//territory[@countryCode='1']"):
+        region = territory.attrib["id"]
+        if region not in {"US", "AS", "GU", "MP", "PR", "VI"}:
+            continue
+        patterns = [
+            re.compile("".join(territory.findtext(f"{kind}/nationalNumberPattern").split()))
+            for kind in ("fixedLine", "mobile")
+        ]
+        # The pinned patterns constrain area codes and exchanges, with unrestricted final digits.
+        region_codes[region] = {
+            code
+            for code in range(200, 1000)
+            if any(pattern.fullmatch(f"{code}{exchange}0000") for pattern in patterns for exchange in range(200, 1000))
+        }
+
+    state_labels = {**state_names, **{state: state for state in state_names.values()}}
+    state_labels.update({"Washington State": "WA", "Washington D.C.": "DC"})
+    area_states = {}
+    exchange_states: dict[int, set[str]] = defaultdict(set)
+    for line in geocoding.decode().splitlines():
+        prefix, separator, label = line.partition("|")
+        if not separator or not re.fullmatch(r"1[2-9][0-9]{2,9}", prefix):
+            continue
+        code = int(prefix[1:4])
+        if code not in region_codes["US"]:
+            continue
+        state = state_labels.get(label.strip().rsplit(", ", 1)[-1])
+        if state is None:
+            continue
+        if len(prefix) == 4:
+            area_states[code] = state
+        else:
+            exchange_states[code].add(state)
+
+    for code in sorted(region_codes.pop("US") - area_states.keys()):
+        states = exchange_states[code]
+        if len(states) != 1:
+            raise ValueError(f"No unambiguous state for geographic area code {code}: {sorted(states)}")
+        area_states[code] = next(iter(states))
+    for region, codes in region_codes.items():
+        area_states.update(dict.fromkeys(codes, region))
+    for code, state in supplements.items():
+        if state not in state_names.values() or (code in area_states and area_states[code] != state):
+            raise ValueError(f"Invalid supplemental area-code association: {code}, {state}")
+    return area_states | supplements
+
+
+def validate_localities(localities: pd.DataFrame, numbering_states: dict[int, str]) -> pd.DataFrame:
+    """Record which localities can donate a validated area code."""
+    expected_state = localities.area_code.map(numbering_states)
+    validation = np.select(
+        [expected_state.isna(), expected_state.ne(localities.state)], ["unverified_numbering", "unverified_state"], ""
+    )
+    return localities.assign(validation=validation)
 
 
 def assign_area_codes(
@@ -229,21 +294,27 @@ def reconcile_area_codes(
         raise ValueError("Output area codes are not a subset of the pinned input")
     coverage = input_codes.value_counts().rename("input_records").to_frame()
     coverage.index.name = "area_code"
-    coverage = coverage.join(localities.area_code.value_counts().rename("retained_locality_records"))
-    eligible = localities[localities.state.isin(zip_states)]
+    retained = localities[localities.validation == ""]
+    coverage = coverage.join(retained.area_code.value_counts().rename("retained_locality_records"))
+    eligible = retained[retained.state.isin(zip_states)]
     coverage = coverage.join(eligible.area_code.value_counts().rename("eligible_locality_records"))
+    rejections = ["unverified_numbering", "unverified_state"]
+    for reason in rejections:
+        rejected = localities[localities.validation == reason]
+        coverage = coverage.join(rejected.area_code.value_counts().rename(f"{reason}_records"))
     coverage = coverage.join(
         assignments.groupby("area_code").agg(output_zipcodes=("zipcode", "size"), output_population=("count", "sum"))
     ).fillna(0)
-    for column in ("input_records", "retained_locality_records", "eligible_locality_records", "output_zipcodes"):
-        coverage[column] = coverage[column].astype("int64")
+    coverage = coverage.astype({column: "int64" for column in coverage if column != "output_population"})
+    no_retained = coverage.retained_locality_records == 0
     coverage["status"] = np.select(
         [
             coverage.output_zipcodes > 0,
-            coverage.retained_locality_records == 0,
+            *[no_retained & coverage[f"{reason}_records"].gt(0) for reason in rejections],
+            no_retained,
             coverage.eligible_locality_records == 0,
         ],
-        ["selected", "no_retained_locality", "outside_zcta_states"],
+        ["selected", *rejections, "no_retained_locality", "outside_zcta_states"],
         default="not_selected",
     )
     return coverage.sort_index().reset_index()
@@ -254,6 +325,12 @@ def rebuild(cache: Path, output: Path, report_dir: Path, offline: bool = False) 
     manifest = json.loads((ROOT / "sources.json").read_text())
     inputs = {name: read_source(name, source, cache, offline) for name, source in manifest["sources"].items()}
     states = load_state_polygons(inputs["census-state-boundaries-full-2023.zip"])
+    numbering_states = load_numbering_states(
+        inputs["libphonenumber-metadata.xml"],
+        inputs["libphonenumber-geocoding-en-1.txt"],
+        {name: abbreviation for abbreviation, name, _ in states},
+        {row["area_code"]: row["state"] for row in manifest["area_code_supplements"]["assignments"]},
+    )
 
     raw = json.loads(inputs["wikidata-us-dialing-codes.json"])["results"]["bindings"]
     input_codes = pd.Series(
@@ -278,6 +355,8 @@ def rebuild(cache: Path, output: Path, report_dir: Path, offline: bool = False) 
     if not localities.latitude.between(-90, 90).all() or not localities.longitude.between(-180, 180).all():
         raise ValueError("Invalid locality coordinates")
     localities["state"] = states_for(localities, "longitude", "latitude", states)
+    localities = validate_localities(localities, numbering_states)
+    retained = localities[localities.validation == ""].drop(columns="validation")
 
     population = pd.read_csv(io.BytesIO(inputs["census-acs5-2023-b01003.dat"]), sep="|", dtype={"GEO_ID": str})
     population = population[population.GEO_ID.str.fullmatch(r"860Z200US\d{5}")].copy()
@@ -303,11 +382,12 @@ def rebuild(cache: Path, output: Path, report_dir: Path, offline: bool = False) 
     if data[["INTPTLAT", "INTPTLONG"]].isna().any().any():
         raise ValueError("Missing ZIP coordinates")
     data["state"] = states_for(data, "INTPTLONG", "INTPTLAT", states)
-    if (data.state == "").any() or set(data.state) - set(localities.state):
+    if (data.state == "").any() or set(data.state) - set(retained.state):
         raise ValueError("Incomplete state/locality coverage")
 
     postcodes = json.loads(inputs["wikidata-us-postcode-dialing-codes.json"])["results"]["bindings"]
-    result, provenance, distant_explicit_rows = assign_area_codes(data, localities, postcodes)
+    result, provenance, distant_explicit_rows = assign_area_codes(data, retained, postcodes)
+    pd.testing.assert_frame_equal(result[["zipcode", "count"]], data[["zipcode", "count"]].astype({"count": "float64"}))
     coverage = reconcile_area_codes(input_codes, localities, set(data.state), result)
     lineage = {
         "format_version": 2,
@@ -338,13 +418,18 @@ def rebuild(cache: Path, output: Path, report_dir: Path, offline: bool = False) 
         "zipcodes_with_multiple_area_codes": int((result.area_codes.str.len() > 1).sum()),
         "raw_locality_rows": len(raw),
         "noncanonical_rows_excluded": len(raw) - len(rows),
-        "accepted_locality_records": len(localities),
-        "accepted_locality_items": int(localities.qid.nunique()),
+        "accepted_locality_records": len(retained),
+        "accepted_locality_items": int(retained.qid.nunique()),
+        "locality_validation_rejections": localities.loc[localities.validation != "", "validation"]
+        .value_counts()
+        .to_dict(),
         "area_code_coverage": {
             "input_codes": len(coverage),
             "retained_codes": int((coverage.retained_locality_records > 0).sum()),
             "eligible_codes": int((coverage.eligible_locality_records > 0).sum()),
             "output_codes": int((coverage.output_zipcodes > 0).sum()),
+            "unverified_numbering": coverage.loc[coverage.status == "unverified_numbering", "area_code"].tolist(),
+            "unverified_state": coverage.loc[coverage.status == "unverified_state", "area_code"].tolist(),
             "no_retained_locality": coverage.loc[coverage.status == "no_retained_locality", "area_code"].tolist(),
             "outside_zcta_states": coverage.loc[coverage.status == "outside_zcta_states", "area_code"].tolist(),
             "not_selected": coverage.loc[coverage.status == "not_selected", "area_code"].tolist(),
@@ -370,7 +455,7 @@ def main() -> None:
     parser.add_argument("--cache-dir", type=Path, default=REPO / ".cache/person_data")
     parser.add_argument("--output", type=Path, default=ASSET)
     parser.add_argument("--report-dir", type=Path, default=REPO / ".cache/person_data/report")
-    parser.add_argument("--offline", action="store_true", help="Require previously cached Census inputs")
+    parser.add_argument("--offline", action="store_true", help="Require previously cached external inputs")
     args = parser.parse_args()
     print(json.dumps(rebuild(args.cache_dir, args.output, args.report_dir, args.offline), indent=2))
 
