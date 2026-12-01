@@ -55,7 +55,7 @@ The plugin stores the full request and response in a dataset artifact. The row g
 
 `status` describes the call, and `episode_status` describes the episode. A completed episode can have reward 0. Data Designer can use the reward and mask to decide which trajectories to keep, or feed execution results into another column.
 
-## Collecting Python repair rollouts
+## Example 1. Collecting Python repair rollouts
 
 In this example, we deliberately generate faulty Python so we can collect rollouts of an agent diagnosing and fixing a reproducible bug. We ask Kimi K3.1 Pro to inject a specific defect into each starter. Pi, driven by Nemotron 3.5 Lightning, repairs the starters that reproduce a public-test mismatch in a Gym-managed Docker sandbox. We save its commands, tool outputs, and edits, then check the exported file on held-out inputs. After curation, successful trajectories can serve as supervised fine-tuning examples of debugging with tools. The demo verifier runs candidate code in the same process as its checks. For reinforcement learning, keep scoring in a separate, trusted process.
 
@@ -333,7 +333,7 @@ In the original run, Gym and Docker ran on an Apple Silicon machine and called h
 
 The saved Gym responses also record the reasoning text exposed to Pi in the `summary` field of each reasoning item. We can curate and export that text with the corresponding tool calls and results for post-training.
 
-## Selecting trajectories with verifier feedback
+## Example 2. Selecting trajectories with verifier feedback
 
 We used Gym's [Wordle environment](https://github.com/NVIDIA-NeMo/Gym/tree/1bc262ada7a419fdcf60f6b31d85cb717c939682/environments/wordle) to collect several trajectories for the same task. The agent has six guesses to find a hidden word and gets letter feedback after each guess. We exported two fixed puzzles from Gym's example data with `GymTaskProcessorConfig`, collected three rollouts per puzzle with Nemotron 3.5 Lightning using Gym's `--num-repeats 3`, and joined the results back to the task rows with `data-designer-gym ingest`. Gym rewards faster solves and deducts points for guesses that ignore earlier feedback.
 
