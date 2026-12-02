@@ -133,3 +133,14 @@ def test_german_sex_labels_are_normalized_before_filtering(tmp_path: Path, sex: 
 
     assert set(result["sex"]) == ({sex} if sex else {"Female", "Male"})
     assert set(result["age"]) == ({30} if sex == "Female" else {40} if sex == "Male" else {30, 40})
+
+
+def test_project_available_columns_and_filter_on_omitted_column(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "datasets"
+    dataset_dir.mkdir()
+    lazy.pd.DataFrame({"age": [30, 40], "persona": ["A", "B"]}).to_parquet(dataset_dir / "en_US.parquet")
+    generator = ManagedDatasetGenerator(LocalPersonReader(tmp_path), "en_US")
+
+    result = generator.generate_samples(size=2, evidence={"persona": "A"}, columns=["age", "middle_name"])
+
+    assert result.to_dict(orient="list") == {"age": [30]}

@@ -20,6 +20,8 @@ class ManagedDatasetGenerator:
         self,
         size: int = 1,
         evidence: dict[str, Any | list[Any]] | None = None,
+        *,
+        columns: list[str] | None = None,
     ) -> pd.DataFrame:
         parameters = []
         uri = self._person_reader.get_dataset_uri(self._locale)
@@ -29,7 +31,12 @@ class ManagedDatasetGenerator:
                 "(select * replace (case sex when 'Weiblich' then 'Female' "
                 f"when 'Männlich' then 'Male' else sex end as sex) from {source})"
             )
-        query = f"select * from {source}"
+        projection = "*"
+        if columns is not None:
+            # Locale datasets can have different subsets of the requested fields.
+            projection = "columns(lambda c: list_contains(?, c))"
+            parameters.append(columns)
+        query = f"select {projection} from {source}"
         if evidence:
             where_conditions = []
             for column, values in evidence.items():
