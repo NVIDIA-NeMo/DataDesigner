@@ -119,7 +119,7 @@ from data_designer.engine.models.utils import ChatMessage
 
 # model is the openai-reasoning ModelFacade returned by DataDesigner.get_models().
 history = [ChatMessage.as_user("What is the weather in Paris?")]
-response = await model.aresponses(history, tools=tools)
+response = model.responses(history, tools=tools)
 while response.message.tool_calls:
     calls = response.message.tool_calls
     history.append(ChatMessage.as_assistant(
@@ -133,7 +133,7 @@ while response.message.tool_calls:
     for c in calls:
         result = run_tool(c.name, json.loads(c.arguments_json))  # your tool implementation
         history.append(ChatMessage.as_tool(content=result, tool_call_id=c.id))
-    response = await model.aresponses(history, tools=tools)
+    response = model.responses(history, tools=tools)
 ```
 
 See [OpenAI Responses API](/concepts/models/model-providers#openai-responses-api) for the request mapping and replay details.
