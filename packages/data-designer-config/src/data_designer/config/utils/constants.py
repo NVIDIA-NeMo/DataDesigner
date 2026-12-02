@@ -371,9 +371,9 @@ PREDEFINED_PROVIDERS_MODEL_MAP = {
         },
     },
     OPENAI_PROVIDER_NAME: {
-        "text": {"model": "gpt-5.6-luna", "inference_parameters": GPT5_TEXT_INFERENCE_PARAMS},
-        "reasoning": {"model": "gpt-5.6-luna", "inference_parameters": GPT5_INFERENCE_PARAMS},
-        "vision": {"model": "gpt-5.6-luna", "inference_parameters": GPT5_INFERENCE_PARAMS},
+        "text": {"model": "gpt-6-luna", "inference_parameters": GPT5_TEXT_INFERENCE_PARAMS},
+        "reasoning": {"model": "gpt-6-luna", "inference_parameters": GPT5_INFERENCE_PARAMS, "api": "responses"},
+        "vision": {"model": "gpt-6-luna", "inference_parameters": GPT5_INFERENCE_PARAMS, "api": "responses"},
         "embedding": {"model": "text-embedding-3-large", "inference_parameters": DEFAULT_EMBEDDING_INFERENCE_PARAMS},
     },
     OPENROUTER_PROVIDER_NAME: {
