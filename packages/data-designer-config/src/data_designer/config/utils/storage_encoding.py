@@ -277,15 +277,15 @@ def _read_native_fragments(
                 column = _read_native_fragments(fragments, column_schemas, partitioning, dtype_backend)
                 columns.append(column.reset_index(drop=True))
             return lazy.pd.concat(columns, axis=1)
-        return lazy.pd.concat(
-            [
-                read_native_parquet(
-                    [fragment.path], schema=schema, partitioning=partitioning, dtype_backend=dtype_backend
-                )
-                for fragment, schema in zip(fragments, schemas)
-            ],
-            ignore_index=True,
-        )
+        pieces = [
+            read_native_parquet([fragment.path], schema=schema, partitioning=partitioning, dtype_backend=dtype_backend)
+            for fragment, schema in zip(fragments, schemas)
+        ]
+        if dtype_backend != "pyarrow" and len({tuple(piece.dtypes) for piece in pieces}) > 1:
+            # The fragments could not be read with one type, so concatenating them would promote the column
+            # (int64 with float64 becomes float64 and rounds integers above 2**53). Keep the original values.
+            pieces = [piece.astype(object) for piece in pieces]
+        return lazy.pd.concat(pieces, ignore_index=True)
 
 
 def _arrow_table_to_pandas(table: pa.Table) -> pd.DataFrame:
