@@ -1,0 +1,19 @@
+name: Request Kitmaker publication
+run-name: "${{ contains(github.event.release.body, '<!-- data-designer-publisher: kitmaker -->') && 'kitmaker' || 'legacy' }}:${{ github.event.release.tag_name }}"
+
+# A published release requests the protected-main pipeline. This workflow has
+# no credentials and never checks out or executes the tagged source.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  request:
+    if: >-
+      contains(github.event.release.body, '<!-- data-designer-publisher: kitmaker -->')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Hand the published release to the main-branch release workflow
+        run: "true"

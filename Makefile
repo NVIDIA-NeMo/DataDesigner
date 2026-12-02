@@ -118,15 +118,18 @@ help:
 	@echo "  bench-cli-startup-verbose - Benchmark CLI startup with import trace"
 	@echo ""
 	@echo "🚀 Publish:"
-	@echo "  publish-prepare VERSION=X.Y.Z               - Test, tag locally, build and validate release artifacts"
-	@echo "  publish VERSION=X.Y.Z                        - Prepare a draft; Publish release in GitHub approves PyPI"
-	@echo "  publish-portal VERSION=X.Y.Z [DRY_RUN=1]      - Advanced local Portal submission/recovery"
-	@echo "  publish-status RELEASE_UUID=<uuid>          - Inspect a Kitmaker release"
-	@echo "  release VERSION=X.Y.Z [SOURCE_REF=branch] [TEST_PYPI=1] - Prepare a draft, optionally test-upload"
-	@echo "  release-retry VERSION=X.Y.Z [DRY_RUN=1]      - Resume an already-published release or validate only"
-	@echo "  release-recover VERSION=X.Y.Z RECEIPT=file  - Recover an interrupted submission through Vault"
-	@echo "  Local Portal commands require KITMAKER_API_TOKEN, KITMAKER_ARTIFACT_BASE_URL, and .kitmaker-projects.json."
-	@echo "  Publishing the reviewed GitHub draft is the only human gate; Kitmaker then runs automatically."
+	@echo "  publish VERSION=X.Y.Z                        - Publish all packages to PyPI"
+	@echo "  publish VERSION=X.Y.Z DRY_RUN=1              - Dry run (no tags or uploads)"
+	@echo "  publish VERSION=X.Y.Z TEST_PYPI=1            - Publish to TestPyPI"
+	@echo "  publish VERSION=X.Y.Z ALLOW_BRANCH=1         - Publish from non-main branch"
+	@echo "  publish VERSION=X.Y.Z FORCE_TAG=1            - Overwrite existing git tag"
+	@echo ""
+	@echo "  kitmaker-release VERSION=X.Y.Z [SOURCE_REF=branch] [TEST_PYPI=1] - Opt in: prepare a Kitmaker draft"
+	@echo "  kitmaker-retry VERSION=X.Y.Z [DRY_RUN=1]     - Resume Kitmaker publication or validate only"
+	@echo "  kitmaker-recover VERSION=X.Y.Z RECEIPT=file - Recover an interrupted Kitmaker submission"
+	@echo "  kitmaker-prepare VERSION=X.Y.Z              - Prepare local Kitmaker artifacts"
+	@echo "  kitmaker-portal VERSION=X.Y.Z [DRY_RUN=1]    - Advanced local Portal submission"
+	@echo "  kitmaker-status RELEASE_UUID=<uuid>         - Inspect a Portal request"
 	@echo ""
 	@echo "📦 Per-Package Commands (use suffix: -config, -engine, -slurm, -interface):"
 	@echo "  test-<pkg>                - Run tests for a specific package"
@@ -779,76 +782,95 @@ bench-cli-startup-verbose:
 # PUBLISH
 # ==============================================================================
 
+# Build publish flags based on options
 PUBLISH_FLAGS :=
 ifdef DRY_RUN
 PUBLISH_FLAGS += --dry-run
 endif
+ifdef TEST_PYPI
+PUBLISH_FLAGS += --test-pypi
+endif
 ifdef ALLOW_BRANCH
 PUBLISH_FLAGS += --allow-branch
 endif
-ifdef PACKAGE
-PUBLISH_FLAGS += --package "$(PACKAGE)"
-endif
-ifdef ARTIFACT
-PUBLISH_FLAGS += --artifact "$(ARTIFACT)"
-endif
-ifdef KITMAKER_CONFIG
-PUBLISH_FLAGS += --config "$(KITMAKER_CONFIG)"
-endif
-ifdef KITMAKER_ARTIFACT_BASE_URL
-PUBLISH_FLAGS += --artifact-base-url "$(KITMAKER_ARTIFACT_BASE_URL)"
+ifdef FORCE_TAG
+PUBLISH_FLAGS += --force-tag
 endif
 
-publish-portal publish-prepare:
+publish:
 ifndef VERSION
-	$(error VERSION is required. Use make publish-prepare VERSION=X.Y.Z or make publish-portal VERSION=X.Y.Z)
+	$(error VERSION is required. Usage: make publish VERSION=0.3.9rc1 [DRY_RUN=1] [TEST_PYPI=1] [ALLOW_BRANCH=1] [FORCE_TAG=1])
 endif
 ifdef TEST_PYPI
-	$(error TEST_PYPI is not supported by Kitmaker. Use DRY_RUN=1 for Portal validation)
+	@echo "🚀 Publishing version $(VERSION) to TestPyPI..."
+else
+ifdef DRY_RUN
+	@echo "🚀 Running publish dry-run for version $(VERSION)..."
+else
+	@echo "🚀 Publishing version $(VERSION) to PyPI..."
+endif
+endif
+	$(REPO_PATH)/scripts/publish.sh $(VERSION) $(PUBLISH_FLAGS)
+
+# Kitmaker is an additional, explicitly selected publishing path.
+KITMAKER_FLAGS :=
+ifdef DRY_RUN
+KITMAKER_FLAGS += --dry-run
+endif
+ifdef ALLOW_BRANCH
+KITMAKER_FLAGS += --allow-branch
+endif
+ifdef PACKAGE
+KITMAKER_FLAGS += --package "$(PACKAGE)"
+endif
+ifdef ARTIFACT
+KITMAKER_FLAGS += --artifact "$(ARTIFACT)"
+endif
+ifdef KITMAKER_CONFIG
+KITMAKER_FLAGS += --config "$(KITMAKER_CONFIG)"
+endif
+ifdef KITMAKER_ARTIFACT_BASE_URL
+KITMAKER_FLAGS += --artifact-base-url "$(KITMAKER_ARTIFACT_BASE_URL)"
+endif
+
+kitmaker-portal kitmaker-prepare:
+ifndef VERSION
+	$(error VERSION is required. Use make kitmaker-prepare VERSION=X.Y.Z or make kitmaker-portal VERSION=X.Y.Z)
+endif
+ifdef TEST_PYPI
+	$(error Portal does not publish to TestPyPI. Use make kitmaker-release TEST_PYPI=1)
 endif
 ifdef FORCE_TAG
-	$(error FORCE_TAG is no longer supported. Release tags must not be moved)
+	$(error Kitmaker release tags must not be moved)
 endif
-	@bash "$(REPO_PATH)/scripts/publish.sh" "$(VERSION)" $(if $(filter publish-prepare,$@),--prepare) $(PUBLISH_FLAGS)
+	@uv run --script "$(REPO_PATH)/scripts/kitmaker_release.py" "$(VERSION)" $(if $(filter kitmaker-prepare,$@),--prepare) $(KITMAKER_FLAGS)
 
-publish-status:
+kitmaker-status:
 ifndef RELEASE_UUID
-	$(error RELEASE_UUID is required. Usage: make publish-status RELEASE_UUID=<uuid>)
+	$(error RELEASE_UUID is required. Usage: make kitmaker-status RELEASE_UUID=<uuid>)
 endif
-	@bash "$(REPO_PATH)/scripts/publish.sh" --status "$(RELEASE_UUID)"
+	@uv run --script "$(REPO_PATH)/scripts/kitmaker_release.py" --status "$(RELEASE_UUID)"
 
-release:
+kitmaker-release:
 ifndef VERSION
-	$(error VERSION is required. Usage: make release VERSION=X.Y.Z [SOURCE_REF=branch])
-endif
-ifdef PUBLISH
-	$(error Publish the reviewed GitHub draft to approve publication. Use release-retry for an already-public release)
+	$(error VERSION is required. Usage: make kitmaker-release VERSION=X.Y.Z [SOURCE_REF=branch])
 endif
 	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode=prepare -f test_pypi="$(if $(filter 1,$(TEST_PYPI)),true,false)" $(if $(SOURCE_REF),-f source_ref="$(SOURCE_REF)")
 
-release-retry:
+kitmaker-retry:
 ifndef VERSION
-	$(error VERSION is required. Usage: make release-retry VERSION=X.Y.Z [DRY_RUN=1] [ARTIFACT=filename])
+	$(error VERSION is required. Usage: make kitmaker-retry VERSION=X.Y.Z [DRY_RUN=1] [ARTIFACT=filename])
 endif
 	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode="$(if $(filter 1,$(DRY_RUN)),validate,publish)" -f validation_attempt="$(or $(VALIDATION_ATTEMPT),1)" -f publication_attempt="$(or $(PUBLICATION_ATTEMPT),1)" $(if $(ARTIFACT),-f artifact="$(ARTIFACT)")
 
-release-recover:
+kitmaker-recover:
 ifndef VERSION
-	$(error VERSION is required. Usage: make release-recover VERSION=X.Y.Z RECEIPT=project-publish.json)
+	$(error VERSION is required. Usage: make kitmaker-recover VERSION=X.Y.Z RECEIPT=project-publish.json)
 endif
 ifndef RECEIPT
 	$(error RECEIPT is required: the interrupted receipt basename)
 endif
 	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode=record-uuid -f receipt="$(RECEIPT)" -f validation_attempt="$(or $(VALIDATION_ATTEMPT),1)" -f publication_attempt="$(or $(PUBLICATION_ATTEMPT),1)" $(if $(ARTIFACT),-f artifact="$(ARTIFACT)")
-
-publish:
-ifdef FORCE_TAG
-	$(error FORCE_TAG is not supported. Release tags must not be moved)
-endif
-ifdef DRY_RUN
-	$(error Draft preparation never uploads to PyPI. Use release-retry DRY_RUN=1 to validate an already-published release)
-endif
-	@$(MAKE) --no-print-directory release VERSION="$(VERSION)"
 
 # ==============================================================================
 # CLEANUP
@@ -898,7 +920,7 @@ clean-test-coverage:
         generate-colab-notebooks generate-fern-notebooks generate-fern-notebooks-with-outputs help \
         install install-dev install-dev-notebooks install-dev-recipes install-docs-deps install-graphify \
         lint lint-config lint-engine lint-fix lint-fix-config lint-fix-engine lint-fix-interface lint-fix-slurm lint-interface lint-slurm lock-graphify \
-        perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish publish-portal publish-prepare publish-status release release-retry release-recover serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
+        perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish kitmaker-portal kitmaker-prepare kitmaker-status kitmaker-release kitmaker-retry kitmaker-recover serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
         health-checks \
         test test-config test-config-isolated test-e2e test-engine test-engine-isolated \
         test-graphify test-interface test-interface-isolated test-isolated test-slurm test-slurm-wheel-install \

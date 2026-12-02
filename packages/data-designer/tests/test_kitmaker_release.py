@@ -511,9 +511,9 @@ def test_cli_rejects_invalid_arguments(arguments: list[str], monkeypatch: pytest
 
 def test_make_commands_preserve_validation_and_do_not_print_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("KITMAKER_API_TOKEN", TOKEN)
-    for target, flags in (("publish-prepare", []), ("publish-portal", ["DRY_RUN=1"]), ("publish-portal", [])):
+    for target, flags in (("kitmaker-prepare", []), ("kitmaker-portal", ["DRY_RUN=1"]), ("kitmaker-portal", [])):
         output = subprocess.check_output(["make", "-n", target, "VERSION=1.2.3", *flags], cwd=ROOT, text=True)
-        assert "scripts/publish.sh" in output
-        assert ("--prepare" in output) is (target == "publish-prepare")
+        assert "scripts/kitmaker_release.py" in output
+        assert ("--prepare" in output) is (target == "kitmaker-prepare")
         assert ("--dry-run" in output) is bool(flags)
         assert TOKEN not in output

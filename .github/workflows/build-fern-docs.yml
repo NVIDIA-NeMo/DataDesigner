@@ -15,6 +15,8 @@ on:
         description: "Source ref for release docs. Defaults to release_tag when set, otherwise the workflow ref."
         type: string
         required: false
+  release:
+    types: [published]
 
 permissions: {}
 
@@ -27,7 +29,8 @@ env:
 
 jobs:
   resolve-release:
-    if: github.event_name != 'release' || github.event.release.prerelease != true
+    if: >-
+      github.event_name != 'release' || (github.event.release.prerelease != true && !contains(github.event.release.body, '<!-- data-designer-publisher: kitmaker -->'))
     runs-on: ubuntu-latest
     outputs:
       prepare_release_docs: ${{ steps.release.outputs.prepare_release_docs }}

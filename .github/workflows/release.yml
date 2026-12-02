@@ -1,16 +1,17 @@
-name: Release Python packages
+name: Kitmaker release (opt-in)
 
 # Human publication of the reviewed GitHub draft is the only approval gate.
-# A UI-created draft does not trigger Actions. Either publish it to start the
-# full pipeline, or dispatch mode=prepare first to attach binaries while draft.
+# Opt in per release with mode=prepare (or the Kitmaker marker in draft notes).
+# Existing make publish commands and unmarked releases retain their original path.
 # Give the maintainers team Maintain access and protect v* tags against changes.
 # Configure the kitmaker environment WITHOUT reviewers or wait timers. See
-# kitmaker.yml for Vault/runner settings. Releases must remain mutable.
+# kitmaker.yml for environment secret/runner settings. Releases must remain mutable.
 # Feature-branch prereleases must retain the release workflows inherited from main.
 
 on:
-  release:
-    types: [published]
+  workflow_run:
+    workflows: [Request Kitmaker publication]
+    types: [completed]
   workflow_dispatch:
     inputs:
       tag:
@@ -50,12 +51,13 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  group: release-${{ github.event.workflow_run.display_title || format('kitmaker:{0}', inputs.tag) }}
   cancel-in-progress: false
   queue: max
 
 jobs:
   resolve:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.display_title, 'kitmaker:v'))
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -81,10 +83,11 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
-          RELEASE_MODE: ${{ github.event_name == 'release' && 'publish' || inputs.mode }}
+          RELEASE_TAG: ${{ github.event.workflow_run.display_title || inputs.tag }}
+          RELEASE_MODE: ${{ github.event_name == 'workflow_run' && 'publish' || inputs.mode }}
           SOURCE_REF: ${{ inputs.source_ref }}
         run: |
+          RELEASE_TAG="${RELEASE_TAG#kitmaker:}"
           case "$RELEASE_TAG" in v*) ;; *) echo "::error::Expected a v-prefixed release tag"; exit 1 ;; esac
           uv run --script scripts/github_release.py resolve "${RELEASE_TAG#v}" --mode "$RELEASE_MODE" --source-ref "$SOURCE_REF"
       # Drafts require push-level access. This job executes only protected-main code.
@@ -109,7 +112,6 @@ jobs:
     permissions:
       actions: read
       contents: write
-      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -124,7 +126,6 @@ jobs:
     permissions:
       actions: read
       contents: write
-      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -274,7 +275,6 @@ jobs:
     permissions:
       actions: read
       contents: write
-      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -291,7 +291,6 @@ jobs:
     permissions:
       actions: read
       contents: write
-      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}

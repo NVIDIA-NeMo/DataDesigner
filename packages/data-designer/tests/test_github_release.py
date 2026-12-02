@@ -88,8 +88,13 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
         "install_failed": False,
         "fail_next_validation": False,
         "failed_uuids": set(),
-        "environment": {"protection_rules": []},
+        "environment": {
+            "protection_rules": [],
+            "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
+        },
+        "branch_policies": [{"name": "main", "type": "branch"}],
         "role": "maintain",
+        "roles": {},
         "on_main": True,
         "existing_tag": True,
         "changed_workflows": False,
@@ -120,10 +125,12 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                     }
                     result = state["info"]
                 elif "/collaborators/" in command[-1]:
-                    result = {"role_name": state["role"]}
+                    result = {"role_name": state["roles"].get(command[-1].split("/")[-2], state["role"])}
                 elif "/releases?" in command[-1]:
                     visible = state["info"] and not (state["read_only"] and state["info"].get("draft"))
                     result = [[state["info"], *state["other_releases"]]] if visible else [state["other_releases"]]
+                elif "/deployment-branch-policies" in command[-1]:
+                    result = [{"branch_policies": state["branch_policies"]}]
                 elif "/environments/" in command[-1]:
                     result = state["environment"]
                 elif "/assets?" in command[-1]:
@@ -261,7 +268,7 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                 return "v" + VERSION if state["existing_tag"] else ""
             if command[1] == "merge-base":
                 return "b" * 40
-            if command[-1].endswith(("release.yml", "kitmaker.yml")):
+            if command[-1].endswith(("release.yml", "kitmaker.yml", "release-request.yml")):
                 return (
                     "main-workflow"
                     if command[-1].startswith("b" * 40 + ":") or not state["changed_workflows"]
@@ -344,7 +351,12 @@ def test_existing_ui_draft_is_adopted_with_human_notes(distributions: Path, remo
 def test_ui_publication_builds_assets_then_runs_automatic_validation_and_publication(
     distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    remote["info"] = {"id": 7, "tag_name": "v" + VERSION, "draft": False, "body": "Reviewed notes"}
+    remote["info"] = {
+        "id": 7,
+        "tag_name": "v" + VERSION,
+        "draft": False,
+        "body": "Reviewed notes\n" + RELEASE.KITMAKER_MANAGED,
+    }
     monkeypatch.setenv("GITHUB_EVENT_NAME", "release")
     monkeypatch.setenv("GITHUB_SHA", COMMIT)
     assert invoke("resolve", distributions, "--mode", "publish") == 0
@@ -472,7 +484,7 @@ def test_source_branch_checks_with_real_git_history(tmp_path: Path) -> None:
     git("config", "user.email", "release@example.test")
     workflows = tmp_path / ".github" / "workflows"
     workflows.mkdir(parents=True)
-    for name in ("release.yml", "kitmaker.yml"):
+    for name in ("release.yml", "kitmaker.yml", "release-request.yml"):
         (workflows / name).write_text("name: trusted\n")
     git("add", ".")
     git("commit", "-m", "base", "--no-gpg-sign")
@@ -871,7 +883,7 @@ def test_finish_verifies_all_files_and_isolated_install_before_promoting(
     assert "data-designer[slurm]==1.2.3" in command
     assert Path(options["cwd"]) != ROOT
     assert "PyPI publication is pending" not in remote["info"]["body"]
-    assert remote["info"]["body"] == "Release notes"
+    assert remote["info"]["body"] == f"Release notes\n\n{RELEASE.KITMAKER_MANAGED}"
     assert "--prerelease=false" in remote["commands"][-1]
 
 
@@ -960,7 +972,10 @@ def test_release_workflow_protects_publication_and_orders_follow_up_jobs() -> No
     workflows = ROOT / ".github" / "workflows"
     workflow = yaml.load((workflows / "release.yml").read_text(), Loader=yaml.BaseLoader)
     jobs = workflow["jobs"]
-    assert workflow["on"]["release"]["types"] == ["published"]
+    request = yaml.load((workflows / "release-request.yml").read_text(), Loader=yaml.BaseLoader)
+    assert request["on"]["release"]["types"] == ["published"]
+    assert workflow["on"]["workflow_run"] == {"workflows": ["Request Kitmaker publication"], "types": ["completed"]}
+    assert "release" not in workflow["on"]
     assert "push" not in workflow["on"], "Publishing a release with a new tag must not schedule two release runs"
     assert workflow["concurrency"]["cancel-in-progress"] == "false"
     assert "build" in jobs["github-assets"]["needs"]
@@ -981,8 +996,15 @@ def test_release_workflow_protects_publication_and_orders_follow_up_jobs() -> No
     assert reusable["jobs"]["kitmaker"]["environment"] == "kitmaker"
     assert jobs["publish"]["uses"].endswith("kitmaker.yml@main")
     assert "== 'validate'" in jobs["validate"]["if"] and "== 'publish'" in jobs["validate"]["if"]
-    assert reusable["jobs"]["kitmaker"]["permissions"]["id-token"] == "write"
-    assert any("hashicorp/vault-action@" in step.get("uses", "") for step in reusable["jobs"]["kitmaker"]["steps"])
+    assert "id-token" not in reusable["jobs"]["kitmaker"]["permissions"]
+    assert reusable["jobs"]["kitmaker"]["if"] == "github.ref == 'refs/heads/main'"
+    assert not any("vault" in step.get("uses", "") for step in reusable["jobs"]["kitmaker"]["steps"])
+    token_steps = [
+        step for step in reusable["jobs"]["kitmaker"]["steps"] if "KITMAKER_API_TOKEN" in step.get("env", {})
+    ]
+    assert token_steps and all(
+        step["env"]["KITMAKER_API_TOKEN"] == "${{ secrets.KITMAKER_API_TOKEN }}" for step in token_steps
+    )
     test_pypi = jobs["test-pypi"]
     assert "inputs.test_pypi" in test_pypi["if"] and "'prepare'" in test_pypi["if"]
     assert test_pypi["environment"] == "test-pypi"
@@ -992,29 +1014,43 @@ def test_release_workflow_protects_publication_and_orders_follow_up_jobs() -> No
     assert "password" not in publisher["with"]
     for name in ("build-fern-docs.yml", "pack-tutorials.yml", "health-checks.yml"):
         follow_up = yaml.load((workflows / name).read_text(), Loader=yaml.BaseLoader)
-        assert "release" not in follow_up["on"], f"{name} must wait for verified Kitmaker completion"
+        assert follow_up["on"]["release"]["types"] == ["published"], (
+            "The existing release path must retain its automation"
+        )
+        first_job = next(iter(follow_up["jobs"].values()))
+        assert RELEASE.KITMAKER_MANAGED in first_job["if"]
         assert "release_tag" in follow_up["on"]["workflow_dispatch"]["inputs"]
 
 
 def test_release_make_command_defaults_to_draft_preparation() -> None:
     for flags in ([], ["SOURCE_REF=feature/new-api"]):
-        result = subprocess.check_output(["make", "-n", "release", f"VERSION={VERSION}", *flags], cwd=ROOT, text=True)
+        result = subprocess.check_output(
+            ["make", "-n", "kitmaker-release", f"VERSION={VERSION}", *flags], cwd=ROOT, text=True
+        )
         assert "-f mode=prepare" in result
         assert '-f tag="v1.2.3"' in result
         if flags:
             assert '-f source_ref="feature/new-api"' in result
 
 
-def test_existing_publish_command_only_prepares_a_draft() -> None:
-    result = subprocess.check_output(["make", "-n", "publish", f"VERSION={VERSION}"], cwd=ROOT, text=True)
-    assert "-f mode=prepare" in result
-    assert "gh workflow run release.yml" in result
-    assert "twine upload" not in result and "scripts/publish.sh" not in result
+@pytest.mark.parametrize("flags", [[], ["DRY_RUN=1"], ["TEST_PYPI=1"], ["ALLOW_BRANCH=1"], ["FORCE_TAG=1"]])
+def test_existing_publish_command_retains_its_original_path(flags: list[str]) -> None:
+    result = subprocess.check_output(["make", "-n", "publish", f"VERSION={VERSION}", *flags], cwd=ROOT, text=True)
+    assert "scripts/publish.sh" in result and "gh workflow run" not in result
+    expected = {
+        "DRY_RUN": "--dry-run",
+        "TEST_PYPI": "--test-pypi",
+        "ALLOW_BRANCH": "--allow-branch",
+        "FORCE_TAG": "--force-tag",
+    }
+    for flag in flags:
+        assert expected[flag.split("=")[0]] in result
 
 
-@pytest.mark.parametrize("target", ["release", "publish"])
-def test_testpypi_is_an_explicit_draft_preparation_option(target: str) -> None:
-    result = subprocess.check_output(["make", "-n", target, f"VERSION={VERSION}", "TEST_PYPI=1"], cwd=ROOT, text=True)
+def test_testpypi_is_an_explicit_kitmaker_draft_preparation_option() -> None:
+    result = subprocess.check_output(
+        ["make", "-n", "kitmaker-release", f"VERSION={VERSION}", "TEST_PYPI=1"], cwd=ROOT, text=True
+    )
     assert "-f mode=prepare" in result and '-f test_pypi="true"' in result
 
 
@@ -1045,7 +1081,9 @@ def test_testpypi_failures_are_reported_without_production_publication(
 
 @pytest.mark.parametrize("flags,mode", [([], "publish"), (["DRY_RUN=1"], "validate")])
 def test_retry_command_is_separate_from_draft_preparation(flags: list[str], mode: str) -> None:
-    result = subprocess.check_output(["make", "-n", "release-retry", f"VERSION={VERSION}", *flags], cwd=ROOT, text=True)
+    result = subprocess.check_output(
+        ["make", "-n", "kitmaker-retry", f"VERSION={VERSION}", *flags], cwd=ROOT, text=True
+    )
     assert f'-f mode="{mode}"' in result
 
 
@@ -1284,7 +1322,7 @@ def test_recovery_authorizes_the_user_rerunning_the_workflow(
 
 def test_recovery_command_dispatches_to_main_without_a_uuid_or_secret() -> None:
     command = subprocess.check_output(
-        ["make", "-n", "release-recover", f"VERSION={VERSION}", "RECEIPT=data-designer-config-publish.json"],
+        ["make", "-n", "kitmaker-recover", f"VERSION={VERSION}", "RECEIPT=data-designer-config-publish.json"],
         cwd=ROOT,
         text=True,
     )
@@ -1357,10 +1395,202 @@ def test_an_older_completion_cannot_promote_while_a_newer_stable_retry_is_pendin
 
 
 @pytest.mark.parametrize("rule", ["required_reviewers", "wait_timer"])
-def test_preparation_rejects_second_approval_before_scheduling_vault_job(
+def test_preparation_rejects_second_approval_before_scheduling_secret_job(
     rule: str, distributions: Path, remote: dict[str, Any]
 ) -> None:
     remote["environment"]["protection_rules"] = [{"type": rule}]
     assert invoke("resolve", distributions, "--mode", "prepare") == 1
     assert not (distributions / "outputs").exists()
+    assert not remote["posts"] and not remote["assets"]
+
+
+def publication_event(directory: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Model GitHub's authenticated workflow_run event from the release request."""
+    path = directory / "github-event.json"
+    path.write_text(
+        json.dumps(
+            {
+                "repository": {"full_name": "NVIDIA-NeMo/DataDesigner"},
+                "workflow_run": {
+                    "id": 123,
+                    "event": "release",
+                    "conclusion": "success",
+                    "path": ".github/workflows/release-request.yml",
+                    "head_sha": COMMIT,
+                    "head_repository": {"full_name": "NVIDIA-NeMo/DataDesigner"},
+                    "display_title": f"kitmaker:v{VERSION}",
+                    "actor": {"login": "release-maintainer"},
+                    "triggering_actor": {"login": "release-maintainer"},
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_run")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(path))
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("GITHUB_SHA", "b" * 40)
+    monkeypatch.setenv("GITHUB_ACTOR", "github-actions[bot]")
+    monkeypatch.setenv("GITHUB_TRIGGERING_ACTOR", "github-actions[bot]")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
+    return path
+
+
+def test_opted_in_publication_runs_on_main_for_the_original_release_commit(
+    distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish_draft(distributions, remote)
+    publication_event(distributions, monkeypatch)
+    assert invoke("resolve", distributions, "--mode", "publish") == 0
+    assert f"commit={COMMIT}" in (distributions / "outputs").read_text()
+    assert any("collaborators/release-maintainer/permission" in command[-1] for command in remote["commands"])
+    assert not any("collaborators/github-actions[bot]" in command[-1] for command in remote["commands"])
+    assert invoke("publish", distributions) == 0
+    assert len(remote["posts"]) == 8
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "path",
+        "event",
+        "conclusion",
+        "head_sha",
+        "head_repository",
+        "repository",
+        "display_title",
+        "unmarked",
+        "legacy",
+        "off_main",
+        "draft",
+    ],
+)
+def test_automatic_publication_rejects_untrusted_or_unapproved_requests(
+    problem: str, distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish_draft(distributions, remote)
+    path = publication_event(distributions, monkeypatch)
+    event = json.loads(path.read_text())
+    if problem in {"path", "event", "conclusion", "head_sha", "display_title"}:
+        event["workflow_run"][problem] = {
+            "path": ".github/workflows/other.yml",
+            "event": "pull_request",
+            "conclusion": "failure",
+            "head_sha": "c" * 40,
+            "display_title": "kitmaker:v9.9.9",
+        }[problem]
+    elif problem == "repository":
+        event["repository"]["full_name"] = "someone/fork"
+    elif problem == "head_repository":
+        event["workflow_run"]["head_repository"]["full_name"] = "someone/fork"
+    elif problem == "legacy":
+        event["workflow_run"]["display_title"] = f"legacy:v{VERSION}"
+    elif problem == "unmarked":
+        remote["info"]["body"] = "Regular release notes"
+    elif problem == "draft":
+        remote["info"]["draft"] = True
+    else:
+        monkeypatch.setenv("GITHUB_REF", "refs/tags/v1.2.3")
+    path.write_text(json.dumps(event))
+    assert invoke("resolve", distributions, "--mode", "publish") == 1
+    assert not remote["posts"]
+
+
+@pytest.mark.parametrize("role", ["maintain", "write"])
+def test_rerunning_automatic_publication_checks_the_rerunning_user(
+    role: str, distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish_draft(distributions, remote)
+    publication_event(distributions, monkeypatch)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("GITHUB_TRIGGERING_ACTOR", "rerun-user")
+    remote["roles"]["rerun-user"] = role
+    assert invoke("resolve", distributions, "--mode", "publish") == (0 if role == "maintain" else 1)
+
+
+@pytest.mark.parametrize(
+    "policies",
+    [
+        [],
+        [{"name": "*", "type": "branch"}],
+        [{"name": "main", "type": "tag"}],
+        [{"name": "main"}],
+        [{"name": "main", "type": "branch"}, {"name": "v*", "type": "tag"}],
+    ],
+)
+def test_secret_environment_allows_only_the_main_branch(
+    policies: list[dict[str, str]], distributions: Path, remote: dict[str, Any]
+) -> None:
+    remote["branch_policies"] = policies
+    assert invoke("resolve", distributions) == 1
+    assert not remote["posts"]
+
+
+def test_secret_environment_rejects_unrestricted_and_protected_branches_modes(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    for policy in (None, {"protected_branches": True, "custom_branch_policies": False}):
+        remote["environment"]["deployment_branch_policy"] = policy
+        assert invoke("resolve", distributions) == 1
+    assert not remote["posts"]
+
+
+def test_preparation_marks_only_the_explicit_kitmaker_release(distributions: Path, remote: dict[str, Any]) -> None:
+    remote["info"] = {"id": 1, "tag_name": "v" + VERSION, "draft": True, "body": "Human notes"}
+    assert RELEASE.KITMAKER_MANAGED not in remote["info"]["body"]
+    assert invoke("stage", distributions) == 0
+    assert remote["info"]["body"].startswith("Human notes")
+    assert remote["info"]["body"].count(RELEASE.KITMAKER_MANAGED) == 1
+    assert invoke("stage", distributions) == 0
+    assert remote["info"]["body"].count(RELEASE.KITMAKER_MANAGED) == 1
+    request = yaml.load((ROOT / ".github/workflows/release-request.yml").read_text(), Loader=yaml.BaseLoader)
+    assert request["permissions"] == {}
+    assert RELEASE.KITMAKER_MANAGED in request["jobs"]["request"]["if"]
+    assert RELEASE.KITMAKER_MANAGED in request["run-name"]
+    assert not any("uses" in step for step in request["jobs"]["request"]["steps"])
+    workflow = yaml.load((ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
+    assert "startsWith(github.event.workflow_run.display_title, 'kitmaker:v')" in workflow["jobs"]["resolve"]["if"]
+    assert "format('kitmaker:{0}', inputs.tag)" in workflow["concurrency"]["group"]
+
+
+@pytest.mark.parametrize("role", ["maintain", "admin", "write"])
+def test_automatic_publication_checks_the_original_release_owners_role(
+    role: str, distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish_draft(distributions, remote)
+    publication_event(distributions, monkeypatch)
+    remote["roles"]["release-maintainer"] = role
+    assert invoke("resolve", distributions, "--mode", "publish") == (0 if role in {"maintain", "admin"} else 1)
+    assert not remote["posts"]
+
+
+@pytest.mark.parametrize("missing", ["", "KITMAKER_API_TOKEN", "CONFIG_JSON"])
+def test_environment_secret_configuration_never_persists_the_token(
+    missing: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/kitmaker.yml").read_text())
+    step = next(
+        step
+        for step in workflow["jobs"]["kitmaker"]["steps"]
+        if step.get("name") == "Check environment secret and write Portal configuration"
+    )
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.setenv("GITHUB_ENV", str(tmp_path / "environment"))
+    monkeypatch.setenv("CONFIG_JSON", json.dumps({"owner_email": "owner@nvidia.com", "projects": {}}))
+    monkeypatch.setenv("KITMAKER_API_TOKEN", TOKEN)
+    if missing:
+        monkeypatch.delenv(missing)
+    result = subprocess.run(["bash", "-c", step["run"]], capture_output=True, text=True)
+    assert result.returncode == (1 if missing else 0)
+    assert TOKEN not in result.stdout + result.stderr
+    assert all(TOKEN not in path.read_text() for path in tmp_path.iterdir() if path.is_file())
+    if not missing:
+        assert "KITMAKER_CONFIG=" in (tmp_path / "environment").read_text()
+
+
+@pytest.mark.parametrize("mode", ["publish", "validate", "record-uuid"])
+def test_manual_kitmaker_pipeline_rejects_an_unmarked_existing_release(
+    mode: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    remote["info"] = {"id": 1, "tag_name": "v" + VERSION, "draft": False, "body": "Existing release"}
+    assert invoke("resolve", distributions, "--mode", mode) == 1
     assert not remote["posts"] and not remote["assets"]

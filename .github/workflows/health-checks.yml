@@ -4,6 +4,8 @@ on:
   schedule:
     # Every Monday at 08:00 UTC
     - cron: "0 8 * * 1"
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -15,6 +17,8 @@ permissions: {}
 
 jobs:
   health-checks:
+    if: >-
+      github.event_name != 'release' || !contains(github.event.release.body, '<!-- data-designer-publisher: kitmaker -->')
     name: Provider Health Checks
     runs-on: ubuntu-latest
 

@@ -1,6 +1,8 @@
 name: Pack tutorials
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -12,6 +14,8 @@ permissions: {}
 
 jobs:
   build-notebooks:
+    if: >-
+      github.event_name != 'release' || !contains(github.event.release.body, '<!-- data-designer-publisher: kitmaker -->')
     uses: ./.github/workflows/build-notebooks.yml
     with:
       checkout_ref: ${{ inputs.release_tag || '' }}
@@ -54,7 +58,7 @@ jobs:
         id: get_release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: |
           if [ -n "$INPUT_RELEASE_TAG" ]; then
             LATEST_TAG="$INPUT_RELEASE_TAG"

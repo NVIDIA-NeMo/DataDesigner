@@ -51,7 +51,7 @@ class RequestRejected(ReleaseError):
 def validate_token(token: str) -> None:
     """Reject missing or unsafe credentials before persisting any submission intent."""
     if not token or any(character in token for character in '\r\n"\\'):
-        raise ReleaseError("Set KITMAKER_API_TOKEN to the service-account token retrieved from Vault.")
+        raise ReleaseError("Set KITMAKER_API_TOKEN to the Portal service-account token.")
 
 
 def run(command: list[str], root: Path = ROOT) -> str:
@@ -521,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             prepare(args.version, directory, allow_branch=args.allow_branch)
         else:
             if not token:
-                raise ReleaseError("Set KITMAKER_API_TOKEN to the service-account token retrieved from Vault.")
+                raise ReleaseError("Set KITMAKER_API_TOKEN to the Portal service-account token.")
             if not args.artifact_base_url:
                 raise ReleaseError(
                     "Set KITMAKER_ARTIFACT_BASE_URL or --artifact-base-url to the uploaded release directory."

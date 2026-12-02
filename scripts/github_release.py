@@ -31,6 +31,7 @@ import kitmaker_release as portal
 from cryptography.fernet import Fernet, InvalidToken
 
 MANIFEST = "kitmaker-manifest.json"
+KITMAKER_MANAGED = "<!-- data-designer-publisher: kitmaker -->"
 PENDING = "<!-- kitmaker-publication-pending -->\nPyPI publication is pending.\n<!-- /kitmaker-publication-pending -->"
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:(?:a|b|rc|\.post|\.dev)\d+)?")
 
@@ -357,6 +358,45 @@ def check_environment(name: str) -> None:
             f"Remove reviewers/wait timers from {name}; publishing the GitHub draft is the approval."
         )
 
+    if value.get("deployment_branch_policy") != {"protected_branches": False, "custom_branch_policies": True}:
+        raise portal.ReleaseError(f"Restrict the {name} environment to selected branches: main only, no tags.")
+    pages = json.loads(
+        gh(
+            "api",
+            "--paginate",
+            "--slurp",
+            f"repos/{repository()}/environments/{name}/deployment-branch-policies?per_page=100",
+        )
+        or b"[]"
+    )
+    policies = [policy for page in pages for policy in page["branch_policies"]]
+    if len(policies) != 1 or policies[0].get("name") != "main" or policies[0].get("type") != "branch":
+        raise portal.ReleaseError(
+            f"Allow only the main branch in the {name} environment; remove other branches and tags."
+        )
+
+
+def publication_request() -> dict[str, Any] | None:
+    """Authenticate GitHub's release-request completion before using its source and actor."""
+    if os.environ.get("GITHUB_EVENT_NAME") != "workflow_run":
+        return None
+    event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    run = event.get("workflow_run", {})
+    if (
+        event.get("repository", {}).get("full_name") != repository()
+        or run.get("path") != ".github/workflows/release-request.yml"
+        or run.get("event") != "release"
+        or run.get("conclusion") != "success"
+        or run.get("head_repository", {}).get("full_name") != repository()
+        or not re.fullmatch(r"[0-9a-f]{40}", run.get("head_sha", ""))
+        or not VERSION.fullmatch(run.get("display_title", "").removeprefix("kitmaker:v"))
+        or not run.get("display_title", "").startswith("kitmaker:v")
+    ):
+        raise portal.ReleaseError(
+            "Expected a successful release request from this repository's published-release workflow."
+        )
+    return run
+
 
 def prerelease(version: str) -> bool:
     """Distinguish experimental versions from stable/post releases."""
@@ -366,11 +406,18 @@ def prerelease(version: str) -> bool:
 def check_maintainer() -> None:
     """Authorize the initiating maintainer without sharing Portal tokens."""
     actor = os.environ.get("GITHUB_TRIGGERING_ACTOR") or os.environ.get("GITHUB_ACTOR", "")
-    if not re.fullmatch(r"[A-Za-z0-9-]+", actor):
-        raise portal.ReleaseError("A GitHub maintainer actor is required.")
-    permissions = json.loads(gh("api", f"repos/{repository()}/collaborators/{actor}/permission") or b"{}")
-    if permissions.get("role_name", permissions.get("permission")) not in {"maintain", "admin"}:
-        raise portal.ReleaseError("The initiating user must have the repository Maintain or Admin role.")
+    request = publication_request()
+    actors = [actor]
+    if request:
+        actors = [(request.get("triggering_actor") or request.get("actor", {})).get("login", "")]
+        if int(os.environ.get("GITHUB_RUN_ATTEMPT", "1")) > 1:
+            actors.append(actor)
+    for actor in set(actors):
+        if not re.fullmatch(r"[A-Za-z0-9-]+", actor):
+            raise portal.ReleaseError("A GitHub maintainer actor is required.")
+        permissions = json.loads(gh("api", f"repos/{repository()}/collaborators/{actor}/permission") or b"{}")
+        if permissions.get("role_name", permissions.get("permission")) not in {"maintain", "admin"}:
+            raise portal.ReleaseError("The initiating user must have the repository Maintain or Admin role.")
 
 
 def check_source(version: str, commit: str, root: Path | None = None) -> None:
@@ -385,7 +432,11 @@ def check_source(version: str, commit: str, root: Path | None = None) -> None:
         )
     try:
         trusted_base = portal.run(["git", "merge-base", commit, "origin/main"], root)
-        for path in (".github/workflows/release.yml", ".github/workflows/kitmaker.yml"):
+        for path in (
+            ".github/workflows/release.yml",
+            ".github/workflows/kitmaker.yml",
+            ".github/workflows/release-request.yml",
+        ):
             if portal.run(["git", "rev-parse", f"{commit}:{path}"], root) != portal.run(
                 ["git", "rev-parse", f"{trusted_base}:{path}"], root
             ):
@@ -402,11 +453,19 @@ def source_commit(source: str) -> str:
 
 def resolve(version: str, mode: str = "prepare", source_ref: str = "", *, read_only: bool = False) -> None:
     """Resolve a frozen snapshot; publishing the draft creates its tag and authorizes PyPI publication."""
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("GITHUB_REF") != "refs/heads/main":
+    if (
+        os.environ.get("GITHUB_EVENT_NAME") in {"workflow_dispatch", "workflow_run"}
+        and os.environ.get("GITHUB_REF") != "refs/heads/main"
+    ):
         raise portal.ReleaseError("Dispatch the release workflow from main.")
+    request = publication_request()
+    if request and (mode == "prepare" or request["display_title"] != f"kitmaker:v{version}"):
+        raise portal.ReleaseError("The release request tag and publication mode must match the published release.")
     check_maintainer()
     release = GitHubRelease(version, portal.ROOT / "dist" / "kitmaker" / version)
     tag = f"v{version}"
+    if mode != "prepare" and KITMAKER_MANAGED not in (release.info.get("body") or ""):
+        raise portal.ReleaseError("This release has not opted into Kitmaker publication.")
     existing = portal.run(["git", "tag", "--list", tag])
     if existing:
         commit = portal.run(["git", "rev-parse", f"refs/tags/{tag}^{{commit}}"])
@@ -417,6 +476,8 @@ def resolve(version: str, mode: str = "prepare", source_ref: str = "", *, read_o
             raise portal.ReleaseError("Published releases must already have their release tag.")
         source = source_ref or release.info.get("target_commitish") or "main"
         commit = source_commit(source)
+    if request and request["head_sha"] != commit:
+        raise portal.ReleaseError("Release tag changed after the human publication event.")
     check_source(version, commit)
     check_environment("kitmaker")
     if mode == "prepare":
@@ -655,6 +716,8 @@ def stage(
             release.upload(path)
     release.refresh()
     body = release.info.get("body", "")
+    if KITMAKER_MANAGED not in body:
+        body = body.rstrip() + "\n\n" + KITMAKER_MANAGED
     if PENDING not in body:
         body = body.rstrip() + "\n\n" + PENDING
     notes = directory / "release-notes.md"

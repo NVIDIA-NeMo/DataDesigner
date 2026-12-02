@@ -1,215 +1,171 @@
-# Plan: Publish DataDesigner through Kitmaker
+# Plan: Add an opt-in Kitmaker release path
 
-Related onboarding ticket: [KITMAKER-5263](https://nvidia.atlassian.net/browse/KITMAKER-5263).
+Keep the existing publisher available while Kitmaker is deployed and verified.
+Kitmaker publishes the four packages using public GitHub release assets and the
+`KITMAKER_API_TOKEN` environment secret. It does not require Artifactory or Vault.
 
-Build the four packages, attach their eight wheel/source files to a GitHub
-release, and submit those public asset URLs to Kitmaker. Artifactory is
-unnecessary. Publishing the reviewed GitHub draft is the only production human
-gate. Automatic validation and publication follow that click.
+## Rollout and fallback
 
-## Release flow
-
-1. In GitHub, create a draft with a new `vX.Y.Z` tag, select its source branch,
-   and write the release notes. The tag does not need to exist beforehand.
-2. Click **Publish release**. The `release.published` event starts the pipeline.
-   Stable releases must be on main's history. Feature branches may release
-   RCs/prereleases and must retain the release workflows inherited from main.
-3. Trusted automation authorizes the initiating user's Maintain/Admin repository
-   role and resolves the tag's exact commit. The source checkout receives no
-   GitHub write credential or Portal token. All four package test suites run;
-   all four wheels and source archives are checked, including rebuilding the
-   sdists and installing the local wheels with the Slurm extra.
-4. Attach the tested artifacts and manifest to the now-public release, preserving
-   human notes and adding a publication-pending notice. Kitmaker fetches those
-   public URLs, validates them, then publishes automatically to PyPI.org and
-   pypi.nvidia.com. Publish config, engine, base, then Slurm: Slurm requires the
-   matching base version during stable-release dependency resolution. There is no
-   second environment approval.
-5. Verify all eight filenames and checksums on both indexes, then install
-   `data-designer[slurm]` from PyPI outside the checkout. Only after success does
-   automation remove the pending notice, set latest/prerelease status, and
-   dispatch docs, tutorial packaging and health checks for that exact tag.
-
-Installation checks execute release-package code in read-only jobs with no
-publishing or OIDC permissions. The separate promotion job rechecks the exact
-index files before editing the release and dispatching follow-up workflows.
-TestPyPI publication and its installation check use the same separation.
-Completion jobs queue across tags. Only the highest published stable version can pass verification and be
-promoted to latest and dispatched to default docs; finishing or retrying an older
-version preserves the newer latest release. Numeric ordering includes post releases.
-
-Saving or editing a draft does not trigger GitHub Actions. To build before the
-human publication gate, explicitly run **Release Python packages** with
-`mode=prepare`, or use:
+The existing commands retain their behavior:
 
 ```bash
-make release VERSION=1.2.3rc1 SOURCE_REF=feature/my-release
-# make publish VERSION=... is an alias for draft preparation.
+make publish VERSION=X.Y.Z DRY_RUN=1
+make publish VERSION=X.Y.Z TEST_PYPI=1
+make publish VERSION=X.Y.Z
 ```
 
-Before building, preparation runs a read-only Portal preflight through the same
-protected-main reusable workflow, Vault OIDC role, environment and runner used
-for publication. It authenticates the shared token and verifies access, names,
-IDs and human ownership for all four projects. This catches runner, Vault and
-project configuration failures without making a Portal submission.
+`scripts/publish.sh` and its existing flags remain available. Unmarked GitHub
+releases retain the existing docs, tutorial packaging and health-check triggers.
+Merging this PR does not route existing releases through Kitmaker automatically.
+Keep the existing PyPI credentials authorized throughout the trial; retaining
+code alone does not restore credentials revoked during an ownership transfer.
 
-Preparation adopts an existing UI draft or creates one with generated notes.
-It attaches the binaries, freezes the draft target to the tested commit, and
-leaves the draft unpublished. Human notes are preserved. Tag pushes alone do
-not start this workflow. When the human publishes the GitHub release, the
-next run restores the original artifact bytes rather than rebuilding different
-archives; tests and package installation checks still run.
+Use separate, clearly named `kitmaker-*` commands to opt into the new path.
+Deploy the workflows to main, configure the environment, prepare a fresh RC,
+review and publish its GitHub draft, and verify both indexes and installation.
+Exercise a normal retry and read-only validation before declaring the path ready.
+Retire the existing publisher only in a later, explicit change after live
+verification and agreement on the cutover.
 
-Existing drafts are pinned to the resolved commit before the build starts;
-already-prepared drafts cannot be retargeted to another commit under the same
-version. Staging and promotion refresh release notes immediately before editing
-them so notes changed during a build or validation are preserved.
+Choose one publishing path for each version. A failure before any upload may
+leave an existing GitHub release/tag; use a fresh version with the existing
+publisher instead of moving that tag. After any partial upload, inspect both
+indexes and recover only missing files. Running the old full-batch publisher
+against the same partially published version is not an automatic rollback.
+Deleting a GitHub release does not undo files already published to PyPI.
 
-Draft restoration runs in the trusted main job with write access, which GitHub
-requires to see drafts. An Actions artifact carries those original files into
-the read-only source build job. The original manifest digest remains bound to
-the later staging and Kitmaker jobs.
+## Opt-in release flow
+
+```bash
+make kitmaker-release VERSION=1.2.3rc1 SOURCE_REF=feature/my-release
+```
+
+This dispatches **Kitmaker release (opt-in)** on main with `mode=prepare`.
+Preparation adopts an existing UI draft or creates one with generated notes,
+freezes its source commit, runs the Portal access preflight, tests/builds all
+four wheels and source archives, rebuilds the source archives, and installs the
+wheels together with the Slurm extra. It attaches the eight original artifacts
+and their version/commit/checksum manifest, leaving the release as a draft.
+
+Preparation preserves human notes and adds this routing marker:
+
+```html
+<!-- data-designer-publisher: kitmaker -->
+```
+
+A maintainer reviews the notes and clicks **Publish release**. That is the only
+production approval. A small `release-request.yml` workflow records the tag and
+its source revision without checking out code or using credentials. Only marked
+releases request Kitmaker publication. Its completion starts `release.yml` on
+main through `workflow_run`; ordinary releases are ignored by that pipeline.
+
+The main workflow authenticates the request's repository, workflow path, event,
+conclusion, tag and source SHA, and checks the initiating maintainer's current
+Maintain/Admin role. Reruns also check the rerunning user's role. Source builds
+and installation tests receive read-only permissions. Publication, retries and
+recovery use trusted main code and the environment secret.
+
+Kitmaker validates the exact public URLs, then publishes config, engine, base,
+and Slurm in that order. Stable Slurm validation requires the matching base
+version to exist. Verify every filename and checksum on PyPI.org and NVIDIA's
+index, then clean-install `data-designer[slurm]`. Only then remove the pending
+notice, promote eligible stable releases and dispatch follow-up automation.
+Marked releases skip the original release-event follow-ups until this verification
+succeeds; ordinary releases keep their existing behavior.
+
+Completion jobs queue across tags. Numeric stable/post-version comparison keeps
+an older completion from replacing a newer Latest or default docs. Tutorial
+packaging and health checks target the exact verified tag.
+
+Saving a draft alone does not trigger Actions. To start directly in the GitHub
+UI, create a draft with the marker, a new `vX.Y.Z` tag, source branch and reviewed
+notes, then publish it. The workflow builds and stages the artifacts automatically.
+A tag need not exist before human publication. Stable releases must come from
+main history; feature branches may release RCs/prereleases while retaining the
+release workflows inherited from main. Tags and staged bytes are never replaced.
+
+## GitHub environment setup
+
+Merge the workflows into protected main before use. Give the maintainers team
+Maintain access and protect `v*` tags against updates/deletions. Keep GitHub
+releases mutable for recovery records and tutorial assets.
+
+Under repository **Settings > Environments > kitmaker**:
+
+1. Set deployment branches/tags to **Selected branches and tags** and add only
+   the **main branch**. Allow no tags or other branches. This restriction keeps
+   feature/tag workflow code from obtaining the token; RC source is built in a
+   separate read-only job while the publisher runs on main.
+2. Remove required reviewers and wait timers. Human publication of the reviewed
+   draft is the approval. The workflow rejects additional gates or broader
+   environment access before scheduling secret-bearing jobs.
+3. Add environment secret **KITMAKER_API_TOKEN** containing the shared Portal
+   service-account token. Store it as a secret, never as a variable.
+4. Optionally add **KITMAKER_STATE_SECRET**, a stable high-entropy secret used to
+   encrypt recovery records. If omitted, the Portal token is the wrapping key.
+   Before rotating that token while old records still need recovery, retain its
+   original wrapping key in KITMAKER_STATE_SECRET.
+5. Set **KITMAKER_CONFIG_JSON** as an environment or repository variable using
+   the human Portal owner's NVIDIA email and all four positive project IDs.
+   `scripts/kitmaker-projects.example.json` shows the structure.
+6. Set **KITMAKER_RUNNER** if needed. The default is `linux-amd64-cpu4`; the
+   authorized runner needs Python 3.11+, uv/gh/curl, NVIDIA CA trust and Portal
+   connectivity. No production OIDC permission or Vault configuration is used.
+
+The preparation preflight uses the same protected workflow, environment secret,
+runner and environment as publishing. It verifies shared-token access, IDs,
+names and human ownership for all four projects using GET requests, without a
+Portal submission. Configuration and connectivity failures stop the draft run.
 
 ## Optional TestPyPI rehearsal
 
 ```bash
-make release VERSION=1.2.3rc1 SOURCE_REF=feature/my-release TEST_PYPI=1
-# Also supported: make publish VERSION=1.2.3rc1 TEST_PYPI=1
+make kitmaker-release VERSION=1.2.3rc1 SOURCE_REF=feature/my-release TEST_PYPI=1
 ```
 
-This opt-in preparation run uploads the same eight distributions to TestPyPI
-using PyPA's publishing action and GitHub OIDC. Production Kitmaker jobs remain
-skipped. The GitHub draft remains unpublished. TestPyPI errors fail the overall
-run even if its parallel draft asset upload succeeds; inspect the run before
-publishing the draft. Verification checks every TestPyPI filename/hash and
-installs all four exact TestPyPI wheel URLs with `[slurm]`; other dependencies
-resolve from production PyPI. An extra index fallback cannot silently substitute
-production copies of our packages. Existing TestPyPI files may be skipped on
-retry, but their checksums must still match.
+Kitmaker has no TestPyPI upload target. This explicit preparation option uses
+PyPA's action with separate TestPyPI Trusted Publishers and GitHub OIDC. Configure
+each of the four projects for NVIDIA-NeMo/DataDesigner, workflow `release.yml`,
+environment `test-pypi`. Restrict that environment to main without reviewers or
+wait timers. This rehearsal does not publish to production or publish the draft.
 
-One-time setup is separate from production PyPI ownership:
+Verification checks every TestPyPI file/hash and installs the exact four wheel
+URLs with `[slurm]`; other dependencies resolve from production PyPI. Existing
+TestPyPI files may be skipped, but their checksums must match. Upload and
+installation checks run in separate jobs. A successful TestPyPI rehearsal proves
+packaging and installation, not production publishing rights.
 
-- Create/access a TestPyPI account and all four matching project names. For new
-  names, register pending Trusted Publishers; existing projects require owner
-  access to configure their publishers.
-- For each project, configure repository owner `NVIDIA-NeMo`, repository
-  `DataDesigner`, workflow filename `release.yml`, environment `test-pypi`.
-- Create GitHub environment `test-pypi`, restrict it to main, and leave reviewers
-  and wait timers unset. The explicit manual opt-in authorizes this test upload.
-- No Kitmaker token or long-lived TestPyPI API token is needed for this path.
-
-Kitmaker's documented wheel API targets PyPI.org/NVIDIA's index and has no
-TestPyPI destination; deprecated `publish_to` is ignored. TestPyPI is a separate
-service with separate accounts/project permissions and may prune data. This
-rehearses packaging and installation, not Kitmaker's production upload rights.
-
-## Repository and Vault setup
-
-Merge the workflows into protected main before use. Feature release branches
-must incorporate those workflow files without editing them. Their trusted main
-ancestor is checked so later main updates do not strand prepared releases.
-Give the maintainers team **Maintain**
-repository access; tokens are shared through automation rather than individuals.
-Protect `v*` tags against updates/deletions. Keep releases mutable because
-recovery markers and tutorial assets are attached after publication.
-
-Configure the `kitmaker` environment without required reviewers or wait timers;
-allow the release tags and main dispatches. Set `KITMAKER_RUNNER` to an authorized
-NVIDIA runner with Python 3.11+, uv/gh/curl, trusted NVIDIA CAs and Portal/Vault
-connectivity. The default runner label is `linux-amd64-cpu4`.
-
-Set `KITMAKER_CONFIG_JSON` to the human Portal owner's NVIDIA email and the four
-numeric project IDs. Configure `KITMAKER_VAULT_URL`, `KITMAKER_VAULT_ROLE`, and
-`KITMAKER_VAULT_SECRET` (KV selector for the verified shared Portal token).
-Optional namespace, JWT auth path and CA settings are documented in
-`kitmaker.yml`. Bind the Vault role to the repository, environment and
-`job_workflow_ref=NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@refs/heads/main`.
-Privileged jobs call that reusable workflow on protected main, and check the
-published release before retrieving the token for validation, publication or
-recovery, including feature RCs. The read-only preflight also supports drafts.
-
-## Recovery
+## Kitmaker retry and recovery
 
 ```bash
-make release-retry VERSION=1.2.3rc1
-make release-retry VERSION=1.2.3rc1 DRY_RUN=1
-make release-retry VERSION=1.2.3rc1 DRY_RUN=1 VALIDATION_ATTEMPT=2
-make release-retry VERSION=1.2.3rc1 ARTIFACT=exact-missing-filename.whl
-# If that single-file upload itself fails terminally and the file is still absent:
-make release-retry VERSION=1.2.3rc1 ARTIFACT=exact-missing-filename.whl PUBLICATION_ATTEMPT=2
-# For a lost submission response, recover the original UUID before resuming:
-make release-recover VERSION=1.2.3rc1 RECEIPT=data-designer-config-publish.json
+make kitmaker-retry VERSION=1.2.3rc1
+make kitmaker-retry VERSION=1.2.3rc1 DRY_RUN=1
+make kitmaker-retry VERSION=1.2.3rc1 DRY_RUN=1 VALIDATION_ATTEMPT=2
+make kitmaker-retry VERSION=1.2.3rc1 ARTIFACT=exact-missing-filename.whl
+make kitmaker-retry VERSION=1.2.3rc1 ARTIFACT=exact-missing-filename.whl PUBLICATION_ATTEMPT=2
+make kitmaker-recover VERSION=1.2.3rc1 RECEIPT=data-designer-config-publish.json
 ```
 
-Publication is non-atomic. Check both indexes after a failure and retry only
-files missing on both; never overwrite a tag, release file, or submission record.
-`VALIDATION_ATTEMPT=2` permits fresh validation only after prior requests reach
-terminal states. It cannot bypass an uncertain POST. `DRY_RUN=1` verifies the
-original public artifacts and runs Portal validation without editing release notes,
-latest status or publication metadata. `PUBLICATION_ATTEMPT=2` is restricted to
-one exact artifact after all earlier project submissions are terminal, the previous
-single-file attempt failed, and both indexes confirm the filename is absent.
-Unknown outcomes, active jobs, HTTP/network failures and a file present on either
-index block a new publication attempt. Keep the same attempt to resume normally.
-Advanced local Portal commands remain available as `make publish-portal` and `make publish-status`.
-Deleting a GitHub release does not undo an already-uploaded PyPI release.
+Retries reuse the original assets and accepted UUIDs. `DRY_RUN=1` verifies those
+bytes and runs Portal validation without changing release notes or Latest.
+A new validation attempt requires earlier requests to be terminal. A new
+publication attempt is restricted to a terminal failed single-file attempt,
+all earlier project uploads terminal, and that filename absent on both indexes.
+Unknown outcomes, active jobs, transport failures or an already-present file
+block a new upload. Never delete submission evidence to force a retry.
 
-Append-only GitHub records save submission intent before every Portal POST and
-its UUID immediately afterward. They contain request digests, encrypted UUIDs
-and states, never tokens, owner email, raw Portal responses or internal logs.
-Evidence authenticates its exact attempt prefix as well as the request digest;
-copying a rejection or UUID under another attempt filename cannot authorize a POST.
-An uncertain POST with no saved UUID blocks resubmission. The maintainer-only
-`release-recover` command uses the token in Vault to find a
-unique matching original request created after the authenticated submission intent,
-then saves its encrypted UUID. It performs no build, validation or publication POST;
-resume with `release-retry` afterward. Supply the same `ARTIFACT`,
-`VALIDATION_ATTEMPT` and `PUBLICATION_ATTEMPT` as the interrupted run. UUIDs are
-never public workflow inputs and maintainers need not retrieve the shared token.
-Ambiguous or missing history fails closed. For a manually confirmed original UUID,
-the advanced local `record-uuid --uuid` command accepts it only after the Portal
-project and all artifact URLs match the saved intent. Recovery also compares Portal's authenticated
-original request (project release history) against the owner, artifact URLs,
-publication mode and mirroring strategy, and refuses UUIDs already bound to a
-different request. Fernet protects UUIDs because Portal status lookups
-may be anonymous. The wrapping secret defaults to the Portal token; retain it
-via `KITMAKER_VAULT_STATE_SECRET` when rotating tokens while releases still need
-recovery.
+Append-only records authenticate the exact attempt prefix and request digest;
+UUIDs and intents are encrypted. Copying evidence under another attempt filename
+cannot authorize resubmission. An uncertain POST with no saved UUID blocks
+retry. `kitmaker-recover` uses the stored environment token to identify a unique
+original request in authenticated Portal history after its recorded intent,
+checks the complete payload, then saves the encrypted UUID without another POST.
+Supply the same ARTIFACT and attempt values as the interrupted run, then resume
+with `kitmaker-retry`. Missing or ambiguous history fails closed. A local
+`record-uuid --uuid` command remains available for a manually confirmed original
+request. UUIDs and tokens are never public workflow inputs.
 
-An explicit 400/401/403/404/422 rejection is recorded separately, with authenticated
-evidence that Portal did not accept that attempt. After correcting access or
-inputs, rerun the command; a new intent records the next attempt without deleting
-history. Transport failures, HTTP 408/409/429, and server errors remain uncertain
-and cannot be replayed automatically. A rejected attempt never authorizes a
-later attempt whose own outcome is unknown.
-
-Before a new upload, both the local client and GitHub recovery check earlier
-uploads for the same project across batch and single-file receipt names. An
-unknown request or a batch with active jobs must be resolved first. Once any
-single-file publication exists, do not return to a new full-batch upload; retry
-the remaining missing filenames individually.
-
-Retries restore original public artifacts, not rebuilds. If initial GitHub asset
-staging was interrupted, recover the original `release-distributions` Actions
-artifact from that run and attach the missing original files/manifest before
-retrying. Do not attach a newly built archive under an existing filename.
-
-## Validation and rollout
-
-Focused tests cover the UI publication path, adoption of an existing draft,
-maintainer roles, real Git feature-branch history, prepared asset reuse,
-interrupted Kitmaker submissions, encrypted recovery, index integrity,
-TestPyPI installation and Make/workflow contracts. Ruff and Actionlint check
-the scripts and workflows. Earlier branch validation also ran all four package
-suites and built eight real local distributions at unpublished `1.0.2rc99`,
-rebuilt all four sdists and installed all local wheels outside the checkout.
-
-Repository settings, Vault and TestPyPI Trusted Publishers still require
-administrator configuration. The first external exercise should be an RC,
-optionally rehearsed on TestPyPI, then published through the single human gate.
-No live upload or external settings change is performed during development.
-
-Sources: [Kitmaker wheel API](https://kitmaker.gitlab-master-pages.nvidia.com/kitmaker-docs/users/portal-api/wheel-release-api.html),
-[GitHub release events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#release),
-[TestPyPI accounts](https://packaging.python.org/en/latest/guides/using-testpypi/),
-[TestPyPI Trusted Publishing](https://docs.pypi.org/trusted-publishers/using-a-publisher/).
+Advanced local commands are `kitmaker-prepare`, `kitmaker-portal` and
+`kitmaker-status`. Local submissions use KITMAKER_API_TOKEN, the four-project
+config and an immutable artifact base URL. They do not replace the existing
+`scripts/publish.sh` path.
