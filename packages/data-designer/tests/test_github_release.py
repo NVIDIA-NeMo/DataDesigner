@@ -10,6 +10,7 @@ import json
 import subprocess
 import sys
 import tarfile
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -73,6 +74,13 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
         "assets": {},
         "commands": [],
         "posts": [],
+        "post_times": [],
+        "other_releases": [],
+        "latest": None,
+        "missing_files": set(),
+        "absent_status": {},
+        "project_overrides": {},
+        "inaccessible_projects": set(),
         "lost_response": False,
         "lost_uuid": False,
         "index_missing": False,
@@ -115,7 +123,7 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                     result = {"role_name": state["role"]}
                 elif "/releases?" in command[-1]:
                     visible = state["info"] and not (state["read_only"] and state["info"].get("draft"))
-                    result = [[state["info"]]] if visible else [[]]
+                    result = [[state["info"], *state["other_releases"]]] if visible else [state["other_releases"]]
                 elif "/environments/" in command[-1]:
                     result = state["environment"]
                 elif "/assets?" in command[-1]:
@@ -144,6 +152,10 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
             elif command[2] == "download":
                 result = state["assets"][command[command.index("--pattern") + 1]]
             elif command[2] == "edit":
+                if "--latest=true" in command:
+                    state["latest"] = command[3]
+                elif "--latest=false" in command and state["latest"] == command[3]:
+                    state["latest"] = None
                 if "--target" in command:
                     state["info"]["target_commitish"] = command[command.index("--target") + 1]
                 if "--draft=false" in command:
@@ -161,18 +173,38 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                             command, 22, '{"detail":"Rejected"}', f"HTTP {status}\nKITMAKER_HTTP_STATUS:{status}\n"
                         )
                     state["posts"].append(payload)
+                    state["post_times"].append(datetime.now(UTC).isoformat())
                     if state["lost_response"]:
                         return subprocess.CompletedProcess(command, 28, "", "Request timed out")
                     result = {"release_uuid": str(UUID(int=len(state["posts"])))}
                 elif command[-1].endswith("/projects"):
-                    result = {"projects": []}
+                    result = {
+                        "projects": [
+                            {"id": index, "name": name, "owner_email": "owner@nvidia.com"}
+                            for index, name in enumerate(RELEASE.portal.PROJECTS, 1)
+                            if index not in state["inaccessible_projects"]
+                        ]
+                    }
                 elif command[-1].endswith("/releases"):
                     project_id = int(command[-1].split("/")[-2])
                     result = [
-                        {"uuid": str(UUID(int=index)), "project_id": project_id, "payload": payload}
+                        {
+                            "uuid": str(UUID(int=index)),
+                            "project_id": project_id,
+                            "payload": payload,
+                            "created_at": state["post_times"][index - 1],
+                        }
                         for index, payload in enumerate(state["posts"], 1)
                         if RELEASE.portal.PROJECTS.index(payload["project_name"]) + 1 == project_id
                     ]
+                elif "/projects/" in command[-1]:
+                    project_id = int(command[-1].rsplit("/", 1)[-1])
+                    result = {
+                        "id": project_id,
+                        "name": RELEASE.portal.PROJECTS[project_id - 1],
+                        "owner_email": "owner@nvidia.com",
+                        **state["project_overrides"].get(project_id, {}),
+                    }
                 else:
                     index = UUID(command[-1].rsplit("/", 1)[-1]).int - 1
                     payload = state["posts"][index]
@@ -197,6 +229,10 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                     if state["expose_upload_mode"]:
                         result["upload"] = payload["payload"][0]["upload"]
                 return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+            if command[-1].startswith(("https://pypi.org/", "https://pypi.nvidia.com/")):
+                status = state["absent_status"].get(command[-1].split("/")[2], 200)
+                body = output(command) if status == 200 else b""
+                return subprocess.CompletedProcess(command, 0, body + f"\n{status}".encode(), b"")
             assert "input" not in kwargs, "Portal credentials must never reach the artifact host"
             result = state["assets"][command[-1].rsplit("/", 1)[-1]]
         elif command[0] == "uv":
@@ -244,7 +280,7 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                     "url": f"https://test-files.pythonhosted.org/packages/{item['filename']}",
                 }
                 for item in manifest["artifacts"]
-                if item["project"] == project
+                if item["project"] == project and item["filename"] not in state["missing_files"]
             ]
             if state["index_missing"]:
                 files.pop()
@@ -255,7 +291,7 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
         return "\n".join(
             f'<a href="{item["filename"]}#sha256={"0" * 64 if state["index_bad_hash"] else item["sha256"]}">file</a>'
             for item in manifest["artifacts"]
-            if item["project"] == project
+            if item["project"] == project and item["filename"] not in state["missing_files"]
         ).encode()
 
     monkeypatch.setattr(RELEASE.subprocess, "run", execute)
@@ -595,6 +631,7 @@ def test_single_file_retry_is_allowed_after_terminal_partial_failure(
     distributions: Path, remote: dict[str, Any]
 ) -> None:
     publish_draft(distributions, remote)
+    remote["missing_files"].add(f"data_designer_config-{VERSION}.tar.gz")
     remote["failed_uuids"].add(5)
     assert invoke("publish", distributions) == 1
     assert (
@@ -605,6 +642,7 @@ def test_single_file_retry_is_allowed_after_terminal_partial_failure(
 
 def test_full_batch_cannot_replay_a_completed_single_file_upload(distributions: Path, remote: dict[str, Any]) -> None:
     publish_draft(distributions, remote)
+    remote["missing_files"].add(f"data_designer_config-{VERSION}.tar.gz")
     assert invoke("publish", distributions, "--artifact", f"data_designer_config-{VERSION}.tar.gz") == 0
     assert invoke("publish", distributions / "fresh-runner") == 1
     assert sum(post["payload"][0]["upload"] for post in remote["posts"]) == 1
@@ -942,7 +980,7 @@ def test_release_workflow_protects_publication_and_orders_follow_up_jobs() -> No
     reusable = yaml.load((workflows / "kitmaker.yml").read_text(), Loader=yaml.BaseLoader)
     assert reusable["jobs"]["kitmaker"]["environment"] == "kitmaker"
     assert jobs["publish"]["uses"].endswith("kitmaker.yml@main")
-    assert jobs["validate"]["if"] == "needs.resolve.outputs.mode != 'prepare'"
+    assert "== 'validate'" in jobs["validate"]["if"] and "== 'publish'" in jobs["validate"]["if"]
     assert reusable["jobs"]["kitmaker"]["permissions"]["id-token"] == "write"
     assert any("hashicorp/vault-action@" in step.get("uses", "") for step in reusable["jobs"]["kitmaker"]["steps"])
     test_pypi = jobs["test-pypi"]
@@ -1009,3 +1047,320 @@ def test_testpypi_failures_are_reported_without_production_publication(
 def test_retry_command_is_separate_from_draft_preparation(flags: list[str], mode: str) -> None:
     result = subprocess.check_output(["make", "-n", "release-retry", f"VERSION={VERSION}", *flags], cwd=ROOT, text=True)
     assert f'-f mode="{mode}"' in result
+
+
+@pytest.mark.parametrize(
+    "existing,version,expected",
+    [
+        ("1.3.0", "1.2.3", False),
+        ("1.2.3", "1.3.0", True),
+        ("1.9.0", "1.10.0", True),
+        ("1.2.3.post10", "1.2.3.post2", False),
+        ("1.2.3", "1.2.3.post1", True),
+        ("1.2.3.post0", "1.2.3", False),
+        ("1.2.3", "1.2.3", True),
+        ("1.2.3", "1.3.0rc1", False),
+    ],
+)
+def test_promotion_never_moves_latest_backwards(
+    existing: str, version: str, expected: bool, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    remote["other_releases"] = [{"tag_name": "v" + existing, "draft": False, "body": "Verified notes"}]
+    remote["latest"] = "v" + existing
+    release = RELEASE.GitHubRelease(version, distributions)
+    RELEASE.finish(release, version)
+    assert remote["latest"] == "v" + (version if expected else existing)
+    assert f"latest={str(expected).lower()}" in (distributions / "outputs").read_text()
+    assert RELEASE.PENDING not in remote["info"]["body"]
+
+
+def test_complete_jobs_serialize_promotion_and_gate_default_docs() -> None:
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
+    assert jobs["complete"]["concurrency"] == {
+        "group": "release-promotion",
+        "cancel-in-progress": False,
+        "queue": "max",
+    }
+    follow_up = jobs["complete"]["steps"][-1]
+    assert follow_up["env"]["PROMOTED_LATEST"] == "${{ steps.promote.outputs.latest }}"
+    assert 'if [ "$PROMOTED_LATEST" = true ]; then' in follow_up["run"]
+
+
+def test_validation_of_completed_release_preserves_notes_and_latest(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("finish", distributions) == 0
+    original = dict(remote["info"])
+    assets = dict(remote["assets"])
+    remote["commands"].clear()
+    assert invoke("stage", distributions, "--mode", "validate") == 0
+    assert remote["info"] == original and remote["latest"] == "v" + VERSION
+    assert remote["assets"] == assets
+    assert not any(command[1:3] == ["release", "edit"] for command in remote["commands"])
+    assert invoke("validate", distributions) == 0
+    assert len(remote["posts"]) == 4 and not any(post["payload"][0]["upload"] for post in remote["posts"])
+    assert remote["info"] == original and remote["latest"] == "v" + VERSION
+    next(distributions.glob("*.whl")).write_bytes(b"changed")
+    assert invoke("stage", distributions, "--mode", "validate") == 1
+    assert remote["info"] == original
+
+
+@pytest.mark.parametrize("destination", ["retry", "validation"])
+def test_rejection_bytes_cannot_be_replayed_under_another_attempt(
+    destination: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    remote["http_error"] = 403
+    assert invoke("validate", distributions) == 1
+    original = next(name for name in remote["assets"] if name.endswith("-rejected.json"))
+    remote["http_error"] = 0
+    remote["lost_response"] = True
+    extra = ["--validation-attempt", "2"] if destination == "validation" else []
+    assert invoke("validate", distributions / "second", *extra) == 1
+    submitting = next(
+        name
+        for name in remote["assets"]
+        if name.endswith("-submitting.json")
+        and ("-validation-2-" in name if destination == "validation" else "-retry-1-" in name)
+    )
+    remote["assets"][submitting.replace("-submitting.json", "-rejected.json")] = remote["assets"][original]
+    remote["lost_response"] = False
+    assert invoke("validate", distributions / "third", *extra) == 1
+    assert len(remote["posts"]) == 1
+
+
+@pytest.mark.parametrize("problem", ["owner_email", "name", "id", "access"])
+def test_prepare_preflight_checks_all_configured_projects_before_building(
+    problem: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    if problem == "access":
+        remote["inaccessible_projects"].add(4)
+    else:
+        remote["project_overrides"][4] = {problem: 999 if problem == "id" else "different"}
+    assert invoke("preflight", distributions, "--mode", "prepare") == 1
+    assert not remote["posts"] and not remote["assets"]
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
+    assert "preflight" in jobs["build"]["needs"]
+    assert jobs["preflight"]["uses"].endswith("kitmaker.yml@main")
+    assert jobs["preflight"]["with"]["operation"] == "preflight"
+
+
+def test_prepare_preflight_is_read_only_and_supports_a_new_draft_tag(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    remote["existing_tag"] = False
+    remote["info"] = {"id": 1, "tag_name": "v" + VERSION, "draft": True, "target_commitish": "main"}
+    assert invoke("preflight", distributions, "--mode", "prepare") == 0
+    assert remote["info"]["target_commitish"] == "main"
+    assert not remote["posts"] and not remote["assets"]
+    assert not any(command[1:3] == ["release", "edit"] for command in remote["commands"])
+
+
+@pytest.mark.parametrize("mode", ["validate", "publish"])
+def test_workflow_recovers_unique_original_uuid_without_public_input_or_token_export(
+    mode: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    if mode == "publish":
+        assert invoke("validate", distributions) == 0
+    remote["lost_response"] = True
+    assert invoke(mode, distributions) == 1
+    remote["lost_response"] = False
+    posted = len(remote["posts"])
+    receipt = f"data-designer-config-{'publish' if mode == 'publish' else 'dry-run'}.json"
+    assert invoke("record-uuid", distributions / "recovery", "--receipt", receipt) == 0
+    assert len(remote["posts"]) == posted
+    assert invoke(mode, distributions / "resumed") == 0
+    assert len(remote["posts"]) == (8 if mode == "publish" else 4)
+    workflow = yaml.load((ROOT / ".github/workflows/release.yml").read_text(), Loader=yaml.BaseLoader)
+    jobs = workflow["jobs"]
+    assert jobs["recover"]["uses"].endswith("kitmaker.yml@main")
+    assert jobs["recover"]["with"]["operation"] == "record-uuid"
+    assert "record-uuid" in jobs["recover"]["if"]
+    assert "record-uuid" in jobs["build"]["if"]
+    assert not any("uuid" in name for name in workflow["on"]["workflow_dispatch"]["inputs"])
+
+
+@pytest.mark.parametrize("problem", ["ambiguous", "before_intent", "missing", "wrong_phase"])
+def test_discovered_uuid_recovery_refuses_uncertain_history(
+    problem: str, distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish_draft(distributions, remote)
+    remote["lost_response"] = True
+    assert invoke("validate", distributions) == 1
+    remote["lost_response"] = False
+    original = RELEASE.portal.api_request
+
+    def request(path: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        value = original(path, token, payload)
+        if path == "projects/1/releases" and payload is None:
+            value = json.loads(json.dumps(value))
+            record = value["releases"][0]
+            if problem == "ambiguous":
+                value["releases"].append({**record, "uuid": str(UUID(int=999))})
+            elif problem == "before_intent":
+                record["created_at"] = "2000-01-01T00:00:00+00:00"
+            elif problem == "missing":
+                value["releases"] = []
+            else:
+                record["payload"]["payload"][0]["upload"] = True
+        return value
+
+    monkeypatch.setattr(RELEASE.portal, "api_request", request)
+    assets = dict(remote["assets"])
+    assert invoke("record-uuid", distributions / "recovery", "--receipt", "data-designer-config-dry-run.json") == 1
+    assert remote["assets"] == assets and len(remote["posts"]) == 1
+
+
+@pytest.mark.parametrize(
+    "problem", ["none", "active", "active_job", "unknown", "pypi", "nvidia", "http_error", "completed"]
+)
+def test_failed_single_file_publication_requires_safe_explicit_attempt(
+    problem: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    filename = f"data_designer_config-{VERSION}.tar.gz"
+    remote["missing_files"].add(filename)
+    remote["failed_uuids"].add(2)
+    extra = ["--artifact", filename]
+    if problem == "unknown":
+        remote["lost_uuid"] = True
+        # Keep the preceding validation UUID known; lose only the publication record below.
+        assert invoke("validate", distributions, *extra) == 1
+        remote["lost_uuid"] = False
+        assert (
+            invoke(
+                "record-uuid",
+                distributions,
+                "--receipt",
+                f"data-designer-config-{hashlib.sha256(filename.encode()).hexdigest()[:12]}-dry-run.json",
+                *extra,
+            )
+            == 0
+        )
+        remote["lost_response"] = True
+    assert invoke("publish", distributions, *extra) == 1
+    remote["lost_response"] = False
+    posted = len(remote["posts"])
+    assert invoke("publish", distributions / "resume", *extra) == 1
+    assert len(remote["posts"]) == posted
+    if problem == "active":
+        remote["active_uuids"].add(2)
+    elif problem == "active_job":
+        remote["active_job_uuids"].add(2)
+    elif problem in {"pypi", "nvidia"}:
+        remote["missing_files"].clear()
+        other = "pypi.nvidia.com" if problem == "pypi" else "pypi.org"
+        remote["absent_status"][other] = 404
+    elif problem == "http_error":
+        remote["absent_status"]["pypi.nvidia.com"] = 503
+    elif problem == "completed":
+        remote["failed_uuids"].clear()
+    if problem == "none":
+        remote["failed_uuids"].clear()
+        # Earlier UUID must remain terminal failed while the next UUID succeeds.
+        remote["failed_uuids"].add(2)
+    result = invoke("publish", distributions / "next-attempt", *extra, "--publication-attempt", "2")
+    assert result == (0 if problem == "none" else 1)
+    assert len(remote["posts"]) == posted + (1 if problem == "none" else 0)
+    if problem == "none":
+        assert invoke("publish", distributions / "retry-next", *extra, "--publication-attempt", "2") == 0
+        assert len(remote["posts"]) == posted + 1
+        assert any("-publication-2-" in name and name.endswith("-accepted.json") for name in remote["assets"])
+
+
+@pytest.mark.parametrize("triggering_role", ["maintain", "write"])
+def test_recovery_authorizes_the_user_rerunning_the_workflow(
+    triggering_role: str, distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish_draft(distributions, remote)
+    monkeypatch.setenv("GITHUB_TRIGGERING_ACTOR", "rerun-user")
+    remote["role"] = triggering_role
+    assert invoke("resolve", distributions, "--mode", "record-uuid") == (0 if triggering_role == "maintain" else 1)
+    assert any("collaborators/rerun-user/permission" in command[-1] for command in remote["commands"])
+
+
+def test_recovery_command_dispatches_to_main_without_a_uuid_or_secret() -> None:
+    command = subprocess.check_output(
+        ["make", "-n", "release-recover", f"VERSION={VERSION}", "RECEIPT=data-designer-config-publish.json"],
+        cwd=ROOT,
+        text=True,
+    )
+    assert "--ref main" in command and "-f mode=record-uuid" in command
+    assert "KITMAKER_API_TOKEN" not in command and "uuid=" not in command
+
+
+def test_manifest_bytes_remain_identical_through_restoration_and_build_checks(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    original = remote["assets"][RELEASE.MANIFEST]
+    fresh = distributions / "fresh"
+    assert invoke("reuse", fresh) == 0
+    assert invoke("check-artifacts", fresh) == 0
+    assert (fresh / RELEASE.MANIFEST).read_bytes() == original
+    assert invoke("stage", fresh, "--mode", "validate") == 0
+
+
+@pytest.mark.parametrize("timestamp", ["2026-12-02T10:00:00", "2026-12-02T10:00:00Z", "2026-12-02T12:00:00+02:00"])
+def test_recovery_compares_portal_timestamps_in_utc(timestamp: str) -> None:
+    assert RELEASE.portal_timestamp(timestamp) == datetime(2026, 12, 2, 10, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("publication_attempt", ["0", "2"])
+def test_new_publication_attempt_requires_a_positive_number_and_selected_artifact(
+    publication_attempt: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("publish", distributions, "--publication-attempt", publication_attempt) == 1
+    assert not remote["posts"]
+
+
+def test_stable_slurm_waits_for_the_exact_base_version_to_be_available(
+    distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publish_draft(distributions, remote)
+    assert not RELEASE.prerelease(VERSION)
+    original = RELEASE.portal.api_request
+    base_available = False
+
+    def request(path: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        nonlocal base_available
+        if payload and payload["project_name"] == "data-designer-slurm" and payload["payload"][0]["upload"]:
+            if not base_available:
+                raise RELEASE.portal.RequestRejected(400)
+            assert all(f"data_designer_slurm-{VERSION}" in item["url"] for item in payload["payload"])
+        response = original(path, token, payload)
+        if path.startswith("status/") and RELEASE.portal.is_terminal(response):
+            submission = remote["posts"][UUID(path.split("/")[-1]).int - 1]
+            if submission["project_name"] == "data-designer" and submission["payload"][0]["upload"]:
+                assert all(f"data_designer-{VERSION}" in item["url"] for item in submission["payload"])
+                base_available = True
+        return response
+
+    monkeypatch.setattr(RELEASE.portal, "api_request", request)
+    assert invoke("publish", distributions) == 0
+    assert base_available
+
+
+def test_an_older_completion_cannot_promote_while_a_newer_stable_retry_is_pending(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    remote["other_releases"] = [{"tag_name": "v1.3.0", "draft": False, "body": RELEASE.PENDING}]
+    remote["latest"] = "v1.3.0"
+    RELEASE.finish(RELEASE.GitHubRelease(VERSION, distributions), VERSION)
+    assert remote["latest"] == "v1.3.0"
+    assert "latest=false" in (distributions / "outputs").read_text()
+
+
+@pytest.mark.parametrize("rule", ["required_reviewers", "wait_timer"])
+def test_preparation_rejects_second_approval_before_scheduling_vault_job(
+    rule: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    remote["environment"]["protection_rules"] = [{"type": rule}]
+    assert invoke("resolve", distributions, "--mode", "prepare") == 1
+    assert not (distributions / "outputs").exists()
+    assert not remote["posts"] and not remote["assets"]

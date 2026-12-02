@@ -124,6 +124,7 @@ help:
 	@echo "  publish-status RELEASE_UUID=<uuid>          - Inspect a Kitmaker release"
 	@echo "  release VERSION=X.Y.Z [SOURCE_REF=branch] [TEST_PYPI=1] - Prepare a draft, optionally test-upload"
 	@echo "  release-retry VERSION=X.Y.Z [DRY_RUN=1]      - Resume an already-published release or validate only"
+	@echo "  release-recover VERSION=X.Y.Z RECEIPT=file  - Recover an interrupted submission through Vault"
 	@echo "  Local Portal commands require KITMAKER_API_TOKEN, KITMAKER_ARTIFACT_BASE_URL, and .kitmaker-projects.json."
 	@echo "  Publishing the reviewed GitHub draft is the only human gate; Kitmaker then runs automatically."
 	@echo ""
@@ -829,7 +830,16 @@ release-retry:
 ifndef VERSION
 	$(error VERSION is required. Usage: make release-retry VERSION=X.Y.Z [DRY_RUN=1] [ARTIFACT=filename])
 endif
-	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode="$(if $(filter 1,$(DRY_RUN)),validate,publish)" -f validation_attempt="$(or $(VALIDATION_ATTEMPT),1)" $(if $(ARTIFACT),-f artifact="$(ARTIFACT)")
+	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode="$(if $(filter 1,$(DRY_RUN)),validate,publish)" -f validation_attempt="$(or $(VALIDATION_ATTEMPT),1)" -f publication_attempt="$(or $(PUBLICATION_ATTEMPT),1)" $(if $(ARTIFACT),-f artifact="$(ARTIFACT)")
+
+release-recover:
+ifndef VERSION
+	$(error VERSION is required. Usage: make release-recover VERSION=X.Y.Z RECEIPT=project-publish.json)
+endif
+ifndef RECEIPT
+	$(error RECEIPT is required: the interrupted receipt basename)
+endif
+	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode=record-uuid -f receipt="$(RECEIPT)" -f validation_attempt="$(or $(VALIDATION_ATTEMPT),1)" -f publication_attempt="$(or $(PUBLICATION_ATTEMPT),1)" $(if $(ARTIFACT),-f artifact="$(ARTIFACT)")
 
 publish:
 ifdef FORCE_TAG
@@ -888,7 +898,7 @@ clean-test-coverage:
         generate-colab-notebooks generate-fern-notebooks generate-fern-notebooks-with-outputs help \
         install install-dev install-dev-notebooks install-dev-recipes install-docs-deps install-graphify \
         lint lint-config lint-engine lint-fix lint-fix-config lint-fix-engine lint-fix-interface lint-fix-slurm lint-interface lint-slurm lock-graphify \
-        perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish publish-portal publish-prepare publish-status release release-retry serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
+        perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish publish-portal publish-prepare publish-status release release-retry release-recover serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
         health-checks \
         test test-config test-config-isolated test-e2e test-engine test-engine-isolated \
         test-graphify test-interface test-interface-isolated test-isolated test-slurm test-slurm-wheel-install \

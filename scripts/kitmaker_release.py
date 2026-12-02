@@ -30,7 +30,7 @@ from zipfile import BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 API = "https://kitmaker-portal.nvidia.com/api/v0"
-PROJECTS = ("data-designer-config", "data-designer-engine", "data-designer-slurm", "data-designer")
+PROJECTS = ("data-designer-config", "data-designer-engine", "data-designer", "data-designer-slurm")
 REJECTED_HTTP_STATUSES = {400, 401, 403, 404, 422}
 
 

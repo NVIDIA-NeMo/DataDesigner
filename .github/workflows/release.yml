@@ -24,7 +24,7 @@ on:
       mode:
         description: "Prepare a draft, retry publication of an already-published release, or validate only"
         type: choice
-        options: [prepare, publish, validate]
+        options: [prepare, publish, validate, record-uuid]
         default: prepare
       artifact:
         description: "Recovery only: exact filename confirmed missing on BOTH indexes"
@@ -34,6 +34,14 @@ on:
         description: "Keep 1 to resume; increment only after a terminal Kitmaker validation failure"
         type: string
         default: "1"
+      publication_attempt:
+        description: "Keep 1 to resume; increment only for a failed single-file upload absent on BOTH indexes"
+        type: string
+        default: "1"
+      receipt:
+        description: "record-uuid only: interrupted receipt basename; recover original request without resubmission"
+        type: string
+        required: false
       test_pypi:
         description: "Optional draft preparation: publish and smoke-test all four packages on TestPyPI"
         type: boolean
@@ -44,6 +52,7 @@ permissions: {}
 concurrency:
   group: release-${{ github.event.release.tag_name || inputs.tag }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   resolve:
@@ -93,8 +102,42 @@ jobs:
           path: ${{ runner.temp }}/release-distributions/
           if-no-files-found: error
 
-  build:
+  preflight:
+    if: needs.resolve.outputs.mode != 'record-uuid'
     needs: resolve
+    uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      operation: preflight
+      mode: ${{ needs.resolve.outputs.mode }}
+      source_ref: ${{ needs.resolve.outputs.commit }}
+
+  recover:
+    if: needs.resolve.outputs.mode == 'record-uuid'
+    needs: resolve
+    uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      operation: record-uuid
+      artifact: ${{ inputs.artifact || '' }}
+      receipt: ${{ inputs.receipt || '' }}
+      validation_attempt: ${{ inputs.validation_attempt || '1' }}
+      publication_attempt: ${{ inputs.publication_attempt || '1' }}
+      manifest_sha256: ${{ needs.resolve.outputs.prepared_manifest_sha256 }}
+
+  build:
+    if: needs.resolve.outputs.mode != 'record-uuid'
+    needs: [resolve, preflight]
     outputs:
       manifest_sha256: ${{ needs.resolve.outputs.prepared_manifest_sha256 || steps.build.outputs.manifest_sha256 }}
     runs-on: ubuntu-latest
@@ -224,7 +267,7 @@ jobs:
         run: uv run --script scripts/github_release.py stage "$VERSION" --mode "$RELEASE_MODE" --manifest-sha256 "$MANIFEST_SHA256"
 
   validate:
-    if: needs.resolve.outputs.mode != 'prepare'
+    if: needs.resolve.outputs.mode == 'publish' || needs.resolve.outputs.mode == 'validate'
     needs: [resolve, build, github-assets]
     # Privileged automation always comes from protected main, including for RCs.
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
@@ -236,8 +279,9 @@ jobs:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
       artifact: ${{ inputs.artifact || '' }}
-      publish: false
+      operation: validate
       validation_attempt: ${{ inputs.validation_attempt || '1' }}
+      publication_attempt: ${{ inputs.publication_attempt || '1' }}
       manifest_sha256: ${{ needs.build.outputs.manifest_sha256 }}
 
   publish:
@@ -252,8 +296,9 @@ jobs:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
       artifact: ${{ inputs.artifact || '' }}
-      publish: true
+      operation: publish
       validation_attempt: ${{ inputs.validation_attempt || '1' }}
+      publication_attempt: ${{ inputs.publication_attempt || '1' }}
       manifest_sha256: ${{ needs.build.outputs.manifest_sha256 }}
 
   verify:
@@ -279,6 +324,11 @@ jobs:
         run: uv run --script scripts/github_release.py verify "$VERSION" --manifest-sha256 "$MANIFEST_SHA256"
 
   complete:
+    # Serialize semantic-version promotion across tags without dropping pending completions.
+    concurrency:
+      group: release-promotion
+      cancel-in-progress: false
+      queue: max
     needs: [resolve, build, verify]
     runs-on: ubuntu-latest
     permissions:
@@ -294,6 +344,7 @@ jobs:
           version: "0.13.4"
           python-version: "3.11"
       - name: Recheck exact index files and promote after the read-only installation check
+        id: promote
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.resolve.outputs.version }}
@@ -304,9 +355,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
-          VERSION: ${{ needs.resolve.outputs.version }}
+          PROMOTED_LATEST: ${{ steps.promote.outputs.latest }}
         run: |
-          if [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$ ]]; then
+          if [ "$PROMOTED_LATEST" = true ]; then
             gh workflow run build-fern-docs.yml --repo "$GITHUB_REPOSITORY" --ref main \
               -f release_tag="$RELEASE_TAG" -f source_ref="$RELEASE_TAG"
           fi

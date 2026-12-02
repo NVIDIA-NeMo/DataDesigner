@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -95,14 +96,18 @@ class GitHubRelease:
     info: dict[str, Any]
     assets: set[str]
     validation_attempt: int
+    publication_attempt: int
 
-    def __init__(self, version: str, directory: Path, validation_attempt: int = 1) -> None:
+    def __init__(
+        self, version: str, directory: Path, validation_attempt: int = 1, publication_attempt: int = 1
+    ) -> None:
         self.repo = repository()
         self.tag = f"v{version}"
         self.directory = directory
         self.info = {}
         self.assets = set()
         self.validation_attempt = validation_attempt
+        self.publication_attempt = publication_attempt
         self.refresh()
 
     def refresh(self) -> None:
@@ -143,13 +148,15 @@ class GitHubRelease:
         for artifact in manifest["artifacts"]:
             (self.directory / artifact["filename"]).write_bytes(self.download(artifact["filename"]))
         read_manifest(self.directory, version)
-        portal.save_json(self.directory / "manifest.json", manifest)
+        (self.directory / "manifest.json").write_bytes((self.directory / MANIFEST).read_bytes())
         return manifest
 
     def record_prefix(self, path: Path, identity: dict[str, Any]) -> str:
         """Bind public evidence to the exact request without exposing its owner or payload."""
         digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         attempt = f"-validation-{self.validation_attempt}" if path.stem.endswith("dry-run") else ""
+        if path.stem.endswith("publish") and self.publication_attempt > 1:
+            attempt = f"-publication-{self.publication_attempt}"
         stem = f"kitmaker-{path.stem}{attempt}"
         pattern = re.compile(rf"{re.escape(stem)}(?:-retry-(\d+))?-{digest}-rejected\.json")
         retry = 0
@@ -175,7 +182,7 @@ class GitHubRelease:
         record = {
             "request_digest": prefix.rsplit("-", 1)[-1],
             "encrypted_uuid": self.cipher()
-            .encrypt(json.dumps({"uuid": uuid, "digest": prefix.rsplit("-", 1)[-1]}).encode())
+            .encrypt(json.dumps({"uuid": uuid, "digest": prefix.rsplit("-", 1)[-1], "attempt": prefix}).encode())
             .decode()
             if uuid
             else None,
@@ -187,7 +194,23 @@ class GitHubRelease:
             record["encrypted_rejection"] = (
                 self.cipher()
                 .encrypt(
-                    json.dumps({"digest": record["request_digest"], "http_status": receipt["http_status"]}).encode()
+                    json.dumps(
+                        {"digest": record["request_digest"], "attempt": prefix, "http_status": receipt["http_status"]}
+                    ).encode()
+                )
+                .decode()
+            )
+        if kind == "submitting":
+            record["encrypted_intent"] = (
+                self.cipher()
+                .encrypt(
+                    json.dumps(
+                        {
+                            "digest": record["request_digest"],
+                            "attempt": prefix,
+                            "created_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
+                        }
+                    ).encode()
                 )
                 .decode()
             )
@@ -207,12 +230,14 @@ class GitHubRelease:
         """Authenticate the private evidence and its binding to this request digest."""
         try:
             record = json.loads(self.download(name))
-            expected = re.sub(r"-(?:accepted|rejected)\.json$", "", name).rsplit("-", 1)[-1]
+            expected = re.sub(r"-(?:accepted|rejected|submitting)\.json$", "", name).rsplit("-", 1)[-1]
             if record["request_digest"] != expected:
                 raise portal.ReleaseError("Recovery record digest differs from its filename.")
             decoded = json.loads(self.cipher().decrypt(record[field].encode()))
             if decoded["digest"] != expected:
                 raise portal.ReleaseError("Encrypted evidence belongs to a different release request.")
+            if decoded.get("attempt") != name.rsplit("-", 1)[0]:
+                raise portal.ReleaseError("Encrypted evidence belongs to a different submission attempt.")
             return decoded
         except InvalidToken as exc:
             raise portal.ReleaseError(
@@ -233,8 +258,9 @@ class GitHubRelease:
         """Check earlier project uploads across both full-batch and single-file receipt names."""
         project = re.escape(identity["payload"]["project_name"])
         pattern = re.compile(
-            rf"kitmaker-{project}(?:-[0-9a-f]{{12}})?-publish(?:-retry-\d+)?-[0-9a-f]{{64}}-submitting\.json"
+            rf"kitmaker-{project}(?:-[0-9a-f]{{12}})?-publish(?:-publication-\d+)?(?:-retry-\d+)?-[0-9a-f]{{64}}-submitting\.json"
         )
+        previous_failed = False
         for name in sorted(self.assets):
             if not pattern.fullmatch(name):
                 continue
@@ -246,14 +272,25 @@ class GitHubRelease:
             if accepted not in self.assets:
                 raise portal.ReleaseError("An earlier publication outcome is unknown; recover its original UUID first.")
             uuid = self.decrypt_record(accepted)
-            if not portal.is_terminal(portal.api_request(f"status/{uuid}", os.environ["KITMAKER_API_TOKEN"])):
+            status = portal.api_request(f"status/{uuid}", os.environ["KITMAKER_API_TOKEN"])
+            if not portal.is_terminal(status):
                 raise portal.ReleaseError("An earlier publication is still running; resume its original UUID first.")
             if path.name == f"{identity['payload']['project_name']}-publish.json" or name.startswith(
                 f"kitmaker-{path.stem}-"
             ):
-                raise portal.ReleaseError(
-                    "Publication inputs changed; inspect both indexes and retry only missing artifacts."
-                )
+                match = re.search(r"-publication-(\d+)(?:-retry-\d+)?-[0-9a-f]{64}$", prefix)
+                earlier_attempt = int(match[1]) if match else 1
+                if self.publication_attempt <= earlier_attempt or status.get("status") != "failed":
+                    raise portal.ReleaseError(
+                        "Publication inputs changed; inspect both indexes and retry only missing artifacts."
+                    )
+                previous_failed = True
+        if self.publication_attempt > 1 and not previous_failed:
+            raise portal.ReleaseError("A new publication attempt requires a terminal failed single-file attempt.")
+        if len(identity["artifacts"]) == 1:
+            verify_absent(identity["artifacts"][0], self.tag.removeprefix("v"))
+        elif self.publication_attempt > 1:
+            raise portal.ReleaseError("New publication attempts require one exact missing --artifact.")
 
     def check_recovery_uuid(self, uuid: str, prefix: str) -> None:
         """Do not rebind an existing validation or publication UUID to another request."""
@@ -307,6 +344,8 @@ class GitHubRelease:
         # A changed request must not evade a previous potentially successful upload.
         if identity["payload"]["payload"][0]["upload"]:
             self.guard_publication(path, identity)
+            if self.publication_attempt > 1 and path.exists():
+                path.replace(path.with_name(f"{path.stem}.publication-{self.publication_attempt - 1}.json"))
         return None
 
 
@@ -326,7 +365,7 @@ def prerelease(version: str) -> bool:
 
 def check_maintainer() -> None:
     """Authorize the initiating maintainer without sharing Portal tokens."""
-    actor = os.environ.get("GITHUB_ACTOR", "")
+    actor = os.environ.get("GITHUB_TRIGGERING_ACTOR") or os.environ.get("GITHUB_ACTOR", "")
     if not re.fullmatch(r"[A-Za-z0-9-]+", actor):
         raise portal.ReleaseError("A GitHub maintainer actor is required.")
     permissions = json.loads(gh("api", f"repos/{repository()}/collaborators/{actor}/permission") or b"{}")
@@ -361,7 +400,7 @@ def source_commit(source: str) -> str:
     return portal.run(["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"])
 
 
-def resolve(version: str, mode: str = "prepare", source_ref: str = "") -> None:
+def resolve(version: str, mode: str = "prepare", source_ref: str = "", *, read_only: bool = False) -> None:
     """Resolve a frozen snapshot; publishing the draft creates its tag and authorizes PyPI publication."""
     if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise portal.ReleaseError("Dispatch the release workflow from main.")
@@ -379,6 +418,7 @@ def resolve(version: str, mode: str = "prepare", source_ref: str = "") -> None:
         source = source_ref or release.info.get("target_commitish") or "main"
         commit = source_commit(source)
     check_source(version, commit)
+    check_environment("kitmaker")
     if mode == "prepare":
         if release.info and not release.info.get("draft"):
             raise portal.ReleaseError("This release is already published; use retry or validate instead.")
@@ -388,13 +428,13 @@ def resolve(version: str, mode: str = "prepare", source_ref: str = "") -> None:
                     "Prepared draft belongs to another source commit; do not retarget this version."
                 )
             # Freeze before long-running builds so a human can publish safely while preparation is running.
-            gh("release", "edit", tag, "--repo", release.repo, "--target", commit)
+            if not read_only:
+                gh("release", "edit", tag, "--repo", release.repo, "--target", commit)
     else:
         if not release.info or release.info.get("draft"):
             raise portal.ReleaseError("Publish the reviewed GitHub draft before invoking Kitmaker.")
         if os.environ.get("GITHUB_EVENT_NAME") == "release" and os.environ.get("GITHUB_SHA") != commit:
             raise portal.ReleaseError("Release tag changed after the human publication event.")
-        check_environment("kitmaker")
     output = f"version={version}\ntag={tag}\ncommit={commit}\nmode={mode}\n"
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
         stream.write(output)
@@ -428,17 +468,25 @@ def check_access() -> None:
         or len(set(projects.values())) != len(portal.PROJECTS)
     ):
         raise portal.ReleaseError("Configure all four positive numeric Portal project IDs.")
-    portal.api_request("projects", os.environ["KITMAKER_API_TOKEN"])
+    token = os.environ["KITMAKER_API_TOKEN"]
+    accessible = portal.api_request("projects", token).get("projects", [])
+    if not isinstance(accessible, list) or not set(projects.values()) <= {
+        item.get("id") for item in accessible if isinstance(item, dict)
+    }:
+        raise portal.ReleaseError("The shared token cannot access all four configured Portal projects.")
+    for name, project_id in projects.items():
+        project = portal.api_request(f"projects/{project_id}", token)
+        if (
+            project.get("id") != project_id
+            or project.get("name") != name
+            or project.get("owner_email") != config["owner_email"]
+        ):
+            raise portal.ReleaseError(f"Portal project ID, name or human owner does not match the config: {name}")
     print("Runner authenticated to Kitmaker Portal successfully.")
 
 
-def check_original_request(uuid: str, identity: dict[str, Any]) -> None:
-    """Verify recovery against Portal's authenticated original request, including upload mode."""
-    records = portal.api_request(f"projects/{identity['project_id']}/releases", os.environ["KITMAKER_API_TOKEN"])
-    history = records.get("releases")
-    if not isinstance(history, list):
-        raise portal.ReleaseError("Portal did not return the original release history; inspect Portal.")
-    original = next((item for item in history if isinstance(item, dict) and item.get("uuid") == uuid), {})
+def original_request_matches(original: dict[str, Any], identity: dict[str, Any]) -> bool:
+    """Match the authenticated original payload, including the publication phase."""
     payload = original.get("payload")
     submitted = payload.get("payload") if isinstance(payload, dict) else None
     expected = identity["payload"]
@@ -449,23 +497,56 @@ def check_original_request(uuid: str, identity: dict[str, Any]) -> None:
         or len(submitted) != len(expected["payload"])
         or payload.get("project_name", expected["project_name"]) != expected["project_name"]
     ):
-        raise portal.ReleaseError("Portal's original release request does not match this recovery; inspect Portal.")
+        return False
     by_url = {item.get("url"): item for item in submitted}
-    for item in expected["payload"]:
-        actual = by_url.get(item["url"], {})
-        if (
-            any(actual.get(key) != value for key, value in item.items() if key != "upload")
-            or actual.get("upload", False) is not item["upload"]
-        ):
-            raise portal.ReleaseError(
-                "UUID belongs to a different request or validation/publication mode; inspect Portal."
-            )
+    return all(
+        all(by_url.get(item["url"], {}).get(key) == value for key, value in item.items() if key != "upload")
+        and by_url.get(item["url"], {}).get("upload", False) is item["upload"]
+        for item in expected["payload"]
+    )
+
+
+def portal_timestamp(value: str) -> datetime:
+    """Normalize Portal's UTC timestamps, including database values without an offset."""
+    parsed = datetime.fromisoformat(value)
+    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+def recovery_uuid(release: GitHubRelease, prefix: str, identity: dict[str, Any], supplied: str) -> str:
+    """Find a unique original request without exposing its UUID in public dispatch inputs."""
+    records = portal.api_request(f"projects/{identity['project_id']}/releases", os.environ["KITMAKER_API_TOKEN"])
+    history = records.get("releases")
+    if not isinstance(history, list):
+        raise portal.ReleaseError("Portal did not return the original release history; inspect Portal.")
+    if supplied:
+        uuid = str(UUID(supplied))
+        candidates = [item for item in history if isinstance(item, dict) and item.get("uuid") == uuid]
+    else:
+        intent = release.decrypt_evidence(f"{prefix}-submitting.json", "encrypted_intent")
+        started = datetime.fromisoformat(intent["created_at"])
+        candidates = [
+            item
+            for item in history
+            if isinstance(item, dict)
+            and original_request_matches(item, identity)
+            and isinstance(item.get("created_at"), str)
+            and portal_timestamp(item["created_at"]) >= started
+        ]
+    if len(candidates) != 1 or not original_request_matches(candidates[0], identity):
+        raise portal.ReleaseError(
+            "Cannot identify one exact original Portal request. Inspect Portal; use local record-uuid --uuid "
+            "only for a confirmed original request. No submission was made."
+        )
+    uuid = str(UUID(candidates[0]["uuid"]))
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::add-mask::{uuid}", flush=True)
+    return uuid
 
 
 def record_uuid(release: GitHubRelease, manifest: dict[str, Any], args: argparse.Namespace) -> None:
     """Attach a manually confirmed original UUID after a lost POST response, without resubmission."""
-    if not args.receipt or Path(args.receipt).name != args.receipt or not args.uuid:
-        raise portal.ReleaseError("Specify --receipt FILENAME and the original --uuid from Portal.")
+    if not args.receipt or Path(args.receipt).name != args.receipt:
+        raise portal.ReleaseError("Specify --receipt FILENAME for the interrupted submission.")
     config = json.loads(Path(os.environ["KITMAKER_CONFIG"]).read_text())
     base = f"https://github.com/{release.repo}/releases/download/{release.tag}"
     for project in portal.PROJECTS:
@@ -499,7 +580,7 @@ def record_uuid(release: GitHubRelease, manifest: dict[str, Any], args: argparse
             prefix = release.record_prefix(path, identity)
             if f"{prefix}-submitting.json" not in release.assets:
                 raise portal.ReleaseError("No matching pre-submission marker for this exact configuration.")
-            uuid = str(UUID(args.uuid))
+            uuid = recovery_uuid(release, prefix, identity, args.uuid or "")
             release.check_recovery_uuid(uuid, prefix)
             status = portal.api_request(f"status/{uuid}", os.environ["KITMAKER_API_TOKEN"])
             expected_urls = {item["url"] for item in identity["payload"]["payload"]}
@@ -512,13 +593,14 @@ def record_uuid(release: GitHubRelease, manifest: dict[str, Any], args: argparse
                 raise portal.ReleaseError(
                     "UUID does not identify the expected project and all artifact URLs; inspect Portal."
                 )
-            check_original_request(uuid, identity)
             release.checkpoint(path, {"identity": identity, "release_uuid": uuid})
             return
     raise portal.ReleaseError("Receipt name does not match the selected project/artifact.")
 
 
-def stage(version: str, directory: Path, expected_sha256: str = "", *, draft: bool = True) -> None:
+def stage(
+    version: str, directory: Path, expected_sha256: str = "", *, draft: bool = True, read_only: bool = False
+) -> None:
     """Attach tested assets without publishing drafts automatically."""
     release = GitHubRelease(version, directory)
     if draft and release.info and not release.info.get("draft"):
@@ -532,6 +614,15 @@ def stage(version: str, directory: Path, expected_sha256: str = "", *, draft: bo
     manifest = read_manifest(directory, version)
     if expected_sha256 and hashlib.sha256((directory / MANIFEST).read_bytes()).hexdigest() != expected_sha256:
         raise portal.ReleaseError("Prepared manifest differs from the tested build.")
+    if read_only:
+        if MANIFEST not in release.assets or any(
+            item["filename"] not in release.assets for item in manifest["artifacts"]
+        ):
+            raise portal.ReleaseError("Validation requires all original public release assets.")
+        for item in [*manifest["artifacts"], {"filename": MANIFEST}]:
+            if release.download(item["filename"]) != (directory / item["filename"]).read_bytes():
+                raise portal.ReleaseError("Validation assets differ from the original release.")
+        return
     if not release.info:
         gh(
             "api",
@@ -584,6 +675,51 @@ class IndexLinks(HTMLParser):
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "a" and (href := dict(attrs).get("href")):
             self.links.append(href)
+
+
+def absent_index_metadata(url: str) -> bytes | None:
+    """Distinguish confirmed HTTP 404 from transport and authorization failures."""
+    response = subprocess.run(
+        [
+            "curl",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "120",
+            "--write-out",
+            "\\n%{http_code}",
+            url,
+        ],
+        capture_output=True,
+        check=False,
+    )
+    body, _, status = response.stdout.rpartition(b"\n")
+    if response.returncode or status not in {b"200", b"404"}:
+        raise portal.ReleaseError("Could not establish artifact absence on both indexes; no new upload is allowed.")
+    return body if status == b"200" else None
+
+
+def verify_absent(artifact: dict[str, Any], version: str) -> None:
+    """Allow a fresh single-file submission only if neither index lists that filename."""
+    project, filename = artifact["project"], artifact["filename"]
+    pypi = absent_index_metadata(f"https://pypi.org/pypi/{project}/{version}/json")
+    if pypi is not None:
+        urls = json.loads(pypi)["urls"]
+        if not isinstance(urls, list) or any(not isinstance(item.get("filename"), str) for item in urls):
+            raise portal.ReleaseError("Malformed PyPI metadata; cannot prove artifact absence.")
+        if any(item["filename"] == filename for item in urls):
+            raise portal.ReleaseError("The selected artifact is already present on PyPI; do not resubmit it.")
+    nvidia = absent_index_metadata(f"https://pypi.nvidia.com/{project}/")
+    if nvidia is not None:
+        links = IndexLinks()
+        links.feed(nvidia.decode())
+        if any(Path(urlsplit(link).path).name == filename for link in links.links):
+            raise portal.ReleaseError("The selected artifact is already present on NVIDIA's index; do not resubmit it.")
 
 
 def public_get(url: str) -> bytes:
@@ -738,6 +874,14 @@ def check_artifacts(version: str, directory: Path) -> None:
     install(version, requirements)
 
 
+def stable_version_key(version: str) -> tuple[int, ...] | None:
+    """Compare supported stable versions numerically, with post0 newer than its base."""
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:\.post(\d+))?", version)
+    if not match:
+        return None
+    return (*map(int, match.groups()[:3]), int(match[4] is not None), int(match[4] or 0))
+
+
 def finish(release: GitHubRelease, version: str) -> None:
     """Promote only a verified release, retaining generated and manually edited notes."""
     release.refresh()
@@ -745,6 +889,16 @@ def finish(release: GitHubRelease, version: str) -> None:
     notes = release.directory / "release-notes.md"
     notes.write_text(body)
     is_prerelease = prerelease(version)
+    pages = json.loads(gh("api", "--paginate", "--slurp", f"repos/{release.repo}/releases?per_page=100") or b"[]")
+    current_key = stable_version_key(version)
+    promote = current_key is not None and not any(
+        candidate > current_key
+        for page in pages
+        for item in page
+        if not item.get("draft")
+        and not item.get("prerelease")
+        and (candidate := stable_version_key(item["tag_name"])) is not None
+    )
     gh(
         "release",
         "edit",
@@ -754,8 +908,12 @@ def finish(release: GitHubRelease, version: str) -> None:
         "--notes-file",
         str(notes),
         f"--prerelease={str(is_prerelease).lower()}",
-        f"--latest={str(not is_prerelease).lower()}",
+        f"--latest={str(promote).lower()}",
     )
+
+    if output := os.environ.get("GITHUB_OUTPUT"):
+        with Path(output).open("a") as stream:
+            stream.write(f"latest={str(promote).lower()}\n")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -767,6 +925,7 @@ def main(argv: list[str] | None = None) -> int:
             "resolve",
             "reuse",
             "check-access",
+            "preflight",
             "check-artifacts",
             "verify-testpypi",
             "stage",
@@ -783,7 +942,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--receipt", help="Recovery: local receipt path relative to the release directory")
     parser.add_argument("--uuid", help="Recovery: original UUID confirmed in Portal, never a new request")
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--mode", choices=["prepare", "publish", "validate"], default="prepare")
+    parser.add_argument("--mode", choices=["prepare", "publish", "validate", "record-uuid"], default="prepare")
+    parser.add_argument(
+        "--publication-attempt", type=int, default=1, help="Increment only for a failed single-file recovery"
+    )
+    parser.add_argument("--read-only", action="store_true", help="Authorize without changing draft metadata")
     parser.add_argument("--source-ref", default="", help="Source branch; defaults to the draft's target or main")
     parser.add_argument("--manifest-sha256", default="", help="Expected manifest digest from the tested Actions build")
     parser.add_argument("--timeout", type=float, default=7200)
@@ -792,11 +955,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        if not VERSION.fullmatch(args.version) or not 0 < args.timeout < float("inf") or args.validation_attempt < 1:
+        if (
+            not VERSION.fullmatch(args.version)
+            or not 0 < args.timeout < float("inf")
+            or args.validation_attempt < 1
+            or args.publication_attempt < 1
+        ):
             raise portal.ReleaseError("Use an unprefixed public package version and a positive finite timeout.")
+        if args.publication_attempt > 1 and not args.artifact:
+            raise portal.ReleaseError("A new publication attempt requires one exact missing --artifact.")
         directory = (args.output_dir or portal.ROOT / "dist" / "kitmaker" / args.version).resolve()
         if args.operation == "resolve":
-            resolve(args.version, args.mode, args.source_ref)
+            resolve(args.version, args.mode, args.source_ref, read_only=args.read_only)
+        elif args.operation == "preflight":
+            check_environment("kitmaker")
+            resolve(args.version, args.mode, args.source_ref, read_only=True)
+            check_access()
         elif args.operation == "reuse":
             reuse(args.version, directory)
         elif args.operation == "check-access":
@@ -806,9 +980,15 @@ def main(argv: list[str] | None = None) -> int:
         elif args.operation == "verify-testpypi":
             verify_testpypi(args.version, directory, args.manifest_sha256, min(args.timeout, 1200))
         elif args.operation == "stage":
-            stage(args.version, directory, args.manifest_sha256, draft=args.mode == "prepare")
+            stage(
+                args.version,
+                directory,
+                args.manifest_sha256,
+                draft=args.mode == "prepare",
+                read_only=args.mode == "validate",
+            )
         else:
-            release = GitHubRelease(args.version, directory, args.validation_attempt)
+            release = GitHubRelease(args.version, directory, args.validation_attempt, args.publication_attempt)
             manifest = release.restore_artifacts(args.version, args.manifest_sha256)
             if release.info.get("immutable"):
                 raise portal.ReleaseError(

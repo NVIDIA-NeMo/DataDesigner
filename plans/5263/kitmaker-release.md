@@ -22,8 +22,9 @@ gate. Automatic validation and publication follow that click.
 4. Attach the tested artifacts and manifest to the now-public release, preserving
    human notes and adding a publication-pending notice. Kitmaker fetches those
    public URLs, validates them, then publishes automatically to PyPI.org and
-   pypi.nvidia.com. Slurm precedes the base package's extra. There is no second
-   environment approval.
+   pypi.nvidia.com. Publish config, engine, base, then Slurm: Slurm requires the
+   matching base version during stable-release dependency resolution. There is no
+   second environment approval.
 5. Verify all eight filenames and checksums on both indexes, then install
    `data-designer[slurm]` from PyPI outside the checkout. Only after success does
    automation remove the pending notice, set latest/prerelease status, and
@@ -33,6 +34,9 @@ Installation checks execute release-package code in read-only jobs with no
 publishing or OIDC permissions. The separate promotion job rechecks the exact
 index files before editing the release and dispatching follow-up workflows.
 TestPyPI publication and its installation check use the same separation.
+Completion jobs queue across tags. Only the highest published stable version can pass verification and be
+promoted to latest and dispatched to default docs; finishing or retrying an older
+version preserves the newer latest release. Numeric ordering includes post releases.
 
 Saving or editing a draft does not trigger GitHub Actions. To build before the
 human publication gate, explicitly run **Release Python packages** with
@@ -42,6 +46,12 @@ human publication gate, explicitly run **Release Python packages** with
 make release VERSION=1.2.3rc1 SOURCE_REF=feature/my-release
 # make publish VERSION=... is an alias for draft preparation.
 ```
+
+Before building, preparation runs a read-only Portal preflight through the same
+protected-main reusable workflow, Vault OIDC role, environment and runner used
+for publication. It authenticates the shared token and verifies access, names,
+IDs and human ownership for all four projects. This catches runner, Vault and
+project configuration failures without making a Portal submission.
 
 Preparation adopts an existing UI draft or creates one with generated notes.
 It attaches the binaries, freezes the draft target to the tested commit, and
@@ -115,7 +125,8 @@ Optional namespace, JWT auth path and CA settings are documented in
 `kitmaker.yml`. Bind the Vault role to the repository, environment and
 `job_workflow_ref=NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@refs/heads/main`.
 Privileged jobs call that reusable workflow on protected main, and check the
-published release before retrieving the token, including for feature RCs.
+published release before retrieving the token for validation, publication or
+recovery, including feature RCs. The read-only preflight also supports drafts.
 
 ## Recovery
 
@@ -124,21 +135,40 @@ make release-retry VERSION=1.2.3rc1
 make release-retry VERSION=1.2.3rc1 DRY_RUN=1
 make release-retry VERSION=1.2.3rc1 DRY_RUN=1 VALIDATION_ATTEMPT=2
 make release-retry VERSION=1.2.3rc1 ARTIFACT=exact-missing-filename.whl
+# If that single-file upload itself fails terminally and the file is still absent:
+make release-retry VERSION=1.2.3rc1 ARTIFACT=exact-missing-filename.whl PUBLICATION_ATTEMPT=2
+# For a lost submission response, recover the original UUID before resuming:
+make release-recover VERSION=1.2.3rc1 RECEIPT=data-designer-config-publish.json
 ```
 
 Publication is non-atomic. Check both indexes after a failure and retry only
 files missing on both; never overwrite a tag, release file, or submission record.
 `VALIDATION_ATTEMPT=2` permits fresh validation only after prior requests reach
-terminal states. It cannot bypass an uncertain POST. Advanced local Portal
-commands remain available as `make publish-portal` and `make publish-status`.
+terminal states. It cannot bypass an uncertain POST. `DRY_RUN=1` verifies the
+original public artifacts and runs Portal validation without editing release notes,
+latest status or publication metadata. `PUBLICATION_ATTEMPT=2` is restricted to
+one exact artifact after all earlier project submissions are terminal, the previous
+single-file attempt failed, and both indexes confirm the filename is absent.
+Unknown outcomes, active jobs, HTTP/network failures and a file present on either
+index block a new publication attempt. Keep the same attempt to resume normally.
+Advanced local Portal commands remain available as `make publish-portal` and `make publish-status`.
 Deleting a GitHub release does not undo an already-uploaded PyPI release.
 
 Append-only GitHub records save submission intent before every Portal POST and
 its UUID immediately afterward. They contain request digests, encrypted UUIDs
 and states, never tokens, owner email, raw Portal responses or internal logs.
-An uncertain POST with no saved UUID blocks resubmission. The `record-uuid`
-command accepts an original UUID only after its Portal project and all artifact
-URLs match the saved intent. Recovery also compares Portal's authenticated
+Evidence authenticates its exact attempt prefix as well as the request digest;
+copying a rejection or UUID under another attempt filename cannot authorize a POST.
+An uncertain POST with no saved UUID blocks resubmission. The maintainer-only
+`release-recover` command uses the token in Vault to find a
+unique matching original request created after the authenticated submission intent,
+then saves its encrypted UUID. It performs no build, validation or publication POST;
+resume with `release-retry` afterward. Supply the same `ARTIFACT`,
+`VALIDATION_ATTEMPT` and `PUBLICATION_ATTEMPT` as the interrupted run. UUIDs are
+never public workflow inputs and maintainers need not retrieve the shared token.
+Ambiguous or missing history fails closed. For a manually confirmed original UUID,
+the advanced local `record-uuid --uuid` command accepts it only after the Portal
+project and all artifact URLs match the saved intent. Recovery also compares Portal's authenticated
 original request (project release history) against the owner, artifact URLs,
 publication mode and mirroring strategy, and refuses UUIDs already bound to a
 different request. Fernet protects UUIDs because Portal status lookups

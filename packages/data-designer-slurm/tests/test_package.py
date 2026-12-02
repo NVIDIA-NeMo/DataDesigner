@@ -24,10 +24,12 @@ def test_slurm_license_matches_repository() -> None:
     assert package_license.read_bytes() == (REPO_ROOT / "LICENSE").read_bytes()
 
 
-def test_slurm_is_published_before_base_extra() -> None:
+def test_stable_slurm_dependency_is_published_before_slurm() -> None:
     projects = runpy.run_path(str(REPO_ROOT / "scripts" / "kitmaker_release.py"))["PROJECTS"]
 
-    assert projects.index("data-designer-slurm") < projects.index("data-designer")
+    requirements = importlib.metadata.requires("data-designer-slurm") or []
+    assert any(requirement.startswith("data-designer==") for requirement in requirements)
+    assert projects.index("data-designer") < projects.index("data-designer-slurm")
 
 
 def test_slurm_registers_lazy_cli_extension() -> None:

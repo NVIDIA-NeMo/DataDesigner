@@ -30,9 +30,21 @@ on:
       artifact:
         type: string
         default: ""
-      publish:
+      operation:
         required: true
-        type: boolean
+        type: string
+      mode:
+        type: string
+        default: validate
+      source_ref:
+        type: string
+        default: ""
+      receipt:
+        type: string
+        default: ""
+      publication_attempt:
+        type: string
+        default: "1"
       validation_attempt:
         type: string
         default: "1"
@@ -61,15 +73,21 @@ jobs:
         with:
           version: "0.13.4"
           python-version: "3.11"
-      - name: Authorize the already-published release using trusted automation
+      - name: Authorize the maintainer and release using trusted automation
         id: approved
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
           RELEASE_TAG: ${{ inputs.tag }}
+          OPERATION: ${{ inputs.operation }}
+          RELEASE_MODE: ${{ inputs.mode }}
+          SOURCE_REF: ${{ inputs.source_ref }}
         run: |
           if [ "$RELEASE_TAG" != "v$VERSION" ]; then echo "::error::Release tag/version mismatch"; exit 1; fi
-          uv run --script scripts/github_release.py resolve "$VERSION" --mode validate
+          case "$OPERATION" in preflight|validate|publish|record-uuid) ;; *) echo "::error::Invalid operation"; exit 1 ;; esac
+          mode=validate
+          if [ "$OPERATION" = preflight ]; then mode="$RELEASE_MODE"; fi
+          uv run --script scripts/github_release.py resolve "$VERSION" --mode "$mode" --source-ref "$SOURCE_REF" --read-only
       - name: Check Vault configuration and write non-secret Portal configuration
         env:
           CONFIG_JSON: ${{ vars.KITMAKER_CONFIG_JSON }}
@@ -105,19 +123,24 @@ jobs:
           secrets: |
             ${{ vars.KITMAKER_VAULT_SECRET }} | KITMAKER_API_TOKEN ;
             ${{ vars.KITMAKER_VAULT_STATE_SECRET && format('{0} | KITMAKER_STATE_SECRET', vars.KITMAKER_VAULT_STATE_SECRET) || '' }}
-      - name: Validate or publish the exact GitHub assets and resume saved UUIDs
+      - name: Check access, recover an original UUID, or resume validation and publication
         env:
           GH_TOKEN: ${{ github.token }}
           KITMAKER_API_TOKEN: ${{ steps.vault.outputs.KITMAKER_API_TOKEN }}
           KITMAKER_STATE_SECRET: ${{ steps.vault.outputs.KITMAKER_STATE_SECRET }}
           VERSION: ${{ inputs.version }}
-          OPERATION: ${{ inputs.publish && 'publish' || 'validate' }}
+          OPERATION: ${{ inputs.operation }}
+          RELEASE_MODE: ${{ inputs.mode }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+          RECEIPT: ${{ inputs.receipt }}
+          PUBLICATION_ATTEMPT: ${{ inputs.publication_attempt }}
           ARTIFACT: ${{ inputs.artifact }}
           VALIDATION_ATTEMPT: ${{ inputs.validation_attempt }}
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
           RELEASE_SOURCE_SHA: ${{ steps.approved.outputs.commit }}
         run: |
-          args=()
+          args=(--mode "$RELEASE_MODE" --source-ref "$SOURCE_REF" --publication-attempt "$PUBLICATION_ATTEMPT")
+          if [ -n "$RECEIPT" ]; then args+=(--receipt "$RECEIPT"); fi
           if [ -n "$ARTIFACT" ]; then args+=(--artifact "$ARTIFACT"); fi
           if [ -n "$MANIFEST_SHA256" ]; then args+=(--manifest-sha256 "$MANIFEST_SHA256"); fi
           uv run --script scripts/github_release.py "$OPERATION" "$VERSION" --validation-attempt "$VALIDATION_ATTEMPT" "${args[@]}"
