@@ -274,6 +274,15 @@ class ModelFormBuilder(FormBuilder[ModelConfig]):
             # Build inference_parameters dict from individual fields
             inference_params = self.build_inference_params(generation_type, params_result)
 
+            # Keep settings the form does not edit (e.g. extra_body) when the generation type is unchanged
+            if (
+                initial_params
+                and initial_params.get("generation_type", GenerationType.CHAT_COMPLETION) == generation_type
+            ):
+                form_fields = {field.name for field in params_form.fields} | {"generation_type"}
+                preserved = {k: v for k, v in initial_params.items() if k not in form_fields and v is not None}
+                inference_params = {**preserved, **inference_params}
+
             # Merge results
             full_data = {**basic_result, "inference_parameters": inference_params}
             if initial_data and generation_type == GenerationType.CHAT_COMPLETION:

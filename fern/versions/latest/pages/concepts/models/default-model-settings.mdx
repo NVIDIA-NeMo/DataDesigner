@@ -110,6 +110,34 @@ model_configs:
         reasoning_effort: none
 ```
 
+`openai-reasoning` and `openai-vision` set `api: responses`, so columns and MCP tool loops use the Responses API. Direct `ModelFacade.completion()` / `acompletion()` calls keep using Chat Completions, where `gpt-6-luna` rejects tool requests with `reasoning_effort: medium` (HTTP 400). Call `responses()` / `aresponses()` instead and carry `response.message.replay_data` into the assistant message of each tool turn:
+
+```python
+import json
+
+from data_designer.engine.models.utils import ChatMessage
+
+# model is the openai-reasoning ModelFacade returned by DataDesigner.get_models().
+history = [ChatMessage.as_user("What is the weather in Paris?")]
+response = await model.aresponses(history, tools=tools)
+while response.message.tool_calls:
+    calls = response.message.tool_calls
+    history.append(ChatMessage.as_assistant(
+        content=response.message.content or "",
+        tool_calls=[
+            {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments_json}}
+            for c in calls
+        ],
+        replay_data=response.message.replay_data,
+    ))
+    for c in calls:
+        result = run_tool(c.name, json.loads(c.arguments_json))  # your tool implementation
+        history.append(ChatMessage.as_tool(content=result, tool_call_id=c.id))
+    response = await model.aresponses(history, tools=tools)
+```
+
+See [OpenAI Responses API](/concepts/models/model-providers#openai-responses-api) for the request mapping and replay details.
+
 <Tip>
 While these files provide a convenient way to specify settings for your model providers and configuration you use most often, they can always be set programmatically in your SDG workflow.
 </Tip>
