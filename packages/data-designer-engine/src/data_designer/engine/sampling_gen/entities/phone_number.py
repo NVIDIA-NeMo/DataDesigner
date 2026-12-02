@@ -4,14 +4,28 @@
 from __future__ import annotations
 
 import functools
+import os
 import random
 from collections import defaultdict
 from itertools import accumulate
 from pathlib import Path
+from threading import Lock
 
 from pydantic import BaseModel, Field, field_validator
 
 import data_designer.lazy_heavy_imports as lazy
+
+_zip_area_code_lock = Lock()
+
+
+def _reset_zip_area_code_lock_after_fork() -> None:
+    # The parent may have forked while another thread was loading the index.
+    global _zip_area_code_lock
+    _zip_area_code_lock = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_zip_area_code_lock_after_fork)
 
 
 @functools.lru_cache(maxsize=1)
@@ -44,7 +58,9 @@ def get_area_code(zip_prefix: str | None = None) -> str:
     Returns:
         An area-code candidate for a matching ZIP.
     """
-    area_code_map, distributions = _load_zip_area_code_data()
+    # Concurrent misses of lru_cache can each build the full index.
+    with _zip_area_code_lock:
+        area_code_map, distributions = _load_zip_area_code_data()
     if zip_prefix is not None and len(zip_prefix) == 5:
         if zip_prefix not in area_code_map:
             raise ValueError(f"ZIP code {zip_prefix} not found.")
