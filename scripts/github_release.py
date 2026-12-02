@@ -517,6 +517,58 @@ def reuse(version: str, directory: Path) -> None:
             stream.write(f"manifest_sha256={hashlib.sha256((directory / MANIFEST).read_bytes()).hexdigest()}\n")
 
 
+def discover_projects() -> dict[str, Any]:
+    """Resolve the four production projects and their human owner from authenticated Portal metadata."""
+    token = os.environ.get("KITMAKER_API_TOKEN", "")
+    portal.validate_token(token)
+    projects = portal.api_request("projects", token).get("projects")
+    if not isinstance(projects, list) or any(not isinstance(project, dict) for project in projects):
+        raise portal.ReleaseError("Portal did not return a valid accessible-project list.")
+    selected: dict[str, dict[str, Any]] = {}
+    for name in portal.PROJECTS:
+        matches = [project for project in projects if project.get("name") == name]
+        if len(matches) != 1:
+            raise portal.ReleaseError(
+                f"Expected exactly one accessible Portal project named {name}; check Portal access and names."
+            )
+        project = matches[0]
+        if (
+            type(project.get("id")) is not int
+            or project["id"] <= 0
+            or project.get("is_test_project", False) is not False
+        ):
+            raise portal.ReleaseError(f"Expected a production Portal project with a positive numeric ID: {name}")
+        selected[name] = project
+    project_ids = {name: project["id"] for name, project in selected.items()}
+    if len(set(project_ids.values())) != len(portal.PROJECTS):
+        raise portal.ReleaseError("Portal returned duplicate IDs for the four release projects.")
+    owners: set[str] = set()
+    for name, project_id in project_ids.items():
+        project = portal.api_request(f"projects/{project_id}", token)
+        if (
+            type(project.get("id")) is not int
+            or project["id"] != project_id
+            or project.get("name") != name
+            or project.get("is_test_project", False) is not False
+        ):
+            raise portal.ReleaseError(f"Portal project details do not match the discovered production project: {name}")
+        owner = project.get("owner_email")
+        if not isinstance(owner, str) or not re.fullmatch(r"[^\s@]+@nvidia\.com", owner):
+            raise portal.ReleaseError(
+                f"Portal did not return the human owner's NVIDIA email for {name}; check project ownership in Portal."
+            )
+        if selected[name].get("owner_email") not in (None, owner):
+            raise portal.ReleaseError(
+                f"Portal project ownership changed during discovery: {name}; retry after confirming ownership."
+            )
+        owners.add(owner)
+    if len(owners) != 1:
+        raise portal.ReleaseError(
+            "The four Portal projects must share one human owner for this service-account release."
+        )
+    return {"owner_email": owners.pop(), "projects": project_ids}
+
+
 def check_access() -> None:
     """Prove the runner can authenticate to Portal before making a release public."""
     config = json.loads(Path(os.environ["KITMAKER_CONFIG"]).read_text())
@@ -988,6 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
             "resolve",
             "reuse",
             "check-access",
+            "discover-projects",
             "preflight",
             "check-artifacts",
             "verify-testpypi",
@@ -1036,6 +1089,10 @@ def main(argv: list[str] | None = None) -> int:
             check_access()
         elif args.operation == "reuse":
             reuse(args.version, directory)
+        elif args.operation == "discover-projects":
+            config = discover_projects()
+            portal.save_json(Path(os.environ["KITMAKER_CONFIG"]), config)
+            print("Discovered and verified all four Kitmaker projects and their human owner.")
         elif args.operation == "check-access":
             check_access()
         elif args.operation == "check-artifacts":

@@ -105,15 +105,21 @@ Under repository **Settings > Environments > kitmaker**:
    encrypt recovery records. If omitted, the Portal token is the wrapping key.
    Before rotating that token while old records still need recovery, retain its
    original wrapping key in KITMAKER_STATE_SECRET.
-5. Set **KITMAKER_CONFIG_JSON** as an environment or repository variable using
-   the human Portal owner's NVIDIA email and all four positive project IDs.
-   `scripts/kitmaker-projects.example.json` shows the structure.
+5. The workflow automatically discovers all four project IDs and their human
+   owner email from Portal using the stored token. No KITMAKER_CONFIG_JSON
+   variable or manually entered owner/project IDs are needed. Discovery requires
+   exactly one accessible production project for each canonical package name,
+   distinct positive IDs, matching project details and one shared human owner
+   with an NVIDIA email. Missing or ambiguous projects, test projects and invalid
+   ownership stop the job before a release submission. The derived configuration
+   contains no token, lives only in a temporary file, and is cleaned up afterward.
 6. Set **KITMAKER_RUNNER** if needed. The default is `linux-amd64-cpu4`; the
    authorized runner needs Python 3.11+, uv/gh/curl, NVIDIA CA trust and Portal
    connectivity. No production OIDC permission or Vault configuration is used.
 
 The preparation preflight uses the same protected workflow, environment secret,
-runner and environment as publishing. It verifies shared-token access, IDs,
+runner and environment as publishing. Each secret-bearing job discovers and
+validates the project metadata afresh. The preflight verifies shared-token access, IDs,
 names and human ownership for all four projects using GET requests, without a
 Portal submission. Configuration and connectivity failures stop the draft run.
 
@@ -167,5 +173,6 @@ request. UUIDs and tokens are never public workflow inputs.
 
 Advanced local commands are `kitmaker-prepare`, `kitmaker-portal` and
 `kitmaker-status`. Local submissions use KITMAKER_API_TOKEN, the four-project
-config and an immutable artifact base URL. They do not replace the existing
-`scripts/publish.sh` path.
+config and an immutable artifact base URL. The example configuration remains
+available for advanced local use; GitHub Actions discovers these values itself.
+These local commands do not replace the existing `scripts/publish.sh` path.

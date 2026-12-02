@@ -5,7 +5,7 @@ name: Kitmaker publication
 # retain its value when rotating the Portal token while older records need recovery.
 # Configure environment kitmaker for the main branch ONLY, without reviewers/timers.
 # The release request workflow hands publication to protected-main automation.
-# KITMAKER_CONFIG_JSON: human owner_email and four project IDs (never the API token).
+# Project IDs and the human owner email are discovered from Portal using the token.
 # KITMAKER_RUNNER: authorized NVIDIA runner label (default linux-amd64-cpu4).
 # The runner needs Python 3.11+, gh, curl, NVIDIA CA trust and access to Portal.
 
@@ -79,25 +79,14 @@ jobs:
           mode=validate
           if [ "$OPERATION" = preflight ]; then mode="$RELEASE_MODE"; fi
           uv run --script scripts/github_release.py resolve "$VERSION" --mode "$mode" --source-ref "$SOURCE_REF" --read-only
-      - name: Check environment secret and write Portal configuration
+      - name: Discover Portal projects and owner using the stored token
         env:
-          CONFIG_JSON: ${{ vars.KITMAKER_CONFIG_JSON }}
           KITMAKER_API_TOKEN: ${{ secrets.KITMAKER_API_TOKEN }}
+          KITMAKER_CONFIG: ${{ runner.temp }}/kitmaker-projects.json
+          VERSION: ${{ inputs.version }}
         run: |
-          python3 - <<'PY_CONFIG'
-          import json
-          import os
-          from pathlib import Path
-
-          for name in ("CONFIG_JSON", "KITMAKER_API_TOKEN"):
-              if not os.environ.get(name):
-                  raise SystemExit(f"Missing required Kitmaker configuration: {name}")
-          config = json.loads(os.environ["CONFIG_JSON"])
-          target = Path(os.environ["RUNNER_TEMP"]) / "kitmaker-projects.json"
-          target.write_text(json.dumps(config))
-          with Path(os.environ["GITHUB_ENV"]).open("a") as stream:
-              stream.write(f"KITMAKER_CONFIG={target}\n")
-          PY_CONFIG
+          uv run --script scripts/github_release.py discover-projects "$VERSION"
+          printf 'KITMAKER_CONFIG=%s\n' "$RUNNER_TEMP/kitmaker-projects.json" >> "$GITHUB_ENV"
       - name: Check access, recover an original UUID, or resume validation and publication
         env:
           GH_TOKEN: ${{ github.token }}

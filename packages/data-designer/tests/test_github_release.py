@@ -80,6 +80,10 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
         "missing_files": set(),
         "absent_status": {},
         "project_overrides": {},
+        "project_ids": {name: index for index, name in enumerate(RELEASE.portal.PROJECTS, 1)},
+        "project_owner": "owner@nvidia.com",
+        "project_list": None,
+        "projects_http_error": 0,
         "inaccessible_projects": set(),
         "lost_response": False,
         "lost_uuid": False,
@@ -185,13 +189,22 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                         return subprocess.CompletedProcess(command, 28, "", "Request timed out")
                     result = {"release_uuid": str(UUID(int=len(state["posts"])))}
                 elif command[-1].endswith("/projects"):
-                    result = {
-                        "projects": [
-                            {"id": index, "name": name, "owner_email": "owner@nvidia.com"}
-                            for index, name in enumerate(RELEASE.portal.PROJECTS, 1)
+                    if status := state["projects_http_error"]:
+                        return subprocess.CompletedProcess(
+                            command,
+                            22,
+                            json.dumps({"detail": TOKEN}),
+                            f"HTTP {status}\nKITMAKER_HTTP_STATUS:{status}\n",
+                        )
+                    result = (
+                        state["project_list"]
+                        if state["project_list"] is not None
+                        else [
+                            {"id": index, "name": name, "owner_email": state["project_owner"]}
+                            for name, index in state["project_ids"].items()
                             if index not in state["inaccessible_projects"]
                         ]
-                    }
+                    )
                 elif command[-1].endswith("/releases"):
                     project_id = int(command[-1].split("/")[-2])
                     result = [
@@ -202,14 +215,14 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                             "created_at": state["post_times"][index - 1],
                         }
                         for index, payload in enumerate(state["posts"], 1)
-                        if RELEASE.portal.PROJECTS.index(payload["project_name"]) + 1 == project_id
+                        if state["project_ids"][payload["project_name"]] == project_id
                     ]
                 elif "/projects/" in command[-1]:
                     project_id = int(command[-1].rsplit("/", 1)[-1])
                     result = {
                         "id": project_id,
-                        "name": RELEASE.portal.PROJECTS[project_id - 1],
-                        "owner_email": "owner@nvidia.com",
+                        "name": next(name for name, value in state["project_ids"].items() if value == project_id),
+                        "owner_email": state["project_owner"],
                         **state["project_overrides"].get(project_id, {}),
                     }
                 else:
@@ -217,7 +230,7 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                     payload = state["posts"][index]
                     result = {
                         "status": "completed",
-                        "project_id": RELEASE.portal.PROJECTS.index(payload["project_name"]) + 1,
+                        "project_id": state["project_ids"][payload["project_name"]],
                         "jobs": [{"status": "success", "wheel_url": item["url"]} for item in payload["payload"]],
                     }
                     if index + 1 in state["failed_uuids"]:
@@ -1563,28 +1576,21 @@ def test_automatic_publication_checks_the_original_release_owners_role(
     assert not remote["posts"]
 
 
-@pytest.mark.parametrize("missing", ["", "KITMAKER_API_TOKEN", "CONFIG_JSON"])
-def test_environment_secret_configuration_never_persists_the_token(
-    missing: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_workflow_discovers_configuration_with_only_the_environment_token() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/kitmaker.yml").read_text())
-    step = next(
-        step
-        for step in workflow["jobs"]["kitmaker"]["steps"]
-        if step.get("name") == "Check environment secret and write Portal configuration"
+    steps = workflow["jobs"]["kitmaker"]["steps"]
+    discovery = next(
+        step for step in steps if step.get("name") == "Discover Portal projects and owner using the stored token"
     )
-    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
-    monkeypatch.setenv("GITHUB_ENV", str(tmp_path / "environment"))
-    monkeypatch.setenv("CONFIG_JSON", json.dumps({"owner_email": "owner@nvidia.com", "projects": {}}))
-    monkeypatch.setenv("KITMAKER_API_TOKEN", TOKEN)
-    if missing:
-        monkeypatch.delenv(missing)
-    result = subprocess.run(["bash", "-c", step["run"]], capture_output=True, text=True)
-    assert result.returncode == (1 if missing else 0)
-    assert TOKEN not in result.stdout + result.stderr
-    assert all(TOKEN not in path.read_text() for path in tmp_path.iterdir() if path.is_file())
-    if not missing:
-        assert "KITMAKER_CONFIG=" in (tmp_path / "environment").read_text()
+    assert discovery["env"]["KITMAKER_API_TOKEN"] == "${{ secrets.KITMAKER_API_TOKEN }}"
+    assert discovery["env"]["KITMAKER_CONFIG"] == "${{ runner.temp }}/kitmaker-projects.json"
+    assert 'discover-projects "$VERSION"' in discovery["run"]
+    assert '"$GITHUB_ENV"' in discovery["run"]
+    assert "KITMAKER_CONFIG_JSON" not in (ROOT / ".github/workflows/kitmaker.yml").read_text()
+    authorization = next(step for step in steps if step.get("id") == "approved")
+    operation = next(step for step in steps if step.get("name", "").startswith("Check access, recover"))
+    assert steps.index(authorization) < steps.index(discovery) < steps.index(operation)
+    assert steps[-1]["if"] == "always()" and "kitmaker-projects.json" in steps[-1]["run"]
 
 
 @pytest.mark.parametrize("mode", ["publish", "validate", "record-uuid"])
@@ -1594,3 +1600,156 @@ def test_manual_kitmaker_pipeline_rejects_an_unmarked_existing_release(
     remote["info"] = {"id": 1, "tag_name": "v" + VERSION, "draft": False, "body": "Existing release"}
     assert invoke("resolve", distributions, "--mode", mode) == 1
     assert not remote["posts"] and not remote["assets"]
+
+
+def test_discovery_uses_portal_ids_and_owner_then_publishes_without_manual_config(
+    distributions: Path, remote: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = distributions / "projects.json"
+    config.unlink()
+    remote["project_ids"] = {name: 401 + index * 37 for index, name in enumerate(RELEASE.portal.PROJECTS)}
+    remote["project_owner"] = "release.owner@nvidia.com"
+    assert invoke("discover-projects", distributions) == 0
+    assert json.loads(config.read_text()) == {"owner_email": remote["project_owner"], "projects": remote["project_ids"]}
+    assert TOKEN not in config.read_text() + capsys.readouterr().out
+    assert not remote["posts"] and not remote["assets"]
+    publish_draft(distributions, remote)
+    assert invoke("publish", distributions) == 0
+    assert len(remote["posts"]) == 8
+    assert all(item["pic"] == remote["project_owner"] for post in remote["posts"] for item in post["payload"])
+    requested = [command[-1] for command in remote["commands"] if command[0] == "curl" and "--request" in command]
+    assert all(
+        f"projects/{remote['project_ids'][project]}/releases" in requested[index]
+        for index, project in enumerate(RELEASE.portal.PROJECTS)
+    )
+
+
+def test_discovery_ignores_unrelated_projects_and_uses_owner_from_details(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    remote["project_list"] = [
+        {"name": name, "id": value, "owner_email": None} for name, value in remote["project_ids"].items()
+    ]
+    remote["project_list"].append({"name": "unrelated-package", "id": 900, "owner_email": "someone@example.com"})
+    assert invoke("discover-projects", distributions) == 0
+    assert json.loads((distributions / "projects.json").read_text()) == {
+        "owner_email": "owner@nvidia.com",
+        "projects": remote["project_ids"],
+    }
+    assert not remote["posts"]
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "missing",
+        "duplicate_name",
+        "duplicate_id",
+        "zero_id",
+        "negative_id",
+        "string_id",
+        "boolean_id",
+        "test_project",
+        "malformed_list",
+        "malformed_entry",
+    ],
+)
+def test_discovery_rejects_invalid_project_lists_before_writing_configuration(
+    problem: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    projects = [
+        {"name": name, "id": value, "owner_email": "owner@nvidia.com"} for name, value in remote["project_ids"].items()
+    ]
+    if problem == "missing":
+        projects.pop()
+    elif problem == "duplicate_name":
+        projects.append({**projects[0], "id": 900})
+    elif problem == "duplicate_id":
+        projects[1]["id"] = projects[0]["id"]
+    elif problem in {"zero_id", "negative_id", "string_id", "boolean_id"}:
+        projects[0]["id"] = {"zero_id": 0, "negative_id": -1, "string_id": "1", "boolean_id": True}[problem]
+    elif problem == "test_project":
+        projects[0]["is_test_project"] = True
+    elif problem == "malformed_entry":
+        projects.append(None)
+    remote["project_list"] = {"projects": "invalid"} if problem == "malformed_list" else projects
+    config = distributions / "projects.json"
+    before = config.read_bytes()
+    assert invoke("discover-projects", distributions) == 1
+    assert config.read_bytes() == before and not remote["posts"]
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        "id",
+        "name",
+        "test_project",
+        "missing_owner",
+        "invalid_owner",
+        "foreign_owner",
+        "owner_changed",
+        "different_owners",
+    ],
+)
+def test_discovery_rejects_invalid_project_details_before_writing_configuration(
+    problem: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    changes = {
+        "id": {"id": 999},
+        "name": {"name": "other-package"},
+        "test_project": {"is_test_project": True},
+        "missing_owner": {"owner_email": None},
+        "invalid_owner": {"owner_email": "invalid"},
+        "foreign_owner": {"owner_email": "owner@example.com"},
+        "owner_changed": {"owner_email": "new.owner@nvidia.com"},
+        "different_owners": {"owner_email": "new.owner@nvidia.com"},
+    }
+    remote["project_overrides"][1] = changes[problem]
+    if problem == "different_owners":
+        remote["project_list"] = [
+            {
+                "name": name,
+                "id": value,
+                "owner_email": changes[problem]["owner_email"] if value == 1 else "owner@nvidia.com",
+            }
+            for name, value in remote["project_ids"].items()
+        ]
+    config = distributions / "projects.json"
+    before = config.read_bytes()
+    assert invoke("discover-projects", distributions) == 1
+    assert config.read_bytes() == before and not remote["posts"]
+
+
+@pytest.mark.parametrize("status", [401, 403, 500])
+def test_discovery_authentication_and_service_failures_never_write_config_or_publish(
+    status: int, distributions: Path, remote: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    remote["projects_http_error"] = status
+    config = distributions / "projects.json"
+    config.unlink()
+    assert invoke("discover-projects", distributions) == 1
+    assert not config.exists() and not remote["posts"]
+    captured = capsys.readouterr()
+    assert TOKEN not in captured.out + captured.err
+
+
+def test_discovery_requires_the_token_before_any_network_request(
+    distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("KITMAKER_API_TOKEN")
+    assert invoke("discover-projects", distributions) == 1
+    assert not remote["commands"]
+
+
+def test_rediscovered_owner_cannot_bypass_an_unknown_upload(distributions: Path, remote: dict[str, Any]) -> None:
+    assert invoke("discover-projects", distributions) == 0
+    publish_draft(distributions, remote)
+    assert invoke("validate", distributions) == 0
+    remote["lost_response"] = True
+    assert invoke("publish", distributions) == 1
+    remote["lost_response"] = False
+    remote["project_owner"] = "replacement.owner@nvidia.com"
+    assert invoke("discover-projects", distributions) == 0
+    assert invoke("publish", distributions / "fresh") == 1
+    assert sum(post["payload"][0]["upload"] for post in remote["posts"]) == 1
