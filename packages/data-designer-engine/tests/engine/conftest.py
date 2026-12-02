@@ -11,6 +11,7 @@ import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.run_config import RunConfig
 from data_designer.engine.models.facade import ModelFacade
 from data_designer.engine.models.registry import ModelRegistry
+from data_designer.engine.processing.utils import CoercedColumnWarnings
 from data_designer.engine.resources.person_reader import PersonReader
 from data_designer.engine.resources.resource_provider import ResourceProvider
 from data_designer.engine.storage.artifact_storage import ArtifactStorage
@@ -43,6 +44,7 @@ def stub_resource_provider(tmp_path, stub_model_facade):
     mock_provider.seed_reader.get_column_names.return_value = []
     mock_provider.run_config = RunConfig()
     mock_provider.scheduler_event_sink = None
+    mock_provider.template_coercion_warnings = CoercedColumnWarnings()
     return mock_provider
 
 

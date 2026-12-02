@@ -137,6 +137,7 @@ class DataDesignerDatasetProfiler:
             column_config=column_config,
             df=dataset,
             jinja_rendering_engine=self.resource_provider.run_config.jinja_rendering_engine,
+            keep_template_scalar_strings=self.resource_provider.run_config.keep_template_scalar_strings,
         )
 
     def _validate_column_profiler_configs(self) -> None:

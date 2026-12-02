@@ -76,6 +76,7 @@ class LLMTextColumnStatisticsCalculator(GeneralColumnStatisticsCalculator):
             self.column_config,
             self.df,
             jinja_rendering_engine=self.column_config_with_df.jinja_rendering_engine,
+            keep_template_scalar_strings=self.column_config_with_df.keep_template_scalar_strings,
         )
 
 
