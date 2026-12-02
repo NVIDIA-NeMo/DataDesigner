@@ -140,6 +140,27 @@ def test_load_dataset_selects_native_dtypes(
             lazy.pd.testing.assert_frame_equal(actual[scalar_columns], expected)
 
 
+@pytest.mark.parametrize("dtype_backend", ["numpy_nullable", None])
+def test_load_dataset_preserves_incompatible_native_scalars(
+    tmp_path: Path,
+    stub_dataset_creation_results: DatasetCreationResults,
+    dtype_backend: str | None,
+) -> None:
+    plan = JsonStoragePlan(columns={"payload": [[]]})
+    storage = ArtifactStorage(artifact_path=tmp_path, json_storage=plan)
+    scores = [2**53 + 1, 0.5]
+    for batch_number, score in enumerate(scores):
+        batch = lazy.pd.DataFrame({"score": [score], "payload": [{"batch": batch_number}]})
+        storage.write_batch_to_parquet_file(batch_number, batch, BatchStage.FINAL_RESULT)
+    stub_dataset_creation_results.artifact_storage = storage
+
+    result = stub_dataset_creation_results.load_dataset(dtype_backend=dtype_backend)
+
+    assert result["score"].tolist() == scores
+    assert [type(value) for value in result["score"]] == [int, float]
+    assert result["payload"].tolist() == [{"batch": 0}, {"batch": 1}]
+
+
 @pytest.mark.parametrize("has_artifacts", [False, True])
 def test_load_dataset_rejects_unknown_dtype_backend(
     tmp_path: Path, stub_dataset_creation_results: DatasetCreationResults, has_artifacts: bool
