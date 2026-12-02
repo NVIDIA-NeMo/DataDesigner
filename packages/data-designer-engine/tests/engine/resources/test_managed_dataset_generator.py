@@ -138,9 +138,9 @@ def test_german_sex_labels_are_normalized_before_filtering(tmp_path: Path, sex: 
 def test_project_available_columns_and_filter_on_omitted_column(tmp_path: Path) -> None:
     dataset_dir = tmp_path / "datasets"
     dataset_dir.mkdir()
-    lazy.pd.DataFrame({"age": [30, 40], "persona": ["A", "B"]}).to_parquet(dataset_dir / "en_US.parquet")
+    lazy.pd.DataFrame({"AGE": [30, 40], "İD": [1, 2], "persona": ["A", "B"]}).to_parquet(dataset_dir / "en_US.parquet")
     generator = ManagedDatasetGenerator(LocalPersonReader(tmp_path), "en_US")
 
-    result = generator.generate_samples(size=2, evidence={"persona": "A"}, columns=["age", "middle_name"])
+    result = generator.generate_samples(size=2, evidence={"persona": "A"}, columns=["age", "İD", "middle_name"])
 
-    assert result.to_dict(orient="list") == {"age": [30]}
+    assert result.to_dict(orient="list") == {"AGE": [30], "İD": [1]}

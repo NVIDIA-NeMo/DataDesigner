@@ -131,7 +131,12 @@ class PeopleGenFromDataset(PeopleGen):
         kw["age"] = self._get_ages(kw.pop("age_range", DEFAULT_AGE_RANGE))
 
         fields = PII_FIELDS + PERSONA_FIELDS if with_synthetic_personas else PII_FIELDS
-        df = self._engine.generate_samples(size=n, evidence=kw, columns=fields).dropna(axis=1, how="all")
+        # Injected generators may implement the original (size, evidence) sampling interface.
+        if type(self._engine) is ManagedDatasetGenerator:
+            df = self._engine.generate_samples(size=n, evidence=kw, columns=fields)
+        else:
+            df = self._engine.generate_samples(size=n, evidence=kw)
+        df = df.dropna(axis=1, how="all")
 
         # We need this for derived fields.
         df["locale"] = self.locale

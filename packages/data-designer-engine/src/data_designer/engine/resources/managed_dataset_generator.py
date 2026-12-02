@@ -23,6 +23,11 @@ class ManagedDatasetGenerator:
         *,
         columns: list[str] | None = None,
     ) -> pd.DataFrame:
+        """Sample matching rows, optionally returning only the requested source columns.
+
+        Column names are matched case-insensitively and returned with their source spelling.
+        A projection must match at least one source column. Evidence may reference omitted columns.
+        """
         parameters = []
         uri = self._person_reader.get_dataset_uri(self._locale)
         source = f"'{uri}'"
@@ -34,7 +39,7 @@ class ManagedDatasetGenerator:
         projection = "*"
         if columns is not None:
             # Locale datasets can have different subsets of the requested fields.
-            projection = "columns(lambda c: list_contains(?, c))"
+            projection = "columns(lambda c: list_contains(list_transform(?, lambda name: lower(name)), lower(c)))"
             parameters.append(columns)
         query = f"select {projection} from {source}"
         if evidence:
