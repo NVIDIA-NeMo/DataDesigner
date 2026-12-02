@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import data_designer.lazy_heavy_imports as lazy
+from data_designer.config.analysis.dataset_profiler import DatasetProfilerResults
 from data_designer.config.column_configs import CustomColumnConfig, ExpressionColumnConfig, SamplerColumnConfig
 from data_designer.config.config_builder import DataDesignerConfigBuilder
 from data_designer.config.custom_column import custom_column_generator
@@ -1108,7 +1109,7 @@ def test_composite_workflow_resume_if_possible_reruns_stages_when_keep_template_
     stub_artifact_path: Path,
     stub_model_providers: list[ModelProvider],
     stub_model_configs: list[ModelConfig],
-    stub_dataset_profiler_results,
+    stub_dataset_profiler_results: DatasetProfilerResults,
     prior_status: str,
 ) -> None:
     data_designer = _data_designer(stub_artifact_path, stub_model_providers)
@@ -1138,7 +1139,7 @@ def test_composite_workflow_resume_always_rejects_keep_template_scalar_strings_c
     stub_artifact_path: Path,
     stub_model_providers: list[ModelProvider],
     stub_model_configs: list[ModelConfig],
-    stub_dataset_profiler_results,
+    stub_dataset_profiler_results: DatasetProfilerResults,
 ) -> None:
     data_designer = _data_designer(stub_artifact_path, stub_model_providers)
     create_mock = _patch_create(data_designer, stub_dataset_profiler_results)
