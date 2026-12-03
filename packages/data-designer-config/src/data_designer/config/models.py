@@ -656,11 +656,23 @@ class ModelConfig(ConfigBase):
     provider: str
     skip_health_check: bool = False
     api: Literal["chat-completions", "responses"] = "chat-completions"
+    max_connections: int | None = Field(default=None, ge=1)
+    max_keepalive_connections: int | None = Field(default=None, ge=1)
 
     @model_validator(mode="after")
     def validate_api_generation_type(self) -> Self:
         if self.api == "responses" and self.generation_type != GenerationType.CHAT_COMPLETION:
             raise ValueError("api=responses requires chat-completion inference parameters.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_connection_limits(self) -> Self:
+        if (
+            self.max_keepalive_connections is not None
+            and self.max_connections is not None
+            and self.max_keepalive_connections > self.max_connections
+        ):
+            raise ValueError("max_keepalive_connections must not exceed max_connections")
         return self
 
     @property

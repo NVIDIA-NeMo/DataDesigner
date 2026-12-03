@@ -54,6 +54,8 @@ class HttpModelClient(ABC):
         max_parallel_requests: int = 32,
         timeout_s: float = 60.0,
         concurrency_mode: ClientConcurrencyMode = ClientConcurrencyMode.SYNC,
+        max_connections: int | None = None,
+        max_keepalive_connections: int | None = None,
         transport: RetryTransport | None = None,
         sync_client: httpx.Client | None = None,
         async_client: httpx.AsyncClient | None = None,
@@ -69,10 +71,24 @@ class HttpModelClient(ABC):
         self._timeout_s = timeout_s
         self._retry_config = retry_config
         self._mode: ClientConcurrencyMode = concurrency_mode
-        self._shard_count = min(16, max(1, max_parallel_requests))
 
-        pool_max = max(_MIN_MAX_CONNECTIONS, _POOL_MAX_MULTIPLIER * max_parallel_requests)
-        pool_keepalive = max(_MIN_KEEPALIVE_CONNECTIONS, max_parallel_requests)
+        pool_max = (
+            max_connections
+            if max_connections is not None
+            else max(_MIN_MAX_CONNECTIONS, _POOL_MAX_MULTIPLIER * max_parallel_requests)
+        )
+        pool_keepalive = (
+            max_keepalive_connections
+            if max_keepalive_connections is not None
+            else min(pool_max, max(_MIN_KEEPALIVE_CONNECTIONS, max_parallel_requests))
+        )
+        if pool_max < 1:
+            raise ValueError("max_connections must be at least 1")
+        if pool_keepalive < 1:
+            raise ValueError("max_keepalive_connections must be at least 1")
+        if pool_keepalive > pool_max:
+            raise ValueError("max_keepalive_connections must not exceed max_connections")
+        self._shard_count = min(16, max(1, max_parallel_requests), pool_max, pool_keepalive)
         self._limits = lazy.httpx.Limits(
             max_connections=pool_max,
             max_keepalive_connections=pool_keepalive,
@@ -90,7 +106,7 @@ class HttpModelClient(ABC):
 
     @property
     def limits(self) -> httpx.Limits:
-        """Connection pool limits derived from ``max_parallel_requests`` at construction time."""
+        """Effective transport pool limits, including any independent overrides supplied at construction."""
         return self._limits
 
     @abstractmethod

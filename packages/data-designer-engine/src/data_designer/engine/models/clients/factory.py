@@ -84,6 +84,8 @@ def create_model_client(
             max_parallel_requests=max_parallel,
             timeout_s=timeout_s,
             concurrency_mode=client_concurrency_mode,
+            max_connections=model_config.max_connections,
+            max_keepalive_connections=model_config.max_keepalive_connections,
         )
     elif provider.provider_type == "anthropic":
         client = AnthropicClient(
@@ -94,6 +96,8 @@ def create_model_client(
             max_parallel_requests=max_parallel,
             timeout_s=timeout_s,
             concurrency_mode=client_concurrency_mode,
+            max_connections=model_config.max_connections,
+            max_keepalive_connections=model_config.max_keepalive_connections,
         )
     else:
         raise DataDesignerError(

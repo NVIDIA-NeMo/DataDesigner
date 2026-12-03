@@ -52,7 +52,7 @@ CONFIG_HASH_ALGO = "sha256"
 #                                      : auth + env, not data identity
 # ---------------------------------------------------------------------------
 _EXCLUDED_TOP_LEVEL_KEYS: frozenset[str] = frozenset({"profilers"})
-_EXCLUDED_MODEL_KEYS: frozenset[str] = frozenset({"skip_health_check"})
+_EXCLUDED_MODEL_KEYS: frozenset[str] = frozenset({"skip_health_check", "max_connections", "max_keepalive_connections"})
 _EXCLUDED_INFERENCE_KEYS: frozenset[str] = frozenset({"max_parallel_requests", "timeout"})
 _EXCLUDED_TOOL_CONFIG_KEYS: frozenset[str] = frozenset({"timeout_sec"})
 _EXCLUDED_HF_SEED_KEYS: frozenset[str] = frozenset({"token", "endpoint"})
