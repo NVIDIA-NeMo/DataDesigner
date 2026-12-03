@@ -31,7 +31,8 @@ members = [
 [tool.uv]
 # IMPORTANT: This root is NOT a package. It only defines workspace configuration.
 package = false
-required-version = ">=0.13.4"
+# Authoritative uv version for local development and CI; setup-uv reads this value.
+required-version = "0.13.4"
 # Minimum versions for transitive dependencies with known security vulnerabilities.
 constraint-dependencies = [
     "anyio>=4.14.2",

@@ -14,6 +14,10 @@ For the contribution workflow (issues, PRs, agent-assisted development), see [CO
 - **[uv](https://docs.astral.sh/uv/getting-started/installation/)** for dependency management
 - **[GNU Make](https://www.gnu.org/software/make/)** for common tasks
 
+uv is pinned by the workspace [`pyproject.toml`](pyproject.toml)'s `[tool.uv].required-version`,
+and the CI `astral-sh/setup-uv` steps read that declaration. To bump uv, update that single value,
+refresh `uv.lock`, and do not add `version:` inputs to individual workflows.
+
 ## Local Setup
 
 ### Clone and Install

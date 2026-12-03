@@ -143,7 +143,7 @@ jobs:
         # Keep v8.1.0 until manual workflow dispatch is verified on newer releases.
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.4"
+          working-directory: website
           prune-cache: true
 
       - name: Set up Python
@@ -236,7 +236,7 @@ jobs:
         # Keep v8.1.0 until manual workflow dispatch is verified on newer releases.
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.13.4"
+          working-directory: website
           prune-cache: true
 
       - name: Set up Python

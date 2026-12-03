@@ -30,7 +30,8 @@ env = [
 
 [tool.uv]
 package = true
-required-version = ">=0.13.4"
+# Must match the workspace root uv pin.
+required-version = "0.13.4"
 # Runtime security floors mirror the root pyproject.toml; update both when raising a shared floor.
 constraint-dependencies = [
   "anyio>=4.14.2",
