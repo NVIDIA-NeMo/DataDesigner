@@ -633,3 +633,31 @@ def test_normalize_decimal_fields_skips_boolean_schemas() -> None:
     data = {"total": 1, "item": {"name": "pen", "price": 1}, "items": [], "note": "memo"}
 
     assert validate(data, schema, pruning=True)["note"] == "memo"
+
+
+def test_normalize_referenced_decimal_fields() -> None:
+    """A Decimal schema reached through a `$ref` is rounded like an inline one."""
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    schema = {
+        "type": "object",
+        "$defs": {"Price": price},
+        "properties": {
+            "price": {"$ref": "#/$defs/Price"},
+            "tip": {"anyOf": [{"$ref": "#/$defs/Price"}, {"type": "null"}]},
+        },
+    }
+
+    assert validate({"price": 1.257, "tip": "2.50"}, schema) == {"price": 1.26, "tip": 2.5}
+
+
+def test_one_of_match_is_checked_before_rounding() -> None:
+    """Rounding the selected oneOf branch doesn't make another branch match too."""
+    item = model_json_schema(_LineItem)
+    schema = {
+        "oneOf": [
+            {"type": "object", "properties": {"price": item["properties"]["price"]}, "required": ["price"]},
+            {"const": {"price": 1.26}},
+        ]
+    }
+
+    assert validate({"price": 1.257}, schema, pruning=True) == {"price": 1.26}

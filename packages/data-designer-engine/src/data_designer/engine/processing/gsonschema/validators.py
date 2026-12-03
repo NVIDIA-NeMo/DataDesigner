@@ -7,6 +7,7 @@ import functools
 import logging
 import re
 from collections.abc import Iterator
+from contextvars import ContextVar
 from copy import deepcopy
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, overload
@@ -24,6 +25,9 @@ def _get_default_validator() -> type:
 
 
 logger = logging.getLogger(__name__)
+
+# Off while checking that a oneOf result matches exactly one branch, so rounding can't make another branch match.
+_round_decimals: ContextVar[bool] = ContextVar("_round_decimals", default=True)
 
 
 def prune_additional_properties(
@@ -74,19 +78,19 @@ def _validate_alternatives_with_pruning(
 ) -> Iterator[Any]:
     """Prefer unchanged matches, falling back to isolated pruning candidates."""
     errors = []
-    unpruned_matches: list[DataObjectT] = []
-    pruned_matches: list[DataObjectT] = []
+    unpruned_matches: list[tuple[int, DataObjectT]] = []
+    pruned_matches: list[tuple[int, DataObjectT]] = []
     for index, subschema in enumerate(alternatives):
         candidate = deepcopy(instance)
         candidate_errors = list(validator.descend(candidate, subschema, schema_path=index))
         if candidate_errors:
             errors.extend(candidate_errors)
         elif candidate == instance:
-            unpruned_matches.append(candidate)
+            unpruned_matches.append((index, candidate))
             if keyword == "anyOf":
                 return
         else:
-            pruned_matches.append(candidate)
+            pruned_matches.append((index, candidate))
 
     matches = unpruned_matches or pruned_matches
     if not matches:
@@ -103,16 +107,25 @@ def _validate_alternatives_with_pruning(
         strict_validator = validator.evolve(
             schema={"$schema": _get_default_validator().META_SCHEMA["$id"], "oneOf": alternatives}
         )
-        final_errors = list(strict_validator.iter_errors(matches[0]))
+        index, selected = matches[0]
+        if _round_decimals.get():
+            # Check the branch's own result before any Decimal rounding.
+            selected = deepcopy(instance)
+            token = _round_decimals.set(False)
+            try:
+                list(validator.descend(selected, alternatives[index], schema_path=index))
+            finally:
+                _round_decimals.reset(token)
+        final_errors = list(strict_validator.iter_errors(selected))
         if final_errors:
             yield from final_errors
             return
 
     if isinstance(instance, dict):
         instance.clear()
-        instance.update(matches[0])
+        instance.update(matches[0][1])
     elif isinstance(instance, list):
-        instance[:] = matches[0]
+        instance[:] = matches[0][1]
 
 
 def _validate_any_of_with_pruning(
@@ -235,16 +248,32 @@ def _is_valid_under(validator: Any, schema: Any, value: Any) -> bool:
     ).is_valid(value)
 
 
+def _resolve_ref(validator: Any, schema: Any) -> tuple[Any, Any]:
+    """Follow `$ref`s from the current scope, returning the validator scoped to the referenced schema."""
+    for _ in range(32):
+        ref = schema.get("$ref") if isinstance(schema, dict) else None
+        if not isinstance(ref, str) or _decimal_places(schema) is not _NOT_DECIMAL:
+            break
+        resolved = validator._resolver.lookup(ref)
+        validator, schema = validator.evolve(schema=resolved.contents, _resolver=resolved.resolver), resolved.contents
+    return validator, schema
+
+
 def _normalized_decimal(validator: Any, schema: Any, value: Any) -> Any:
     """Return a value that already passed `schema` as a rounded float if the branch it matched is a Decimal."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)) or not _round_decimals.get():
         return value
+    validator, schema = _resolve_ref(validator, schema)
     places = _decimal_places(schema)
     if places is _NOT_DECIMAL:
         alternatives = schema.get("anyOf", schema.get("oneOf")) if isinstance(schema, dict) else None
         if not isinstance(alternatives, list):
             return value
-        matches = [alternative for alternative in alternatives if _is_valid_under(validator, alternative, value)]
+        matches = [
+            _resolve_ref(validator, alternative)[1]
+            for alternative in alternatives
+            if _is_valid_under(validator, alternative, value)
+        ]
         decimal_matches = [m for m in matches if _decimal_places(m) is not _NOT_DECIMAL]
         # A value that also fits a non-Decimal branch (e.g. a string) is left unchanged.
         if not decimal_matches or len(decimal_matches) != len(matches):
