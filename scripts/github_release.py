@@ -488,9 +488,25 @@ def resolve(version: str, mode: str = "prepare", source_ref: str = "", *, read_o
                 raise portal.ReleaseError(
                     "Prepared draft belongs to another source commit; do not retarget this version."
                 )
-            # Freeze before long-running builds so a human can publish safely while preparation is running.
+            # Freeze source and opt into Kitmaker together before a human can publish during the build.
             if not read_only:
-                gh("release", "edit", tag, "--repo", release.repo, "--target", commit)
+                body = release.info.get("body") or ""
+                if KITMAKER_MANAGED not in body:
+                    body = body.rstrip() + "\n\n" + KITMAKER_MANAGED
+                with tempfile.TemporaryDirectory() as temporary:
+                    notes = Path(temporary) / "release-notes.md"
+                    notes.write_text(body)
+                    gh(
+                        "release",
+                        "edit",
+                        tag,
+                        "--repo",
+                        release.repo,
+                        "--target",
+                        commit,
+                        "--notes-file",
+                        str(notes),
+                    )
     else:
         if not release.info or release.info.get("draft"):
             raise portal.ReleaseError("Publish the reviewed GitHub draft before invoking Kitmaker.")
@@ -753,7 +769,7 @@ def stage(
             "-f",
             f"name={release.tag}",
             "-f",
-            f"body={PENDING}",
+            f"body={KITMAKER_MANAGED}\n\n{PENDING}",
             "-F",
             "generate_release_notes=true",
         )

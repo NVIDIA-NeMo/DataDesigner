@@ -47,7 +47,10 @@ four wheels and source archives, rebuilds the source archives, and installs the
 wheels together with the Slurm extra. It attaches the eight original artifacts
 and their version/commit/checksum manifest, leaving the release as a draft.
 
-Preparation preserves human notes and adds this routing marker:
+Preparation preserves human notes and adds this routing marker when it adopts
+an existing draft, alongside freezing its source, before the preflight or build.
+New drafts include the marker from creation, before any asset uploads. Publishing
+during preparation therefore keeps the release on the Kitmaker path:
 
 ```html
 <!-- data-designer-publisher: kitmaker -->

@@ -75,6 +75,7 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
         "commands": [],
         "posts": [],
         "post_times": [],
+        "upload_notes": [],
         "other_releases": [],
         "latest": None,
         "missing_files": set(),
@@ -125,7 +126,8 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                         "tag_name": "v" + VERSION,
                         "draft": True,
                         "immutable": False,
-                        "body": RELEASE.PENDING + "\n\nRelease notes",
+                        "body": next(item.removeprefix("body=") for item in command if item.startswith("body="))
+                        + "\n\nRelease notes",
                     }
                     result = state["info"]
                 elif "/collaborators/" in command[-1]:
@@ -151,6 +153,7 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                     "body": RELEASE.PENDING + "\n\nRelease notes",
                 }
             elif command[2] == "upload":
+                state["upload_notes"].append(state["info"].get("body"))
                 path = Path(command[4])
                 if (
                     state["lost_uuid"]
@@ -890,6 +893,7 @@ def test_finish_verifies_all_files_and_isolated_install_before_promoting(
     distributions: Path, remote: dict[str, Any]
 ) -> None:
     publish_draft(distributions, remote)
+    remote["info"]["body"] = f"{RELEASE.PENDING}\n\nRelease notes\n\n{RELEASE.KITMAKER_MANAGED}"
     assert invoke("finish", distributions) == 0
     command, options = remote["install"]
     assert "--no-config" in command and "--isolated" in command and "--no-project" in command
@@ -1203,8 +1207,9 @@ def test_prepare_preflight_is_read_only_and_supports_a_new_draft_tag(
 ) -> None:
     remote["existing_tag"] = False
     remote["info"] = {"id": 1, "tag_name": "v" + VERSION, "draft": True, "target_commitish": "main"}
+    original = remote["info"].copy()
     assert invoke("preflight", distributions, "--mode", "prepare") == 0
-    assert remote["info"]["target_commitish"] == "main"
+    assert remote["info"] == original
     assert not remote["posts"] and not remote["assets"]
     assert not any(command[1:3] == ["release", "edit"] for command in remote["commands"])
 
@@ -1544,6 +1549,41 @@ def test_secret_environment_rejects_unrestricted_and_protected_branches_modes(
     for policy in (None, {"protected_branches": True, "custom_branch_policies": False}):
         remote["environment"]["deployment_branch_policy"] = policy
         assert invoke("resolve", distributions) == 1
+    assert not remote["posts"]
+
+
+@pytest.mark.parametrize(
+    "notes", [None, "", "Human release notes\nwith reviewed details", "Notes\n\n" + RELEASE.KITMAKER_MANAGED]
+)
+def test_ui_draft_published_during_preparation_keeps_kitmaker_routing(
+    notes: str | None, distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote["info"] = {"id": 7, "tag_name": "v" + VERSION, "draft": True, "body": notes, "target_commitish": "main"}
+    for _ in range(2):
+        assert invoke("resolve", distributions) == 0
+        assert remote["info"]["body"].count(RELEASE.KITMAKER_MANAGED) == 1
+    assert remote["info"]["body"].startswith(notes or "")
+    assert remote["info"]["target_commitish"] == COMMIT
+    assert remote["info"]["draft"]
+    assert not remote["assets"] and not remote["posts"]
+
+    # Publish before the preparation run has built or staged any artifacts.
+    remote["info"]["draft"] = False
+    publication_event(distributions, monkeypatch)
+    assert invoke("resolve", distributions, "--mode", "publish") == 0
+    assert invoke("reuse", distributions) == 0
+    assert "reused=false" in (distributions / "outputs").read_text()
+    assert invoke("stage", distributions, "--mode", "publish") == 0
+    assert invoke("publish", distributions) == 0
+    assert len(remote["posts"]) == 8
+
+
+def test_new_draft_has_kitmaker_routing_before_any_assets_upload(distributions: Path, remote: dict[str, Any]) -> None:
+    assert invoke("stage", distributions) == 0
+    assert len(remote["upload_notes"]) == 9
+    assert all(RELEASE.KITMAKER_MANAGED in notes for notes in remote["upload_notes"])
+    assert remote["info"]["body"].count(RELEASE.KITMAKER_MANAGED) == 1
+    assert remote["info"]["draft"]
     assert not remote["posts"]
 
 
