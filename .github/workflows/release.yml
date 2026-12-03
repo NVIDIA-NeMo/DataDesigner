@@ -355,10 +355,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
           PROMOTED_LATEST: ${{ steps.promote.outputs.latest }}
+          RELEASE_SOURCE_SHA: ${{ needs.resolve.outputs.commit }}
         run: |
           if [ "$PROMOTED_LATEST" = true ]; then
             gh workflow run build-fern-docs.yml --repo "$GITHUB_REPOSITORY" --ref main \
-              -f release_tag="$RELEASE_TAG" -f source_ref="$RELEASE_TAG"
+              -f release_tag="$RELEASE_TAG" -f source_ref="$RELEASE_SOURCE_SHA"
           fi
-          gh workflow run pack-tutorials.yml --repo "$GITHUB_REPOSITORY" --ref main -f release_tag="$RELEASE_TAG"
-          gh workflow run health-checks.yml --repo "$GITHUB_REPOSITORY" --ref main -f release_tag="$RELEASE_TAG"
+          gh workflow run pack-tutorials.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f release_tag="$RELEASE_TAG" -f source_sha="$RELEASE_SOURCE_SHA"
+          gh workflow run health-checks.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f release_tag="$RELEASE_TAG" -f source_sha="$RELEASE_SOURCE_SHA"

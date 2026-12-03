@@ -80,6 +80,7 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
         "latest": None,
         "missing_files": set(),
         "absent_status": {},
+        "absent_body": {},
         "project_overrides": {},
         "project_ids": {name: index for index, name in enumerate(RELEASE.portal.PROJECTS, 1)},
         "project_owner": "owner@nvidia.com",
@@ -126,6 +127,7 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                         "tag_name": "v" + VERSION,
                         "draft": True,
                         "immutable": False,
+                        "prerelease": "prerelease=true" in command,
                         "body": next(item.removeprefix("body=") for item in command if item.startswith("body="))
                         + "\n\nRelease notes",
                     }
@@ -170,6 +172,10 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                     state["latest"] = command[3]
                 elif "--latest=false" in command and state["latest"] == command[3]:
                     state["latest"] = None
+                if "--prerelease=true" in command:
+                    state["info"]["prerelease"] = True
+                elif "--prerelease=false" in command:
+                    state["info"]["prerelease"] = False
                 if "--target" in command:
                     state["info"]["target_commitish"] = command[command.index("--target") + 1]
                 if "--draft=false" in command:
@@ -254,7 +260,9 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                 return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
             if command[-1].startswith(("https://pypi.org/", "https://pypi.nvidia.com/")):
                 status = state["absent_status"].get(command[-1].split("/")[2], 200)
-                body = output(command) if status == 200 else b""
+                body = state["absent_body"].get(command[-1].split("/")[2])
+                if body is None:
+                    body = output(command) if status == 200 else b""
                 return subprocess.CompletedProcess(command, 0, body + f"\n{status}".encode(), b"")
             assert "input" not in kwargs, "Portal credentials must never reach the artifact host"
             result = state["assets"][command[-1].rsplit("/", 1)[-1]]
@@ -309,13 +317,14 @@ def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, An
                 files.pop()
             if state["index_bad_hash"] and url.startswith("https://test.pypi.org/"):
                 files[0]["digests"]["sha256"] = "0" * 64
-            return json.dumps({"urls": files}).encode()
+            return json.dumps({"info": {"name": project, "version": VERSION}, "urls": files}).encode()
         project = url.split("/")[3]
-        return "\n".join(
-            f'<a href="{item["filename"]}#sha256={"0" * 64 if state["index_bad_hash"] else item["sha256"]}">file</a>'
+        listing = "\n".join(
+            f'<a href="{item["filename"]}#sha256={"0" * 64 if state["index_bad_hash"] else item["sha256"]}">{item["filename"]}</a>'
             for item in manifest["artifacts"]
             if item["project"] == project and item["filename"] not in state["missing_files"]
-        ).encode()
+        )
+        return f"<!DOCTYPE html><html><body>{listing}</body></html>".encode()
 
     monkeypatch.setattr(RELEASE.subprocess, "run", execute)
     monkeypatch.setattr(RELEASE.subprocess, "check_output", output)
@@ -900,7 +909,7 @@ def test_finish_verifies_all_files_and_isolated_install_before_promoting(
     assert "data-designer[slurm]==1.2.3" in command
     assert Path(options["cwd"]) != ROOT
     assert "PyPI publication is pending" not in remote["info"]["body"]
-    assert remote["info"]["body"] == f"Release notes\n\n{RELEASE.KITMAKER_MANAGED}"
+    assert remote["info"]["body"] == f"Release notes\n\n{RELEASE.KITMAKER_MANAGED}\n\n{RELEASE.VERIFIED}"
     assert "--prerelease=false" in remote["commands"][-1]
 
 
@@ -928,7 +937,7 @@ def test_promotion_preserves_notes_edited_during_verification(distributions: Pat
     release = RELEASE.GitHubRelease(VERSION, distributions)
     remote["info"]["body"] = "Updated by a maintainer\n\n" + RELEASE.PENDING
     RELEASE.finish(release, VERSION)
-    assert remote["info"]["body"].strip() == "Updated by a maintainer"
+    assert remote["info"]["body"].strip() == "Updated by a maintainer\n\n" + RELEASE.VERIFIED
 
 
 def test_staging_preserves_notes_edited_while_assets_are_uploaded(
@@ -1793,3 +1802,110 @@ def test_rediscovered_owner_cannot_bypass_an_unknown_upload(distributions: Path,
     assert invoke("discover-projects", distributions) == 0
     assert invoke("publish", distributions / "fresh") == 1
     assert sum(post["payload"][0]["upload"] for post in remote["posts"]) == 1
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_stable_release_remains_provisional_until_verification(
+    existing: bool, distributions: Path, remote: dict[str, Any]
+) -> None:
+    remote["latest"] = "v1.2.2"
+    if existing:
+        remote["info"] = {"id": 7, "tag_name": "v" + VERSION, "draft": True, "body": "Reviewed notes"}
+        assert invoke("resolve", distributions) == 0
+        assert remote["info"]["prerelease"]
+    publish_draft(distributions, remote)
+    assert remote["info"]["prerelease"]
+    assert remote["latest"] == "v1.2.2"
+    remote["inaccessible_projects"].add(4)
+    assert invoke("preflight", distributions, "--mode", "publish") == 1
+    assert remote["info"]["prerelease"] and remote["latest"] == "v1.2.2"
+    assert RELEASE.VERIFIED not in remote["info"]["body"]
+    remote["inaccessible_projects"].clear()
+    assert invoke("finish", distributions) == 0
+    assert not remote["info"]["prerelease"]
+    assert remote["latest"] == "v" + VERSION
+    assert RELEASE.VERIFIED in remote["info"]["body"]
+
+
+def test_direct_ui_stable_release_is_provisional_before_environment_failure(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    remote["info"] = {
+        "id": 7,
+        "tag_name": "v" + VERSION,
+        "draft": False,
+        "prerelease": False,
+        "body": "Notes\n\n" + RELEASE.KITMAKER_MANAGED,
+    }
+    remote["latest"] = "v" + VERSION
+    remote["environment"]["protection_rules"] = [{"type": "required_reviewers"}]
+    assert invoke("resolve", distributions, "--mode", "publish") == 1
+    assert remote["info"]["prerelease"]
+    assert remote["latest"] != "v" + VERSION
+    assert RELEASE.PENDING in remote["info"]["body"]
+    assert RELEASE.VERIFIED not in remote["info"]["body"]
+    assert not remote["posts"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<html><body>Maintenance</body></html>",
+        b"<html><body><a href='/login'>Log in</a></body></html>",
+        b"<html><body></body></html>",
+        b'{"error": "temporarily unavailable"}',
+        b"<html><body><a href='other-1.0.0.tar.gz#sha256=" + b"a" * 64 + b"'>other-1.0.0.tar.gz</a></body></html>",
+        b"<html><body><a href='data_designer_config-1.0.0.tar.gz#sha256="
+        + b"a" * 64
+        + b"'>data_designer_config-1.0.0.tar.gz</a>",
+        b"<html><body><a href='data_designer_config-1.0.0.tar.gz'>data_designer_config-1.0.0.tar.gz</a></body></html>",
+    ],
+)
+def test_unexpected_http_200_index_blocks_a_fresh_single_file_upload(
+    body: bytes, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    filename = f"data_designer_config-{VERSION}.tar.gz"
+    remote["missing_files"].add(filename)
+    remote["failed_uuids"].add(2)
+    assert invoke("publish", distributions, "--artifact", filename) == 1
+    posted = len(remote["posts"])
+    remote["absent_status"]["pypi.org"] = 404
+    remote["absent_body"]["pypi.nvidia.com"] = body
+    assert invoke("publish", distributions / "retry", "--artifact", filename, "--publication-attempt", "2") == 1
+    assert len(remote["posts"]) == posted
+
+
+def test_confirmed_absence_on_both_indexes_allows_the_deliberate_retry(
+    distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    filename = f"data_designer_config-{VERSION}.tar.gz"
+    remote["missing_files"].add(filename)
+    remote["failed_uuids"].add(2)
+    assert invoke("publish", distributions, "--artifact", filename) == 1
+    posted = len(remote["posts"])
+    remote["absent_status"] = {"pypi.org": 404, "pypi.nvidia.com": 404}
+    assert invoke("publish", distributions / "retry", "--artifact", filename, "--publication-attempt", "2") == 0
+    assert len(remote["posts"]) == posted + 1
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"info": {"name": "wrong-package", "version": VERSION}, "urls": []},
+        {"info": {"name": "data-designer-config", "version": "9.9.9"}, "urls": []},
+        {"info": {"name": "data-designer-config", "version": VERSION}, "urls": {}},
+        {"info": {"name": "data-designer-config", "version": VERSION}, "urls": [None]},
+        {"urls": []},
+    ],
+)
+def test_unexpected_pypi_metadata_does_not_confirm_absence(
+    metadata: dict[str, Any], distributions: Path, remote: dict[str, Any]
+) -> None:
+    remote["absent_body"]["pypi.org"] = json.dumps(metadata).encode()
+    remote["absent_status"]["pypi.nvidia.com"] = 404
+    artifact = {"project": "data-designer-config", "filename": f"data_designer_config-{VERSION}.tar.gz"}
+    with pytest.raises(RELEASE.portal.ReleaseError, match="Malformed PyPI metadata"):
+        RELEASE.verify_absent(artifact, VERSION)
+    assert not remote["posts"]

@@ -10,6 +10,11 @@ on:
         required: false
         type: string
 
+      source_sha:
+        description: "Verified source commit SHA; defaults to the explicit release tag or workflow ref"
+        required: false
+        type: string
+
 permissions: {}
 
 jobs:
@@ -18,7 +23,7 @@ jobs:
       github.event_name != 'release' || !contains(github.event.release.body, '<!-- data-designer-publisher: kitmaker -->')
     uses: ./.github/workflows/build-notebooks.yml
     with:
-      checkout_ref: ${{ inputs.release_tag || '' }}
+      checkout_ref: ${{ inputs.source_sha || (inputs.release_tag && format('refs/tags/{0}', inputs.release_tag)) || github.ref }}
     permissions:
       actions: read
       contents: write
@@ -82,7 +87,8 @@ jobs:
       - name: Upload zip file as release asset
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ steps.get_release.outputs.tag }}" "${{ env.ZIP_FILE_NAME }}" --repo "$GITHUB_REPOSITORY"
+          RELEASE_TAG: ${{ steps.get_release.outputs.tag }}
+        run: gh release upload "$RELEASE_TAG" "$ZIP_FILE_NAME" --repo "$GITHUB_REPOSITORY"
 
       - name: Cleanup
         if: always()

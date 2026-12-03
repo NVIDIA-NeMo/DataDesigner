@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from uuid import UUID
 
 import kitmaker_release as portal
@@ -32,6 +32,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 MANIFEST = "kitmaker-manifest.json"
 KITMAKER_MANAGED = "<!-- data-designer-publisher: kitmaker -->"
+VERIFIED = "<!-- kitmaker-publication-verified -->"
 PENDING = "<!-- kitmaker-publication-pending -->\nPyPI publication is pending.\n<!-- /kitmaker-publication-pending -->"
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:(?:a|b|rc|\.post|\.dev)\d+)?")
 
@@ -125,6 +126,29 @@ class GitHubRelease:
                 or b"[]"
             )
             self.assets = {item["name"] for page in pages for item in page}
+
+    def mark_pending(self, commit: str = "") -> None:
+        """Keep unverified releases provisional until index and installation checks pass."""
+        body = self.info.get("body") or ""
+        for marker in (KITMAKER_MANAGED, PENDING):
+            if marker not in body:
+                body = body.rstrip() + "\n\n" + marker
+        with tempfile.TemporaryDirectory() as temporary:
+            notes = Path(temporary) / "release-notes.md"
+            notes.write_text(body)
+            target = ["--target", commit] if commit else []
+            gh(
+                "release",
+                "edit",
+                self.tag,
+                "--repo",
+                self.repo,
+                "--notes-file",
+                str(notes),
+                "--prerelease=true",
+                "--latest=false",
+                *target,
+            )
 
     def download(self, name: str) -> bytes:
         """Download exactly one named release asset."""
@@ -479,7 +503,6 @@ def resolve(version: str, mode: str = "prepare", source_ref: str = "", *, read_o
     if request and request["head_sha"] != commit:
         raise portal.ReleaseError("Release tag changed after the human publication event.")
     check_source(version, commit)
-    check_environment("kitmaker")
     if mode == "prepare":
         if release.info and not release.info.get("draft"):
             raise portal.ReleaseError("This release is already published; use retry or validate instead.")
@@ -488,30 +511,20 @@ def resolve(version: str, mode: str = "prepare", source_ref: str = "", *, read_o
                 raise portal.ReleaseError(
                     "Prepared draft belongs to another source commit; do not retarget this version."
                 )
-            # Freeze source and opt into Kitmaker together before a human can publish during the build.
             if not read_only:
-                body = release.info.get("body") or ""
-                if KITMAKER_MANAGED not in body:
-                    body = body.rstrip() + "\n\n" + KITMAKER_MANAGED
-                with tempfile.TemporaryDirectory() as temporary:
-                    notes = Path(temporary) / "release-notes.md"
-                    notes.write_text(body)
-                    gh(
-                        "release",
-                        "edit",
-                        tag,
-                        "--repo",
-                        release.repo,
-                        "--target",
-                        commit,
-                        "--notes-file",
-                        str(notes),
-                    )
+                release.mark_pending(commit)
     else:
         if not release.info or release.info.get("draft"):
             raise portal.ReleaseError("Publish the reviewed GitHub draft before invoking Kitmaker.")
         if os.environ.get("GITHUB_EVENT_NAME") == "release" and os.environ.get("GITHUB_SHA") != commit:
             raise portal.ReleaseError("Release tag changed after the human publication event.")
+        if (
+            mode == "publish"
+            and not read_only
+            and (MANIFEST not in release.assets or PENDING in (release.info.get("body") or ""))
+        ):
+            release.mark_pending()
+    check_environment("kitmaker")
     output = f"version={version}\ntag={tag}\ncommit={commit}\nmode={mode}\n"
     with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
         stream.write(output)
@@ -765,7 +778,7 @@ def stage(
             "-F",
             "draft=true",
             "-F",
-            f"prerelease={str(prerelease(version)).lower()}",
+            "prerelease=true",
             "-f",
             f"name={release.tag}",
             "-f",
@@ -783,29 +796,87 @@ def stage(
         else:
             release.upload(path)
     release.refresh()
-    body = release.info.get("body", "")
-    if KITMAKER_MANAGED not in body:
-        body = body.rstrip() + "\n\n" + KITMAKER_MANAGED
-    if PENDING not in body:
-        body = body.rstrip() + "\n\n" + PENDING
-    notes = directory / "release-notes.md"
-    notes.write_text(body)
-    target = ["--target", manifest["commit"]] if draft else []
-    gh("release", "edit", release.tag, "--repo", release.repo, "--notes-file", str(notes), "--latest=false", *target)
+    release.mark_pending(manifest["commit"] if draft else "")
 
 
 class IndexLinks(HTMLParser):
-    """Collect artifact URLs from a PEP 503 index without executing its content."""
+    """Collect artifact links and recognize complete package listings."""
 
     links: list[str]
+    anchors: list[tuple[str, str]]
+    opened: set[str]
+    closed: set[str]
+    current_link: str | None
+    current_text: list[str]
+    malformed: bool
 
     def __init__(self) -> None:
         super().__init__()
         self.links = []
+        self.anchors = []
+        self.opened = set()
+        self.closed = set()
+        self.current_link = None
+        self.current_text = []
+        self.malformed = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "a" and (href := dict(attrs).get("href")):
-            self.links.append(href)
+        self.opened.add(tag)
+        if tag == "a":
+            href = dict(attrs).get("href")
+            if self.current_link is not None or not href:
+                self.malformed = True
+            self.current_link = href
+            self.current_text = []
+            if href:
+                self.links.append(href)
+
+    def handle_data(self, data: str) -> None:
+        if self.current_link is not None:
+            self.current_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        self.closed.add(tag)
+        if tag == "a":
+            if self.current_link is None:
+                self.malformed = True
+            else:
+                self.anchors.append((self.current_link, "".join(self.current_text)))
+            self.current_link = None
+
+    def get_project_filenames(self, project: str) -> set[str]:
+        """Require a complete NVIDIA listing of hashed distributions for this exact package."""
+        error = "Unrecognized NVIDIA package listing; cannot prove artifact absence."
+        if (
+            self.malformed
+            or self.current_link is not None
+            or not self.anchors
+            or len(self.links) != len(self.anchors)
+            or not {"html", "body"} <= self.opened & self.closed
+        ):
+            raise portal.ReleaseError(error)
+        filenames = set()
+        for href, text in self.anchors:
+            link = urlsplit(urljoin(f"https://pypi.nvidia.com/{project}/", href))
+            filename = unquote(Path(link.path).name)
+            if filename.endswith(".whl") and len(filename[:-4].split("-")) in {5, 6}:
+                distribution = filename.partition("-")[0]
+            elif filename.endswith(".tar.gz"):
+                distribution, _, version = filename[:-7].rpartition("-")
+                if not version:
+                    raise portal.ReleaseError(error)
+            else:
+                raise portal.ReleaseError(error)
+            if (
+                link.scheme != "https"
+                or not link.netloc
+                or text.strip() != filename
+                or re.sub(r"[-_.]+", "-", distribution).lower() != project
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", parse_qs(link.fragment).get("sha256", [""])[0])
+            ):
+                raise portal.ReleaseError(error)
+            filenames.add(filename)
+        return filenames
 
 
 def absent_index_metadata(url: str) -> bytes | None:
@@ -840,8 +911,16 @@ def verify_absent(artifact: dict[str, Any], version: str) -> None:
     project, filename = artifact["project"], artifact["filename"]
     pypi = absent_index_metadata(f"https://pypi.org/pypi/{project}/{version}/json")
     if pypi is not None:
-        urls = json.loads(pypi)["urls"]
-        if not isinstance(urls, list) or any(not isinstance(item.get("filename"), str) for item in urls):
+        metadata = json.loads(pypi)
+        info = metadata.get("info")
+        urls = metadata.get("urls")
+        if (
+            not isinstance(info, dict)
+            or re.sub(r"[-_.]+", "-", str(info.get("name"))).lower() != project
+            or info.get("version") != version
+            or not isinstance(urls, list)
+            or any(not isinstance(item, dict) or not isinstance(item.get("filename"), str) for item in urls)
+        ):
             raise portal.ReleaseError("Malformed PyPI metadata; cannot prove artifact absence.")
         if any(item["filename"] == filename for item in urls):
             raise portal.ReleaseError("The selected artifact is already present on PyPI; do not resubmit it.")
@@ -849,7 +928,8 @@ def verify_absent(artifact: dict[str, Any], version: str) -> None:
     if nvidia is not None:
         links = IndexLinks()
         links.feed(nvidia.decode())
-        if any(Path(urlsplit(link).path).name == filename for link in links.links):
+        links.close()
+        if filename in links.get_project_filenames(project):
             raise portal.ReleaseError("The selected artifact is already present on NVIDIA's index; do not resubmit it.")
 
 
@@ -1017,6 +1097,8 @@ def finish(release: GitHubRelease, version: str) -> None:
     """Promote only a verified release, retaining generated and manually edited notes."""
     release.refresh()
     body = release.info.get("body", "").replace(PENDING, "").lstrip()
+    if VERIFIED not in body:
+        body = body.rstrip() + "\n\n" + VERIFIED
     notes = release.directory / "release-notes.md"
     notes.write_text(body)
     is_prerelease = prerelease(version)

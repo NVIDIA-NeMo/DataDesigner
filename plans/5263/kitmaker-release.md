@@ -45,18 +45,20 @@ Preparation adopts an existing UI draft or creates one with generated notes,
 freezes its source commit, runs the Portal access preflight, tests/builds all
 four wheels and source archives, rebuilds the source archives, and installs the
 wheels together with the Slurm extra. It attaches the eight original artifacts
-and their version/commit/checksum manifest, leaving the release as a draft.
+and their version/commit/checksum manifest, leaving the release as a draft with **Set as a pre-release** enabled, even
+for a stable package version. GitHub must keep it provisional until verification.
 
 Preparation preserves human notes and adds this routing marker when it adopts
 an existing draft, alongside freezing its source, before the preflight or build.
-New drafts include the marker from creation, before any asset uploads. Publishing
+New drafts include the marker and prerelease status from creation, before any asset uploads. Publishing
 during preparation therefore keeps the release on the Kitmaker path:
 
 ```html
 <!-- data-designer-publisher: kitmaker -->
 ```
 
-A maintainer reviews the notes and clicks **Publish release**. That is the only
+A maintainer reviews the notes, keeps **Set as a pre-release** checked, and clicks
+**Publish release**. That is the only
 production approval. A small `release-request.yml` workflow records the tag and
 its source revision without checking out code or using credentials. Only marked
 releases request Kitmaker publication. Its completion starts `release.yml` on
@@ -72,17 +74,25 @@ Kitmaker validates the exact public URLs, then publishes config, engine, base,
 and Slurm in that order. Stable Slurm validation requires the matching base
 version to exist. Verify every filename and checksum on PyPI.org and NVIDIA's
 index, then clean-install `data-designer[slurm]`. Only then remove the pending
-notice, promote eligible stable releases and dispatch follow-up automation.
+notice, add a verification marker, clear GitHub prerelease status for stable package
+versions, promote eligible releases to Latest, and dispatch follow-up automation.
 Marked releases skip the original release-event follow-ups until this verification
 succeeds; ordinary releases keep their existing behavior.
 
 Completion jobs queue across tags. Numeric stable/post-version comparison keeps
 an older completion from replacing a newer Latest or default docs. Tutorial
-packaging and health checks target the exact verified tag.
+packaging and health checks check out the exact verified commit SHA; the tag only
+identifies the release receiving assets. Fern rechecks the current verified stable
+release immediately before snapshot/branch updates and publication, under its
+shared publication lock, so a delayed or rerun older job cannot replace `/latest`.
 
 Saving a draft alone does not trigger Actions. To start directly in the GitHub
 UI, create a draft with the marker, a new `vX.Y.Z` tag, source branch and reviewed
-notes, then publish it. The workflow builds and stages the artifacts automatically.
+notes, and enable **Set as a pre-release**, including for stable versions. Then
+publish it. The workflow builds and stages the artifacts automatically. If a new
+Kitmaker release was mistakenly published as stable, source resolution marks it
+provisional before environment or Portal preflight; failed verification leaves it
+as a prerelease rather than Latest.
 A tag need not exist before human publication. Stable releases must come from
 main history; feature branches may release RCs/prereleases while retaining the
 release workflows inherited from main. Tags and staged bytes are never replaced.
@@ -179,3 +189,12 @@ Advanced local commands are `kitmaker-prepare`, `kitmaker-portal` and
 config and an immutable artifact base URL. The example configuration remains
 available for advanced local use; GitHub Actions discovers these values itself.
 These local commands do not replace the existing `scripts/publish.sh` path.
+
+
+### Confirming absence before a retry
+
+A new single-file publication attempt requires confirmed absence on both indexes.
+HTTP 404 confirms absence. HTTP 200 must contain valid PyPI metadata for the exact
+package/version or a complete NVIDIA listing of hashed distributions for that
+package. Maintenance/login pages, empty or truncated listings, mismatched metadata,
+and malformed file links stop the retry without submitting another upload.
