@@ -267,9 +267,24 @@ jobs:
           MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
         run: uv run --script scripts/github_release.py stage "$VERSION" --mode "$RELEASE_MODE" --manifest-sha256 "$MANIFEST_SHA256"
 
+  build-seal:
+    needs: [resolve, build, github-assets]
+    uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    permissions:
+      actions: read
+      contents: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      operation: seal-artifacts
+      mode: ${{ needs.resolve.outputs.mode }}
+      source_ref: ${{ needs.resolve.outputs.commit }}
+      manifest_sha256: ${{ needs.build.outputs.manifest_sha256 }}
+      create_seal: ${{ needs.resolve.outputs.reused != 'true' }}
+
   validate:
     if: needs.resolve.outputs.mode == 'publish' || needs.resolve.outputs.mode == 'validate'
-    needs: [resolve, build, github-assets]
+    needs: [resolve, build, github-assets, build-seal]
     # Privileged automation always comes from protected main, including for RCs.
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
     permissions:

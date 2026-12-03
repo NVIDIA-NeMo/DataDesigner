@@ -97,6 +97,17 @@ A tag need not exist before human publication. Stable releases must come from
 main history; feature branches may release RCs/prereleases while retaining the
 release workflows inherited from main. Tags and staged bytes are never replaced.
 
+## Release-content trust boundary
+
+This GitHub-asset publishing path trusts repository Write users for release
+content. They can edit release assets; Maintainers/Admins alone authorize this
+pipeline's publication, retries and recovery. The build seal authenticates the
+original build during client validation. GitHub download URLs remain mutable,
+and Kitmaker does not accept an expected checksum to pin its later fetch.
+There is therefore a replacement window after the client check. Keeping this
+path accepts that repository Write users are trusted during that window; it does
+not provide isolation from malicious release-asset writers or immutable staging.
+
 ## GitHub environment setup
 
 Merge the workflows into protected main before use. Give the maintainers team
@@ -116,8 +127,10 @@ Under repository **Settings > Environments > kitmaker**:
    service-account token. Store it as a secret, never as a variable.
 4. Optionally add **KITMAKER_STATE_SECRET**, a stable high-entropy secret used to
    encrypt recovery records. If omitted, the Portal token is the wrapping key.
-   Before rotating that token while old records still need recovery, retain its
-   original wrapping key in KITMAKER_STATE_SECRET.
+   Before rotating that token, retain its original wrapping key in
+   KITMAKER_STATE_SECRET. Keep that key for authenticated build seals as well as
+   UUID records: validating or retrying any older release still requires its
+   original key, even when all publication jobs already completed.
 5. The workflow automatically discovers all four project IDs and their human
    owner email from Portal using the stored token. No KITMAKER_CONFIG_JSON
    variable or manually entered owner/project IDs are needed. Discovery requires
@@ -167,11 +180,23 @@ make kitmaker-recover VERSION=1.2.3rc1 RECEIPT=data-designer-config-publish.json
 
 Retries reuse the original assets and accepted UUIDs. `DRY_RUN=1` verifies those
 bytes and runs Portal validation without changing release notes or Latest.
+Retries of already verified releases verify the original assets without changing
+stable/prerelease status, notes or Latest, even if the retry is cancelled or fails.
+Missing or changed original files are rejected rather than repaired or replaced.
 A new validation attempt requires earlier requests to be terminal. A new
 publication attempt is restricted to a terminal failed single-file attempt,
 all earlier project uploads terminal, and that filename absent on both indexes.
 Unknown outcomes, active jobs, transport failures or an already-present file
 block a new upload. Never delete submission evidence to force a retry.
+
+The protected build-seal job authenticates the original manifest digest together
+with its repository, tag and source commit. It uses the existing state encryption
+key, without giving the source build a publishing credential. Preflight verifies
+the seal before rebuilding reused artifacts; validation, publication and UUID
+recovery also require it. A fresh seal can be created only from the original
+Actions build digest, and an existing seal is never overwritten. If sealing was
+interrupted, rerun that job in the original Actions run; a new retry must not
+approve a replacement manifest from mutable release assets.
 
 Append-only records authenticate the exact attempt prefix and request digest;
 UUIDs and intents are encrypted. Copying evidence under another attempt filename

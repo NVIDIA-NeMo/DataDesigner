@@ -391,17 +391,27 @@ def test_api_error_does_not_expose_service_token(monkeypatch: pytest.MonkeyPatch
     assert TOKEN not in " ".join(request.call_args.args[0])
 
 
-@pytest.mark.parametrize("source", [STAGING, "https://github.com/NVIDIA-NeMo/DataDesigner/releases/download/v1.2.3"])
+@pytest.mark.parametrize(
+    "source,send_token",
+    [
+        (STAGING, True),
+        ("https://github.com/NVIDIA-NeMo/DataDesigner/releases/download/v1.2.3", False),
+        ("https://github.com/artifactory/DataDesigner/releases/download/v1.2.3", False),
+        ("https://github.com/NVIDIA-NeMo/artifactory/releases/download/v1.2.3", False),
+        ("https://github.com/NVIDIA-NeMo/DataDesigner/releases/download/artifactory", False),
+    ],
+)
 def test_artifactory_read_token_is_separate_and_never_sent_to_github(
-    source: str, monkeypatch: pytest.MonkeyPatch
+    source: str, send_token: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     artifact_token = "artifactory-read-secret"
     monkeypatch.setenv("ARTIFACTORY_TOKEN", artifact_token)
     request = Mock(return_value=subprocess.CompletedProcess([], 0, b"artifact", b""))
     monkeypatch.setattr(RELEASE.subprocess, "run", request)
-    RELEASE.verify_staged_artifact(source + "/file.whl", hashlib.sha256(b"artifact").hexdigest())
+    url = RELEASE.staged_url(source, "file.whl")
+    RELEASE.verify_staged_artifact(url, hashlib.sha256(b"artifact").hexdigest())
     assert artifact_token not in " ".join(request.call_args.args[0])
-    if "/artifactory/" in source:
+    if send_token:
         assert request.call_args.kwargs["input"] == f"Authorization: Bearer {artifact_token}\n".encode()
     else:
         assert "input" not in request.call_args.kwargs

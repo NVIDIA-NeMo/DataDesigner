@@ -1,8 +1,8 @@
 name: Kitmaker publication
 
 # Store KITMAKER_API_TOKEN as an environment secret in kitmaker.
-# Optional KITMAKER_STATE_SECRET is a stable secret encrypting recovery UUIDs;
-# retain its value when rotating the Portal token while older records need recovery.
+# Optional KITMAKER_STATE_SECRET authenticates build seals and encrypts recovery UUIDs.
+# Retain its original value across token rotation for all older release validation/retries.
 # Configure environment kitmaker for the main branch ONLY, without reviewers/timers.
 # The release request workflow hands publication to protected-main automation.
 # Project IDs and the human owner email are discovered from Portal using the token.
@@ -39,6 +39,9 @@ on:
       validation_attempt:
         type: string
         default: "1"
+      create_seal:
+        type: boolean
+        default: false
       manifest_sha256:
         type: string
         default: ""
@@ -75,10 +78,14 @@ jobs:
           SOURCE_REF: ${{ inputs.source_ref }}
         run: |
           if [ "$RELEASE_TAG" != "v$VERSION" ]; then echo "::error::Release tag/version mismatch"; exit 1; fi
-          case "$OPERATION" in preflight|validate|publish|record-uuid) ;; *) echo "::error::Invalid operation"; exit 1 ;; esac
+          case "$OPERATION" in preflight|validate|publish|record-uuid|seal-artifacts) ;; *) echo "::error::Invalid operation"; exit 1 ;; esac
           mode=validate
           if [ "$OPERATION" = preflight ]; then mode="$RELEASE_MODE"; fi
-          uv run --script scripts/github_release.py resolve "$VERSION" --mode "$mode" --source-ref "$SOURCE_REF" --read-only
+          if [ "$OPERATION" = seal-artifacts ]; then
+            uv run --script scripts/github_release.py authorize-seal "$VERSION" --source-ref "$SOURCE_REF"
+          else
+            uv run --script scripts/github_release.py resolve "$VERSION" --mode "$mode" --source-ref "$SOURCE_REF" --read-only
+          fi
       - name: Discover Portal projects and owner using the stored token
         env:
           KITMAKER_API_TOKEN: ${{ secrets.KITMAKER_API_TOKEN }}
@@ -101,12 +108,14 @@ jobs:
           ARTIFACT: ${{ inputs.artifact }}
           VALIDATION_ATTEMPT: ${{ inputs.validation_attempt }}
           MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          CREATE_SEAL: ${{ inputs.create_seal }}
           RELEASE_SOURCE_SHA: ${{ steps.approved.outputs.commit }}
         run: |
           args=(--mode "$RELEASE_MODE" --source-ref "$SOURCE_REF" --publication-attempt "$PUBLICATION_ATTEMPT")
           if [ -n "$RECEIPT" ]; then args+=(--receipt "$RECEIPT"); fi
           if [ -n "$ARTIFACT" ]; then args+=(--artifact "$ARTIFACT"); fi
           if [ -n "$MANIFEST_SHA256" ]; then args+=(--manifest-sha256 "$MANIFEST_SHA256"); fi
+          if [ "$CREATE_SEAL" = true ]; then args+=(--create-seal); fi
           uv run --script scripts/github_release.py "$OPERATION" "$VERSION" --validation-attempt "$VALIDATION_ATTEMPT" "${args[@]}"
       - name: Remove temporary Portal configuration
         if: always()

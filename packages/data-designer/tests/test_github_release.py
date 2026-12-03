@@ -336,9 +336,16 @@ def invoke(operation: str, directory: Path, *extra: str) -> int:
     return RELEASE.main([operation, VERSION, "--output-dir", str(directory), *extra])
 
 
+def seal_build(directory: Path) -> None:
+    """Model the protected seal job using the current Actions build digest."""
+    digest = hashlib.sha256((directory / RELEASE.MANIFEST).read_bytes()).hexdigest()
+    assert invoke("seal-artifacts", directory, "--create-seal", "--manifest-sha256", digest) == 0
+
+
 def publish_draft(directory: Path, remote: dict[str, Any]) -> None:
     """Model the maintainer clicking Publish after reviewing the prepared draft."""
     assert invoke("stage", directory) == 0
+    seal_build(directory)
     remote["info"]["draft"] = False
 
 
@@ -389,6 +396,7 @@ def test_ui_publication_builds_assets_then_runs_automatic_validation_and_publica
     assert "reused=false" in (distributions / "outputs").read_text()
     assert invoke("stage", distributions, "--mode", "publish") == 0
     assert not remote["info"]["draft"]
+    seal_build(distributions)
     assert invoke("validate", distributions) == 0
     assert invoke("publish", distributions) == 0
     assert [item["payload"][0]["upload"] for item in remote["posts"]] == [False] * 4 + [True] * 4
@@ -1583,6 +1591,7 @@ def test_ui_draft_published_during_preparation_keeps_kitmaker_routing(
     assert invoke("reuse", distributions) == 0
     assert "reused=false" in (distributions / "outputs").read_text()
     assert invoke("stage", distributions, "--mode", "publish") == 0
+    seal_build(distributions)
     assert invoke("publish", distributions) == 0
     assert len(remote["posts"]) == 8
 
@@ -1909,3 +1918,163 @@ def test_unexpected_pypi_metadata_does_not_confirm_absence(
     with pytest.raises(RELEASE.portal.ReleaseError, match="Malformed PyPI metadata"):
         RELEASE.verify_absent(artifact, VERSION)
     assert not remote["posts"]
+
+
+@pytest.mark.parametrize("stop", ["cancelled", "validation_failure"])
+def test_verified_stable_retry_keeps_release_metadata_and_latest(
+    stop: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("finish", distributions) == 0
+    original = dict(remote["info"])
+    assets = dict(remote["assets"])
+    assert invoke("resolve", distributions, "--mode", "publish") == 0
+    assert invoke("stage", distributions, "--mode", "publish") == 0
+    assert remote["info"] == original
+    assert remote["assets"] == assets
+    assert remote["latest"] == "v" + VERSION
+    if stop == "validation_failure":
+        remote["fail_next_validation"] = True
+        assert invoke("validate", distributions) == 1
+        assert remote["info"] == original
+        assert remote["latest"] == "v" + VERSION
+    newer = dict(remote["info"])
+    remote["other_releases"] = [newer]
+    remote["info"] = {"id": 2, "tag_name": "v1.2.2", "draft": False, "body": RELEASE.PENDING}
+    RELEASE.finish(RELEASE.GitHubRelease("1.2.2", distributions), "1.2.2")
+    assert remote["latest"] == "v" + VERSION
+
+
+@pytest.mark.parametrize("problem", ["missing_asset", "changed_remote_asset", "changed_local_artifact"])
+def test_verified_release_retry_never_replaces_or_repairs_original_assets(
+    problem: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    assert invoke("finish", distributions) == 0
+    original = dict(remote["info"])
+    filename = f"data_designer_config-{VERSION}.tar.gz"
+    if problem == "missing_asset":
+        del remote["assets"][filename]
+    elif problem == "changed_remote_asset":
+        remote["assets"][filename] = b"changed"
+    else:
+        (distributions / filename).write_bytes(b"changed")
+    assets = dict(remote["assets"])
+    assert invoke("stage", distributions, "--mode", "publish") == 1
+    assert remote["info"] == original
+    assert remote["assets"] == assets
+    assert remote["latest"] == "v" + VERSION
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_newer_verified_version_still_blocks_latest_if_github_prerelease_flag_changes(
+    verified: bool, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    remote["latest"] = "v1.3.0"
+    remote["other_releases"] = [
+        {
+            "tag_name": "v1.3.0",
+            "draft": False,
+            "prerelease": True,
+            "body": RELEASE.PENDING + (RELEASE.VERIFIED if verified else ""),
+        }
+    ]
+    RELEASE.finish(RELEASE.GitHubRelease(VERSION, distributions), VERSION)
+    assert remote["latest"] == ("v1.3.0" if verified else "v" + VERSION)
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_changed_manifest_and_wheel_cannot_replace_the_authenticated_build(
+    verified: bool, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    if verified:
+        assert invoke("finish", distributions) == 0
+    filename = f"data_designer_config-{VERSION}-py3-none-any.whl"
+    wheel = distributions / filename
+    with ZipFile(wheel, "a") as archive:
+        archive.writestr("unreviewed_payload.py", "raise RuntimeError('unreviewed artifact')")
+    manifest = json.loads(remote["assets"][RELEASE.MANIFEST])
+    for item in manifest["artifacts"]:
+        if item["filename"] == filename:
+            item["sha256"] = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    remote["assets"][filename] = wheel.read_bytes()
+    remote["assets"][RELEASE.MANIFEST] = json.dumps(manifest).encode()
+    fresh = distributions / "fresh-runner"
+    assert invoke("reuse", fresh) == 0
+    assert invoke("preflight", fresh, "--mode", "publish") == 1
+    assert invoke("publish", fresh) == 1
+    assert not remote["posts"]
+
+
+@pytest.mark.parametrize("problem", ["missing", "invalid_ciphertext", "other_tag", "other_repository", "other_commit"])
+def test_build_seal_must_authenticate_its_exact_release_identity(
+    problem: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    publish_draft(distributions, remote)
+    if problem == "missing":
+        del remote["assets"][RELEASE.BUILD_SEAL]
+    elif problem == "invalid_ciphertext":
+        remote["assets"][RELEASE.BUILD_SEAL] = b'{"encrypted_manifest": "invalid"}'
+    else:
+        release = RELEASE.GitHubRelease(VERSION, distributions)
+        record = json.loads(remote["assets"][RELEASE.BUILD_SEAL])
+        identity = json.loads(release.cipher().decrypt(record["encrypted_manifest"].encode()))
+        field = {"other_tag": "tag", "other_repository": "repository", "other_commit": "commit"}[problem]
+        identity[field] = "different"
+        record["encrypted_manifest"] = release.cipher().encrypt(json.dumps(identity).encode()).decode()
+        remote["assets"][RELEASE.BUILD_SEAL] = json.dumps(record).encode()
+    assets = dict(remote["assets"])
+    assert invoke("publish", distributions) == 1
+    assert remote["assets"] == assets
+    assert not remote["posts"]
+
+
+@pytest.mark.parametrize("digest", ["", "not-a-digest", "b" * 64])
+def test_initial_build_seal_requires_the_original_actions_manifest_digest(
+    digest: str, distributions: Path, remote: dict[str, Any]
+) -> None:
+    assert invoke("stage", distributions) == 0
+    assert invoke("seal-artifacts", distributions, "--create-seal", "--manifest-sha256", digest) == 1
+    assert RELEASE.BUILD_SEAL not in remote["assets"]
+    assert not remote["posts"]
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_build_sealing_authorization_handles_early_human_publication(
+    published: bool, distributions: Path, remote: dict[str, Any]
+) -> None:
+    assert invoke("stage", distributions) == 0
+    remote["info"]["draft"] = not published
+    original = dict(remote["info"])
+    assert invoke("authorize-seal", distributions, "--source-ref", COMMIT) == 0
+    assert remote["info"] == original
+    seal_build(distributions)
+    original_seal = remote["assets"][RELEASE.BUILD_SEAL]
+    # A lost upload response or retried seal step authenticates the same receipt.
+    seal_build(distributions)
+    assert remote["assets"][RELEASE.BUILD_SEAL] == original_seal
+
+
+def test_sealing_tampered_assets_cannot_replace_an_existing_seal(distributions: Path, remote: dict[str, Any]) -> None:
+    publish_draft(distributions, remote)
+    original = remote["assets"][RELEASE.BUILD_SEAL]
+    manifest = json.loads(remote["assets"][RELEASE.MANIFEST])
+    manifest["extra"] = "changed manifest"
+    remote["assets"][RELEASE.MANIFEST] = json.dumps(manifest).encode()
+    digest = hashlib.sha256(remote["assets"][RELEASE.MANIFEST]).hexdigest()
+    assert invoke("seal-artifacts", distributions, "--create-seal", "--manifest-sha256", digest) == 1
+    assert remote["assets"][RELEASE.BUILD_SEAL] == original
+
+
+def test_workflow_seals_only_fresh_builds_and_requires_seal_before_validation() -> None:
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
+    seal = jobs["build-seal"]
+    assert seal["needs"] == ["resolve", "build", "github-assets"]
+    assert seal["with"]["operation"] == "seal-artifacts"
+    assert seal["with"]["create_seal"] == "${{ needs.resolve.outputs.reused != 'true' }}"
+    assert seal["with"]["manifest_sha256"] == "${{ needs.build.outputs.manifest_sha256 }}"
+    assert "build-seal" in jobs["validate"]["needs"]
+    assert seal["uses"].endswith("kitmaker.yml@main")
+    assert "environment" not in jobs["build"]

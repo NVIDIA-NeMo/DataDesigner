@@ -31,6 +31,7 @@ import kitmaker_release as portal
 from cryptography.fernet import Fernet, InvalidToken
 
 MANIFEST = "kitmaker-manifest.json"
+BUILD_SEAL = "kitmaker-build-seal.json"
 KITMAKER_MANAGED = "<!-- data-designer-publisher: kitmaker -->"
 VERIFIED = "<!-- kitmaker-publication-verified -->"
 PENDING = "<!-- kitmaker-publication-pending -->\nPyPI publication is pending.\n<!-- /kitmaker-publication-pending -->"
@@ -130,6 +131,8 @@ class GitHubRelease:
     def mark_pending(self, commit: str = "") -> None:
         """Keep unverified releases provisional until index and installation checks pass."""
         body = self.info.get("body") or ""
+        if not self.info.get("draft") and VERIFIED in body:
+            return
         for marker in (KITMAKER_MANAGED, PENDING):
             if marker not in body:
                 body = body.rstrip() + "\n\n" + marker
@@ -175,6 +178,38 @@ class GitHubRelease:
         read_manifest(self.directory, version)
         (self.directory / "manifest.json").write_bytes((self.directory / MANIFEST).read_bytes())
         return manifest
+
+    def check_build_seal(self, manifest: dict[str, Any], *, create: bool = False, expected_sha256: str = "") -> None:
+        """Authenticate the original build before trusting mutable release assets."""
+        digest = hashlib.sha256((self.directory / MANIFEST).read_bytes()).hexdigest()
+        identity = {
+            "repository": self.repo,
+            "tag": self.tag,
+            "commit": manifest["commit"],
+            "manifest_sha256": digest,
+        }
+        if create and (not re.fullmatch(r"[0-9a-f]{64}", expected_sha256) or digest != expected_sha256):
+            raise portal.ReleaseError("Sealing requires the trusted original Actions build's manifest digest.")
+        if BUILD_SEAL in self.assets:
+            try:
+                record = json.loads(self.download(BUILD_SEAL))
+                sealed = json.loads(self.cipher().decrypt(record["encrypted_manifest"].encode()))
+            except InvalidToken as exc:
+                raise portal.ReleaseError(
+                    "Cannot authenticate the build seal; retain its original state encryption key."
+                ) from exc
+            if sealed != identity:
+                raise portal.ReleaseError("Release assets differ from the authenticated original build.")
+        elif create:
+            target = self.directory / BUILD_SEAL
+            portal.save_json(
+                target, {"encrypted_manifest": self.cipher().encrypt(json.dumps(identity).encode()).decode()}
+            )
+            self.upload(target)
+        else:
+            raise portal.ReleaseError(
+                "Missing authenticated build seal; rerun sealing in the original trusted Actions run."
+            )
 
     def record_prefix(self, path: Path, identity: dict[str, Any]) -> str:
         """Bind public evidence to the exact request without exposing its owner or payload."""
@@ -756,7 +791,7 @@ def stage(
     manifest = read_manifest(directory, version)
     if expected_sha256 and hashlib.sha256((directory / MANIFEST).read_bytes()).hexdigest() != expected_sha256:
         raise portal.ReleaseError("Prepared manifest differs from the tested build.")
-    if read_only:
+    if read_only or (not draft and VERIFIED in (release.info.get("body") or "")):
         if MANIFEST not in release.assets or any(
             item["filename"] not in release.assets for item in manifest["artifacts"]
         ):
@@ -1109,7 +1144,7 @@ def finish(release: GitHubRelease, version: str) -> None:
         for page in pages
         for item in page
         if not item.get("draft")
-        and not item.get("prerelease")
+        and (not item.get("prerelease") or VERIFIED in (item.get("body") or ""))
         and (candidate := stable_version_key(item["tag_name"])) is not None
     )
     gh(
@@ -1136,6 +1171,8 @@ def main(argv: list[str] | None = None) -> int:
         "operation",
         choices=[
             "resolve",
+            "authorize-seal",
+            "seal-artifacts",
             "reuse",
             "check-access",
             "discover-projects",
@@ -1160,6 +1197,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--publication-attempt", type=int, default=1, help="Increment only for a failed single-file recovery"
     )
+    parser.add_argument("--create-seal", action="store_true", help="Seal only a fresh trusted Actions build")
     parser.add_argument("--read-only", action="store_true", help="Authorize without changing draft metadata")
     parser.add_argument("--source-ref", default="", help="Source branch; defaults to the draft's target or main")
     parser.add_argument("--manifest-sha256", default="", help="Expected manifest digest from the tested Actions build")
@@ -1181,10 +1219,25 @@ def main(argv: list[str] | None = None) -> int:
         directory = (args.output_dir or portal.ROOT / "dist" / "kitmaker" / args.version).resolve()
         if args.operation == "resolve":
             resolve(args.version, args.mode, args.source_ref, read_only=args.read_only)
+        elif args.operation == "authorize-seal":
+            release = GitHubRelease(args.version, directory)
+            resolve(
+                args.version, "prepare" if release.info.get("draft") else "publish", args.source_ref, read_only=True
+            )
+        elif args.operation == "seal-artifacts":
+            release = GitHubRelease(args.version, directory)
+            manifest = release.restore_artifacts(args.version, args.manifest_sha256, allow_draft=True)
+            release.check_build_seal(manifest, create=args.create_seal, expected_sha256=args.manifest_sha256)
         elif args.operation == "preflight":
             check_environment("kitmaker")
             resolve(args.version, args.mode, args.source_ref, read_only=True)
             check_access()
+            release = GitHubRelease(args.version, directory)
+            if MANIFEST in release.assets:
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / MANIFEST).write_bytes(release.download(MANIFEST))
+                manifest = read_manifest(directory, args.version, check_files=False)
+                release.check_build_seal(manifest)
         elif args.operation == "reuse":
             reuse(args.version, directory)
         elif args.operation == "discover-projects":
@@ -1213,6 +1266,7 @@ def main(argv: list[str] | None = None) -> int:
                     "Mutable releases are required for submission evidence and documentation assets."
                 )
             if args.operation in {"validate", "publish", "record-uuid"}:
+                release.check_build_seal(manifest)
                 config = json.loads(Path(os.environ["KITMAKER_CONFIG"]).read_text())
                 token = os.environ["KITMAKER_API_TOKEN"]
                 base = f"https://github.com/{release.repo}/releases/download/{release.tag}"

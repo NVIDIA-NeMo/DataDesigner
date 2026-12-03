@@ -227,7 +227,8 @@ def verify_staged_artifact(url: str, sha256: str) -> None:
     ]
     options: dict[str, Any] = {"capture_output": True, "check": False}
     artifact_token = os.environ.get("ARTIFACTORY_TOKEN", "")
-    if artifact_token and "/artifactory/" in urlsplit(url).path:
+    source = urlsplit(url)
+    if artifact_token and source.hostname != "github.com" and "/artifactory/" in source.path:
         if any(character in artifact_token for character in "\r\n"):
             raise ReleaseError("ARTIFACTORY_TOKEN contains an invalid newline.")
         command += ["--header", "@-"]
