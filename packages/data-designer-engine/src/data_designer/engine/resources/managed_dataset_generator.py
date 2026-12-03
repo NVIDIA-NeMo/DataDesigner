@@ -11,6 +11,16 @@ if TYPE_CHECKING:
     import pandas as pd
 
 
+# Localized labels in the published datasets, ordered as Female, Male.
+_LOCALIZED_SEX_LABELS = {
+    "de_DE": ("Weiblich", "Männlich"),
+    "es_SV": ("Femenino", "Masculino"),
+    "ja_JP": ("女", "男"),
+    "pt_BR": ("Feminino", "Masculino"),
+    "vi_VN": ("Nữ", "Nam"),
+}
+
+
 class ManagedDatasetGenerator:
     def __init__(self, reader: PersonReader, locale: str) -> None:
         self._person_reader = reader
@@ -24,11 +34,14 @@ class ManagedDatasetGenerator:
         parameters = []
         uri = self._person_reader.get_dataset_uri(self._locale)
         source = f"'{uri}'"
-        if self._locale == "de_DE":
-            source = (
-                "(select * replace (case sex when 'Weiblich' then 'Female' "
-                f"when 'Männlich' then 'Male' else sex end as sex) from {source})"
-            )
+        if labels := _LOCALIZED_SEX_LABELS.get(self._locale):
+            columns = self._person_reader.execute(f"describe select * from {source}", [])["column_name"]
+            if columns.str.lower().eq("sex").any():
+                female, male = labels
+                source = (
+                    f"(select * replace (case sex when '{female}' then 'Female' "
+                    f"when '{male}' then 'Male' else sex end as sex) from {source})"
+                )
         query = f"select * from {source}"
         if evidence:
             where_conditions = []
