@@ -29,6 +29,8 @@ logger = logging.getLogger(__name__)
 # Decimal roundings found during validation, as [container, key, rounded value]. They are written only after the whole
 # schema has validated the original values, and only into containers that end up in the validated object.
 _pending_decimals: ContextVar[list[list[Any]] | None] = ContextVar("_pending_decimals", default=None)
+# The container and key of the child value being validated, so a Decimal schema reached from it can record a rounding.
+_current_slot: ContextVar[tuple[Any, Any] | None] = ContextVar("_current_slot", default=None)
 
 
 def prune_additional_properties(
@@ -81,15 +83,19 @@ def _validate_alternatives_with_pruning(
     errors = []
     unpruned_matches: list[tuple[int, DataObjectT]] = []
     pruned_matches: list[tuple[int, DataObjectT]] = []
-    pending = _pending_decimals.get()
+    pending = _pending_decimals.get() if _pending_decimals.get() is not None else []
+    base = len(pending)
+    recorded: dict[int, list[list[Any]]] = {}
     for index, subschema in enumerate(alternatives):
         candidate = deepcopy(instance)
-        n_pending = len(pending) if pending is not None else 0
+        start = len(pending)
         candidate_errors = list(validator.descend(candidate, subschema, schema_path=index))
-        rounds = pending is not None and len(pending) > n_pending
+        # Roundings recorded by this candidate are kept aside and restored only if it is the selected branch.
+        recorded[index] = pending[start:]
+        del pending[start:]
         if candidate_errors:
             errors.extend(candidate_errors)
-        elif candidate == instance and not rounds:
+        elif candidate == instance and not recorded[index]:
             unpruned_matches.append((index, candidate))
             if keyword == "anyOf":
                 return
@@ -117,12 +123,13 @@ def _validate_alternatives_with_pruning(
             yield from final_errors
             return
 
-    selected = matches[0][1]
-    if pending is not None:
-        # The selected candidate's contents move into the instance, so its own roundings now target the instance.
-        for entry in pending:
-            if entry[0] is selected:
-                entry[0] = instance
+    index, selected = matches[0]
+    # The selected candidate's contents move into the instance, so its own roundings now target the instance.
+    for entry in recorded[index]:
+        if entry[0] is selected:
+            entry[0] = instance
+    del pending[base:]
+    pending.extend(recorded[index])
     if isinstance(instance, dict):
         instance.clear()
         instance.update(selected)
@@ -244,118 +251,80 @@ def _has_decimal_fields(schema: Any) -> bool:
     )
 
 
-def _is_valid_under(validator: Any, schema: Any, value: Any) -> bool:
-    # An explicit dialect selects the stock validator while evolve retains reference scope.
-    return validator.evolve(
-        schema={"$schema": _get_default_validator().META_SCHEMA["$id"], "anyOf": [schema]}
-    ).is_valid(value)
+def _descend_child(validator: Any, container: Any, key: Any, subschema: Any, **kwargs: Any) -> Iterator[Any]:
+    token = _current_slot.set((container, key))
+    try:
+        errors = list(validator.descend(container[key], subschema, path=key, **kwargs))
+    finally:
+        _current_slot.reset(token)
+    yield from errors
 
 
-def _enter_scope(validator: Any, schema: Any) -> Any:
-    """Return the validator scoped to a subschema that declares its own `$id`, like `descend` does."""
-    if isinstance(schema, dict) and isinstance(schema.get("$id"), str):
-        from referencing.jsonschema import DRAFT202012  # installed with jsonschema; imported lazily like it
-
-        resource = DRAFT202012.create_resource(schema)
-        return validator.evolve(schema=schema, _resolver=validator._resolver.in_subresource(resource))
-    return validator
+def _properties(validator: Any, properties: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+    if validator.is_type(instance, "object"):
+        for key, subschema in properties.items():
+            if key in instance:
+                yield from _descend_child(validator, instance, key, subschema, schema_path=key)
 
 
-def _resolve_ref(validator: Any, schema: Any) -> tuple[Any, Any]:
-    """Follow `$ref`s from the schema's own scope, returning the validator scoped to the referenced schema."""
-    for _ in range(32):
-        validator = _enter_scope(validator, schema)
-        ref = schema.get("$ref") if isinstance(schema, dict) else None
-        if not isinstance(ref, str) or _decimal_places(schema) is not _NOT_DECIMAL:
-            break
-        resolved = validator._resolver.lookup(ref)
-        validator, schema = validator.evolve(schema=resolved.contents, _resolver=resolved.resolver), resolved.contents
-    return validator, schema
+def _pattern_properties(validator: Any, patterns: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+    if validator.is_type(instance, "object"):
+        for pattern, subschema in patterns.items():
+            for key in list(instance):
+                if re.search(pattern, key):
+                    yield from _descend_child(validator, instance, key, subschema, schema_path=pattern)
 
 
-def _normalized_decimal(validator: Any, schema: Any, value: Any) -> Any:
-    """Return a value that already passed `schema` as a rounded float if the branch it matched is a Decimal."""
-    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
-        return value
-    validator, schema = _resolve_ref(validator, schema)
-    places = _decimal_places(schema)
-    if places is _NOT_DECIMAL:
-        alternatives = schema.get("anyOf", schema.get("oneOf")) if isinstance(schema, dict) else None
-        if not isinstance(alternatives, list):
-            return value
-        matches = [
-            _resolve_ref(validator, alternative)[1]
-            for alternative in alternatives
-            if _is_valid_under(_enter_scope(validator, schema), alternative, value)
-        ]
-        decimal_matches = [m for m in matches if _decimal_places(m) is not _NOT_DECIMAL]
-        # A value that also fits a non-Decimal branch (e.g. a string) is left unchanged.
-        if not decimal_matches or len(decimal_matches) != len(matches):
-            return value
-        places = _decimal_places(decimal_matches[0])
+def _additional_properties(base: Any) -> Any:
+    def keyword(validator: Any, extra: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+        if not isinstance(extra, dict) or not validator.is_type(instance, "object"):
+            yield from base(validator, extra, instance, schema)
+            return
+        declared = schema.get("properties", {})
+        patterns = schema.get("patternProperties", {})
+        for key in list(instance):
+            if key not in declared and not any(re.search(pattern, key) for pattern in patterns):
+                yield from _descend_child(validator, instance, key, extra)
+
+    return keyword
+
+
+def _items(base: Any) -> Any:
+    def keyword(validator: Any, items: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+        if items is False or not validator.is_type(instance, "array"):
+            yield from base(validator, items, instance, schema)
+            return
+        for index in range(len(schema.get("prefixItems", [])), len(instance)):
+            yield from _descend_child(validator, instance, index, items)
+
+    return keyword
+
+
+def _prefix_items(validator: Any, prefix_items: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+    if validator.is_type(instance, "array"):
+        for index, subschema in enumerate(prefix_items[: len(instance)]):
+            yield from _descend_child(validator, instance, index, subschema, schema_path=index)
+
+
+def _rounded(value: Any, places: int | None) -> float:
     d = Decimal(str(value))
     if places is not None:
         d = d.quantize(Decimal(f"0.{'0' * places}") if places else Decimal(1), rounding=ROUND_HALF_UP)
     return float(d)
 
 
-def _record_decimal(validator: Any, schema: Any, container: dict | list, key: str | int) -> None:
-    pending = _pending_decimals.get()
-    if pending is None:
+def _any_of_with_decimals(validator: Any, any_of: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+    """Validate an anyOf; if it is a Decimal schema that accepted the current child value, record its rounding."""
+    errors = list(_validate_any_of_with_pruning(validator, any_of, instance, schema))
+    yield from errors
+    pending, slot = _pending_decimals.get(), _current_slot.get()
+    if errors or pending is None or slot is None or isinstance(instance, bool):
         return
-    value = container[key]
-    rounded = _normalized_decimal(validator, schema, value)
-    if rounded is not value:
-        pending.append([container, key, rounded])
-
-
-def _with_decimals(base: Any, record: Any) -> Any:
-    """Wrap a keyword validator so that, once it passes, it records roundings for the children it checked."""
-
-    def keyword(validator: Any, value: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
-        errors = list(base(validator, value, instance, schema))
-        yield from errors
-        if not errors:
-            record(validator, value, instance, schema)
-
-    return keyword
-
-
-def _record_properties(validator: Any, properties: Any, instance: DataObjectT, schema: JSONSchemaT) -> None:
-    if isinstance(instance, dict) and isinstance(properties, dict):
-        for key, subschema in properties.items():
-            if key in instance:
-                _record_decimal(validator, subschema, instance, key)
-
-
-def _record_pattern_properties(validator: Any, patterns: Any, instance: DataObjectT, schema: JSONSchemaT) -> None:
-    if isinstance(instance, dict) and isinstance(patterns, dict):
-        for pattern, subschema in patterns.items():
-            for key in instance:
-                if re.search(pattern, key):
-                    _record_decimal(validator, subschema, instance, key)
-
-
-def _record_additional_properties(validator: Any, extra: Any, instance: DataObjectT, schema: JSONSchemaT) -> None:
-    if not isinstance(instance, dict) or not isinstance(extra, dict):
+    if not isinstance(instance, (int, float, str)) or slot[0][slot[1]] is not instance:
         return
-    declared = schema.get("properties", {})
-    patterns = schema.get("patternProperties", {})
-    for key in instance:
-        if key not in declared and not any(re.search(pattern, key) for pattern in patterns):
-            _record_decimal(validator, extra, instance, key)
-
-
-def _record_items(validator: Any, items: Any, instance: DataObjectT, schema: JSONSchemaT) -> None:
-    if isinstance(instance, list):
-        for index in range(len(schema.get("prefixItems", [])), len(instance)):
-            _record_decimal(validator, items, instance, index)
-
-
-def _record_prefix_items(validator: Any, prefix_items: Any, instance: DataObjectT, schema: JSONSchemaT) -> None:
-    if isinstance(instance, list) and isinstance(prefix_items, list):
-        for index, subschema in enumerate(prefix_items[: len(instance)]):
-            _record_decimal(validator, subschema, instance, index)
+    places = _decimal_places(schema)
+    if places is not _NOT_DECIMAL:
+        pending.append([slot[0], slot[1], _rounded(instance, places)])
 
 
 def _without_decimals(base: Any) -> Any:
@@ -377,13 +346,13 @@ def _extend_with_decimals(validator: type) -> type:
     return lazy.jsonschema.validators.extend(
         validator,
         {
-            "anyOf": _validate_any_of_with_pruning,
+            "anyOf": _any_of_with_decimals,
             "oneOf": _validate_one_of_with_discriminator,
-            "properties": _with_decimals(keywords["properties"], _record_properties),
-            "patternProperties": _with_decimals(keywords["patternProperties"], _record_pattern_properties),
-            "additionalProperties": _with_decimals(keywords["additionalProperties"], _record_additional_properties),
-            "items": _with_decimals(keywords["items"], _record_items),
-            "prefixItems": _with_decimals(keywords["prefixItems"], _record_prefix_items),
+            "properties": _properties,
+            "patternProperties": _pattern_properties,
+            "additionalProperties": _additional_properties(keywords["additionalProperties"]),
+            "items": _items(keywords["items"]),
+            "prefixItems": _prefix_items,
             "not": _without_decimals(keywords["not"]),
             "if": _without_decimals(keywords["if"]),
             "contains": _without_decimals(keywords["contains"]),

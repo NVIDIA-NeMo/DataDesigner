@@ -705,3 +705,15 @@ def test_normalize_decimal_fields_enters_property_reference_scope() -> None:
     schema["properties"]["name"] = {"$id": "child", "$defs": {"Text": {"type": "string"}}, "$ref": "#/$defs/Text"}
 
     assert validate({"name": "pen", "price": 1.257}, schema) == {"name": "pen", "price": 1.26}
+
+
+def test_normalize_decimal_fields_reuses_the_selected_branch() -> None:
+    """Rounding reuses validation's branch choice, so an unused branch's remote `$ref` is never looked up."""
+    schema = model_json_schema(_LineItem)
+    schema["properties"]["label"] = {"anyOf": [{"type": "string"}, {"$ref": "https://example.invalid/label.json"}]}
+
+    assert validate({"name": "pen", "price": 1.257, "label": "ok"}, schema) == {
+        "name": "pen",
+        "price": 1.26,
+        "label": "ok",
+    }
