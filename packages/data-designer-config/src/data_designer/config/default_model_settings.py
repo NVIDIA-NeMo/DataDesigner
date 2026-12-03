@@ -51,6 +51,7 @@ def get_builtin_model_configs() -> list[ModelConfig]:
                     alias=f"{provider}-{model_alias}",
                     model=settings["model"],
                     provider=provider,
+                    api=settings.get("api", "chat-completions"),
                     inference_parameters=get_default_inference_parameters(
                         model_alias, settings["inference_parameters"]
                     ),

@@ -12,7 +12,15 @@ from zipfile import ZipFile
 import numpy as np
 import pandas as pd
 import pytest
-from rebuild import assign_area_codes, load_state_polygons, read_source, reconcile_area_codes, states_for
+from rebuild import (
+    assign_area_codes,
+    load_numbering_states,
+    load_state_polygons,
+    read_source,
+    reconcile_area_codes,
+    states_for,
+    validate_localities,
+)
 
 
 @pytest.fixture
@@ -110,6 +118,63 @@ def test_different_locality_points_are_not_combined(geography: tuple[pd.DataFram
     assert result.area_codes.iloc[0] == [413]
 
 
+@pytest.fixture(scope="module")
+def numbering_states() -> dict[int, str]:
+    state_names = {
+        "California": "CA",
+        "Connecticut": "CT",
+        "Massachusetts": "MA",
+        "New York": "NY",
+        "Pennsylvania": "PA",
+        "Puerto Rico": "PR",
+        "Texas": "TX",
+    }
+    return load_numbering_states(state_names, {"621": {"state": "TX", "url": "https://example.com/overlay"}})
+
+
+@pytest.mark.parametrize(
+    ("code", "state"),
+    [(203, "CT"), (212, "NY"), (310, "CA"), (621, "TX"), (713, "TX"), (718, "NY"), (787, "PR"), (939, "PR")],
+)
+def test_numbering_states_resolve_geographic_codes(numbering_states: dict[int, str], code: int, state: str) -> None:
+    assert numbering_states[code] == state
+
+
+def test_numbering_states_reject_conflicting_supplement() -> None:
+    with pytest.raises(ValueError, match="Conflicting supplemental area-code association: 212"):
+        load_numbering_states(
+            {"New York": "NY", "Texas": "TX"}, {"212": {"state": "TX", "url": "https://example.com/overlay"}}
+        )
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (486, "unverified_numbering"),
+        (590, "unverified_numbering"),
+        (639, "unverified_numbering"),
+        (877, "unverified_numbering"),
+        (610, "unverified_state"),
+    ],
+)
+def test_unverified_localities_cannot_donate(
+    geography: tuple[pd.DataFrame, pd.DataFrame], numbering_states: dict[int, str], code: int, reason: str
+) -> None:
+    data, localities = geography
+    localities.loc[2, ["latitude", "longitude"]] = localities.loc[0, ["latitude", "longitude"]].to_numpy()
+    localities.loc[4] = ("Q5", code, 42.0, -72.0, "MA")
+    postcodes = [{"place": {"value": "Q5"}, "postcode": {"value": "01000"}, "code": {"value": str(code)}}]
+    localities = validate_localities(localities, numbering_states)
+
+    result, _, _ = assign_area_codes(data, localities[localities.validation == ""], postcodes)
+    coverage = reconcile_area_codes(localities.area_code, localities, set(data.state), result).set_index("area_code")
+
+    pd.testing.assert_frame_equal(result[["zipcode", "count"]], data[["zipcode", "count"]])
+    assert result.area_codes.tolist() == [[413, 617], [212]]
+    assert coverage.loc[code, "status"] == reason
+    assert coverage.loc[code, f"{reason}_records"] == 1
+
+
 @pytest.mark.parametrize("contents", [b"original", b"changed"])
 def test_cached_source_checksum(tmp_path: Path, contents: bytes) -> None:
     (tmp_path / "source").write_bytes(contents)
@@ -129,6 +194,7 @@ def test_offline_missing_source(tmp_path: Path) -> None:
 def test_area_code_reconciliation_tracks_missing_codes() -> None:
     inputs = pd.Series([212, 212, 332, 340, 773], dtype="int64")
     localities = pd.DataFrame([(212, "NY"), (332, "NY"), (340, "VI")], columns=["area_code", "state"])
+    localities["validation"] = ""
     result = pd.DataFrame([("10001", [212], 100.0)], columns=["zipcode", "area_codes", "count"])
     coverage = reconcile_area_codes(inputs, localities, {"NY"}, result).set_index("area_code")
     assert coverage.status.to_dict() == {
@@ -144,6 +210,7 @@ def test_area_code_reconciliation_tracks_missing_codes() -> None:
 def test_reconciliation_splits_weight_between_candidates() -> None:
     inputs = pd.Series([212, 332])
     localities = pd.DataFrame([(212, "NY"), (332, "NY")], columns=["area_code", "state"])
+    localities["validation"] = ""
     result = pd.DataFrame([("10001", [212, 332], 100.0)], columns=["zipcode", "area_codes", "count"])
     coverage = reconcile_area_codes(inputs, localities, {"NY"}, result)
     assert coverage.output_zipcodes.tolist() == [1, 1]
@@ -153,6 +220,7 @@ def test_reconciliation_splits_weight_between_candidates() -> None:
 
 def test_area_code_reconciliation_rejects_new_output_codes(geography: tuple[pd.DataFrame, pd.DataFrame]) -> None:
     data, localities = geography
+    localities["validation"] = ""
     result = data[["zipcode", "count"]].assign(area_codes=[[999], [999]])
     with pytest.raises(ValueError, match="not a subset"):
         reconcile_area_codes(pd.Series([413, 212]), localities, {"MA", "NY"}, result)
@@ -173,14 +241,17 @@ def census_geometry() -> bytes:
     struct.pack_into(">i", shp, 24, (108 + len(content)) // 2)
     struct.pack_into("<ii", shp, 28, 1000, 5)
     shp += struct.pack(">ii", 1, len(content) // 2) + content
-    dbf = bytearray(65)
+    dbf = bytearray(97)
     dbf[0] = 3
-    struct.pack_into("<IHH", dbf, 4, 1, 65, 3)
+    struct.pack_into("<IHH", dbf, 4, 1, 97, 103)
     dbf[32:38] = b"STUSPS"
     dbf[43] = ord("C")
     dbf[48] = 2
-    dbf[64] = 13
-    dbf += b" MA\x1a"
+    dbf[64:68] = b"NAME"
+    dbf[75] = ord("C")
+    dbf[80] = 100
+    dbf[96] = 13
+    dbf += b" MA" + b"Massachusetts".ljust(100) + b"\x1a"
     stream = io.BytesIO()
     with ZipFile(stream, "w") as archive:
         archive.writestr("tl_2023_us_state.shp", shp)
@@ -190,6 +261,7 @@ def census_geometry() -> bytes:
 
 def test_census_geometry_covers_boundaries_holes_and_multipart(census_geometry: bytes) -> None:
     states = load_state_polygons(census_geometry)
+    assert states[0][:2] == ("MA", "Massachusetts")
     points = pd.DataFrame([(0, 0), (0.5, 0.5), (2, 2), (1, 2), (4, 4), (6, 6), (8, 8)], columns=["x", "y"])
     assert states_for(points, "x", "y", states).tolist() == ["MA", "MA", "", "MA", "MA", "MA", ""]
 
@@ -206,7 +278,7 @@ def test_census_geometry_rejects_unsupported_input(census_geometry: bytes, damag
     elif damage == "missing_field":
         dbf[32:38] = b"OTHER_"
     elif damage == "deleted_record":
-        dbf[65] = ord("*")
+        dbf[97] = ord("*")
     else:
         struct.pack_into("<2d", shp, len(shp) - 16, 6, 6)
     stream = io.BytesIO()
@@ -219,7 +291,7 @@ def test_census_geometry_rejects_unsupported_input(census_geometry: bytes, damag
 
 def test_state_assignment_keeps_point_order_and_shared_boundaries(census_geometry: bytes) -> None:
     states = load_state_polygons(census_geometry)
-    states.append(("ZZ", [np.array([(4, 0), (8, 0), (8, 4), (4, 4), (4, 0)])]))
+    states.append(("ZZ", "Example", [np.array([(4, 0), (8, 0), (8, 4), (4, 4), (4, 0)])]))
     points = pd.DataFrame([(0.5, 0.5), (2, 2), (4, 2), (6, 2)] * 20, columns=["x", "y"])
     expected = ["MA", "", "ZZ", "ZZ"] * 20
     assert states_for(points, "x", "y", states).tolist() == expected
