@@ -80,16 +80,16 @@ import data_designer.config as dd
 
 cases = [
     {
-        "row_id": "keep_first-02",
+        "row_id": "keep_first-01",
         "family": "keep_first",
         "defect": "keep the first record for every ID, ignoring subsequent dates",
-        "style": "mapping-based loop",
+        "style": "one-pass loop",
     },
     {
-        "row_id": "ties_keep_last-01",
+        "row_id": "ties_keep_last-02",
         "family": "ties_keep_last",
         "defect": "select the newest date, but on tied dates keep the last record",
-        "style": "one-pass loop",
+        "style": "mapping-based loop",
     },
 ]
 builder.with_seed_dataset(dd.DataFrameSeedSource(df=pd.DataFrame(cases)), sampling_strategy="ordered")
@@ -109,22 +109,22 @@ Return Python source only, no markdown, prose, inputs/outputs or imports.""",
 
 Data Designer fills in `defect` and `style` for each row and stores the generated Python in `starter_code`. The CSV inputs and expected outputs come from fixtures we wrote.
 
-Here's the public input for `ties_keep_last-01`, a row generated from the one-pass loop prompt. The row order matters.
+Here's the public input for `ties_keep_last-02`, a row generated from the mapping-based loop prompt. The row order matters.
 
 | `order_id` | `updated_at` | `status` |
 | --- | --- | --- |
-| Z01 | 2026-10-03 | pending |
-| A01 | 2026-10-02 | packed |
-| Z01 | 2026-10-03 | shipped |
+| Z02 | 2026-10-03 | pending |
+| A02 | 2026-10-02 | packed |
+| Z02 | 2026-10-03 | shipped |
 
-For `ties_keep_last-01`, the `starter_code` column contains the following condition.
+For `ties_keep_last-02`, the `starter_code` column contains the following condition.
 
 ```python
-elif row["updated_at"] >= latest[order_id]["updated_at"]:
-    latest[order_id] = row
+elif row["updated_at"] >= selected[order_id]["updated_at"]:
+    selected[order_id] = row
 ```
 
-The second `Z01` record replaces the first because `>=` is true on a tie. The public test expects `Z01/pending` followed by `A01/packed`, and gets `Z01/shipped` followed by `A01/packed`.
+The second `Z02` record replaces the first because `>=` is true on a tie. The public test expects `Z02/pending` followed by `A02/packed`, and gets `Z02/shipped` followed by `A02/packed`.
 
 A custom column compiles each starter, writes the task files, and runs the family's public test in a network-disabled Docker container. It records `qualification.status` as `qualified` when the test reports an output mismatch. This gives the agent a failure to reproduce and lets us count how many generated tasks make it to repair.
 
@@ -132,13 +132,13 @@ A custom column compiles each starter, writes the task files, and runs the famil
 
 `SkipConfig` runs the `rollout` column only for qualified rows. The column sends the row ID to the recipe's local `/repair` route. The service starts a Gym agent session, puts `clean.py`, `orders.csv`, and `public_test.py` into Pi's workspace, then activates Pi with the repair instructions. Each rollout gets its own sandbox from the same prebuilt image.
 
-Pi gets the intended behavior and the public test. It can read files, run commands, and edit the workspace. On the `Z01` row, the `edit` tool rejected Pi's arguments. Pi applied the same change with Bash, inspected the file, and reran the test. That recovery is part of the saved rollout.
+Pi gets the intended behavior and the public test. It can read files, run commands, and edit the workspace. On the `Z02` row, Pi inspected the task files, reproduced the mismatch, and changed the comparison with the `edit` tool. It reran the public test and got a pass.
 
-![Nine observed Pi tool calls. The public test fails, the edit call is rejected, Bash applies the patch, and the public test passes. The service exports clean.py, closes Pi's sandbox, then the verifier checks the file.](/assets/gym-rollouts/rollout.png)
+![Six observed Pi tool calls. Pi inspects the task files, reproduces the mismatch, changes the date comparison, and reruns the public test successfully. The service exports clean.py, closes Pi's sandbox, then the verifier checks the file.](/assets/gym-rollouts/rollout.png)
 
 ```diff
--        elif row["updated_at"] >= latest[order_id]["updated_at"]:
-+        elif row["updated_at"] > latest[order_id]["updated_at"]:
+-        elif row["updated_at"] >= selected[order_id]["updated_at"]:
++        elif row["updated_at"] > selected[order_id]["updated_at"]:
 ```
 
 The service exports the edited file before closing the session. Gym removes the sandbox on close. The dataset row keeps the rollout status and points to saved evidence. The experiment also saves the tool calls and their outputs, the edited file, and the diff by row ID.
@@ -199,17 +199,18 @@ dataset = designer.create(builder, num_records=len(cases)).load_dataset()
 
 ### One repair row
 
-For `ties_keep_last-01`, the recipe's `/repair` route stages `clean.py`, `orders.csv`, and `public_test.py` from `tasks/ties_keep_last-01/` and exports Pi's edited file to `episodes/ties_keep_last-01/clean.py`. The recipe's `/verify` route tests that file. It passed the public test and all five held-out cases, so Data Designer accepted the row.
+For `ties_keep_last-02`, the recipe's `/repair` route stages `clean.py`, `orders.csv`, and `public_test.py` from `tasks/ties_keep_last-02/` and exports Pi's edited file to `episodes/ties_keep_last-02/clean.py`. The recipe's `/verify` route tests that file. It passed the public test and all five held-out cases, so Data Designer accepted the row.
 
-These excerpts show the row from the original experiment in the current recipe's schema, alongside its saved evidence.
+Here's an excerpt from the dataset row alongside its saved evidence.
 
 ```json
 {
-  "row_id": "ties_keep_last-01",
+  "row_id": "ties_keep_last-02",
   "family": "ties_keep_last",
   "qualification": { "status": "qualified" },
   "rollout": { "status": "completed" },
   "verifier": {
+    "status": "completed",
     "episode_status": "completed",
     "reward": 1.0,
     "mask_sample": false
@@ -224,19 +225,19 @@ These excerpts show the row from the original experiment in the current recipe's
 ```json
 {
   "seed": {
-    "row_id": "ties_keep_last-01",
+    "row_id": "ties_keep_last-02",
     "family": "ties_keep_last",
     "defect": "select the newest date, but on tied dates keep the last record",
-    "style": "one-pass loop"
+    "style": "mapping-based loop"
   },
   "qualification": {
     "status": "qualified",
-    "public_result": "PUBLIC_MISMATCH: expected [{'order_id': 'Z01', 'updated_at': '2026-10-03', 'status': 'pending'}, {'order_id': 'A01', 'updated_at': '2026-10-02', 'status': 'packed'}], got [{'order_id': 'Z01', 'updated_at': '2026-10-03', 'status': 'shipped'}, {'order_id': 'A01', 'updated_at': '2026-10-02', 'status': 'packed'}]"
+    "public_result": "PUBLIC_MISMATCH: expected [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'pending'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}], got [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'shipped'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}]"
   },
   "files": {
-    "orders.csv": "order_id,updated_at,status\nZ01,2026-10-03,pending\nA01,2026-10-02,packed\nZ01,2026-10-03,shipped\n",
-    "clean.py": "def dedupe(rows):\n    latest = {}\n    first_seen = []\n\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in latest:\n            first_seen.append(order_id)\n            latest[order_id] = row\n        elif row[\"updated_at\"] >= latest[order_id][\"updated_at\"]:\n            latest[order_id] = row\n\n    return [latest[order_id] for order_id in first_seen]\n",
-    "public_test.py": "import csv\nfrom copy import deepcopy\nfrom pathlib import Path\n\nfrom clean import dedupe\n\nwith Path(__file__).with_name(\"orders.csv\").open() as data:\n    rows = list(csv.DictReader(data))\nexpected = deepcopy([rows[0], rows[1]])\nactual = dedupe(rows)\nif actual != expected:\n    print(f\"PUBLIC_MISMATCH: expected {expected!r}, got {actual!r}\")\n    raise SystemExit(1)\nprint(\"public example passed\")\n"
+    "orders.csv": "order_id,updated_at,status\nZ02,2026-10-03,pending\nA02,2026-10-02,packed\nZ02,2026-10-03,shipped\n",
+    "clean.py": "def dedupe(rows):\n    selected = {}\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in selected:\n            selected[order_id] = row\n        elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:\n            selected[order_id] = row\n    return list(selected.values())\n",
+    "public_test.py": "import csv\nfrom copy import deepcopy\nfrom pathlib import Path\n\nfrom clean import dedupe\n\nwith Path(__file__).with_name(\"orders.csv\").open() as data:\n    rows = list(csv.DictReader(data))\nexpected = deepcopy([rows[0], rows[1]])\nactual = dedupe(rows)\nif actual != expected:\n    print(f\"PUBLIC_MISMATCH: expected {expected!r}, got {actual!r}\")\n    raise SystemExit(1)\nprint('public example passed')\n"
   },
   "repair": {
     "model": "Nemotron 3.5 Lightning",
@@ -246,68 +247,52 @@ These excerpts show the row from the original experiment in the current recipe's
         "arguments": {
           "path": "/workspace/clean.py"
         },
-        "output": "def dedupe(rows):\n    latest = {}\n    first_seen = []\n\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in latest:\n            first_seen.append(order_id)\n            latest[order_id] = row\n        elif row[\"updated_at\"] >= latest[order_id][\"updated_at\"]:\n            latest[order_id] = row\n\n    return [latest[order_id] for order_id in first_seen]\n"
+        "output": "def dedupe(rows):\n    selected = {}\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in selected:\n            selected[order_id] = row\n        elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:\n            selected[order_id] = row\n    return list(selected.values())\n"
       },
       {
         "tool": "read",
         "arguments": {
           "path": "/workspace/public_test.py"
         },
-        "output": "import csv\nfrom copy import deepcopy\nfrom pathlib import Path\n\nfrom clean import dedupe\n\nwith Path(__file__).with_name(\"orders.csv\").open() as data:\n    rows = list(csv.DictReader(data))\nexpected = deepcopy([rows[0], rows[1]])\nactual = dedupe(rows)\nif actual != expected:\n    print(f\"PUBLIC_MISMATCH: expected {expected!r}, got {actual!r}\")\n    raise SystemExit(1)\nprint(\"public example passed\")\n"
+        "output": "import csv\nfrom copy import deepcopy\nfrom pathlib import Path\n\nfrom clean import dedupe\n\nwith Path(__file__).with_name(\"orders.csv\").open() as data:\n    rows = list(csv.DictReader(data))\nexpected = deepcopy([rows[0], rows[1]])\nactual = dedupe(rows)\nif actual != expected:\n    print(f\"PUBLIC_MISMATCH: expected {expected!r}, got {actual!r}\")\n    raise SystemExit(1)\nprint('public example passed')\n"
       },
       {
         "tool": "bash",
         "arguments": {
-          "command": "ls /workspace/"
+          "command": "head -20 /workspace/orders.csv"
         },
-        "output": "clean.py\norders.csv\npublic_test.py\n"
-      },
-      {
-        "tool": "read",
-        "arguments": {
-          "path": "/workspace/orders.csv"
-        },
-        "output": "order_id,updated_at,status\nZ01,2026-10-03,pending\nA01,2026-10-02,packed\nZ01,2026-10-03,shipped\n"
+        "output": "order_id,updated_at,status\nZ02,2026-10-03,pending\nA02,2026-10-02,packed\nZ02,2026-10-03,shipped\n"
       },
       {
         "tool": "bash",
         "arguments": {
-          "command": "cd /workspace && python public_test.py"
+          "command": "python public_test.py"
         },
-        "output": "PUBLIC_MISMATCH: expected [{'order_id': 'Z01', 'updated_at': '2026-10-03', 'status': 'pending'}, {'order_id': 'A01', 'updated_at': '2026-10-02', 'status': 'packed'}], got [{'order_id': 'Z01', 'updated_at': '2026-10-03', 'status': 'shipped'}, {'order_id': 'A01', 'updated_at': '2026-10-02', 'status': 'packed'}]\n\n\nCommand exited with code 1"
+        "output": "PUBLIC_MISMATCH: expected [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'pending'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}], got [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'shipped'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}]\n\n\nCommand exited with code 1"
       },
       {
         "tool": "edit",
         "arguments": {
           "path": "/workspace/clean.py",
-          "edits": "[{\"oldText\": \"elif row[\"updated_at\"] >= latest[order_id][\"updated_at\"]:\", \"newText\": \"elif row[\"updated_at\"] > latest[order_id][\"updated_at\"]:\"}]"
+          "edits": [
+            {
+              "oldText": "elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:",
+              "newText": "elif row[\"updated_at\"] > selected[order_id][\"updated_at\"]:"
+            }
+          ]
         },
-        "output": "Validation failed for tool \"edit\":\n  - edits.0: expected object, got string\n\nReceived arguments:\n{\n  \"path\": \"/workspace/clean.py\",\n  \"edits\": \"[{\\\"oldText\\\": \\\"elif row[\\\"updated_at\\\"] >= latest[order_id][\\\"updated_at\\\"]:\\\", \\\"newText\\\": \\\"elif row[\\\"updated_at\\\"] > latest[order_id][\\\"updated_at\\\"]:\\\"}]\"\n}"
+        "output": "Successfully replaced 1 block(s) in /workspace/clean.py."
       },
       {
         "tool": "bash",
         "arguments": {
-          "command": "cd /workspace && sed -i 's/elif row\\[.updated_at.\\] >= latest\\[order_id\\]\\[.updated_at.\\]/elif row[\"updated_at\"] > latest[order_id][\"updated_at\"]/' clean.py"
-        },
-        "output": "(no output)"
-      },
-      {
-        "tool": "bash",
-        "arguments": {
-          "command": "cd /workspace && cat clean.py"
-        },
-        "output": "def dedupe(rows):\n    latest = {}\n    first_seen = []\n\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in latest:\n            first_seen.append(order_id)\n            latest[order_id] = row\n        elif row[\"updated_at\"] > latest[order_id][\"updated_at\"]:\n            latest[order_id] = row\n\n    return [latest[order_id] for order_id in first_seen]\n"
-      },
-      {
-        "tool": "bash",
-        "arguments": {
-          "command": "cd /workspace && python public_test.py"
+          "command": "python public_test.py"
         },
         "output": "public example passed\n"
       }
     ],
-    "diff": "--- starter/clean.py\n+++ repair/clean.py\n@@ -7,7 +7,7 @@\n         if order_id not in latest:\n             first_seen.append(order_id)\n             latest[order_id] = row\n-        elif row[\"updated_at\"] >= latest[order_id][\"updated_at\"]:\n+        elif row[\"updated_at\"] > latest[order_id][\"updated_at\"]:\n             latest[order_id] = row\n \n     return [latest[order_id] for order_id in first_seen]\n",
-    "clean.py": "def dedupe(rows):\n    latest = {}\n    first_seen = []\n\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in latest:\n            first_seen.append(order_id)\n            latest[order_id] = row\n        elif row[\"updated_at\"] > latest[order_id][\"updated_at\"]:\n            latest[order_id] = row\n\n    return [latest[order_id] for order_id in first_seen]\n"
+    "diff": "--- starter/clean.py\n+++ repair/clean.py\n@@ -4,6 +4,6 @@\n         order_id = row[\"order_id\"]\n         if order_id not in selected:\n             selected[order_id] = row\n-        elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:\n+        elif row[\"updated_at\"] > selected[order_id][\"updated_at\"]:\n             selected[order_id] = row\n     return list(selected.values())\n",
+    "clean.py": "def dedupe(rows):\n    selected = {}\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in selected:\n            selected[order_id] = row\n        elif row[\"updated_at\"] > selected[order_id][\"updated_at\"]:\n            selected[order_id] = row\n    return list(selected.values())\n"
   },
   "verification": {
     "public_pass": true,
@@ -339,35 +324,33 @@ These excerpts show the row from the original experiment in the current recipe's
 
 ### What happened in the run
 
-The results below come from the original 12-task experiment, which used separate Data Designer runs for generation and repair. The current recipe combines both in one run, which we smoke-tested on three tasks.
-
-All 12 starters reproduced their public failure. Pi completed all 12 repairs, and Data Designer accepted every row after verification. We ran the same five held-out tests before and after each repair. The starters passed 32 of 60 checks, and the repairs passed all 60.
+We ran all 12 seed combinations through the five-column workflow in one Data Designer run. All 12 starters reproduced their public failure. Pi completed all 12 repairs, and Data Designer accepted every row after verification. We also ran the five held-out checks on the saved starters. The starters passed 32 of 60 checks, and the repairs passed all 60.
 
 ![Paired held-out results for 12 tasks. Each cell is one check on one task. The starters passed 32 of 60 checks and the repairs passed all 60.](/assets/gym-rollouts/held-out-matrix.png)
 
-The interleaved-ID case is the most revealing. It combines a later update, a newer record followed by an older one, and a tie. Zero of the 12 starters passed it. All 12 repairs did. Empty input already passed across the batch. Showing both cases makes the source of the gain easy to see.
+The interleaved-ID case combines a later update, a newer record followed by an older one, and a tie. All 12 starters failed it and all 12 repairs passed it. Every starter already passed the empty-input case.
 
-In the original run, Gym and Docker ran on an Apple Silicon machine and called hosted models. Pi took a median of 19.4 seconds per activation and made a median of 10 tool calls. Once Gym was ready, the repair and verification batch took 89.2 seconds with up to three concurrent repairs and a prebuilt image.
+Gym and Docker ran on an Apple Silicon machine and called hosted models. Once Gym was ready, the Data Designer run took 53.0 seconds from starter generation through verification and dataset loading, with up to three concurrent repairs and a prebuilt image. Pi took a median of 8.8 seconds per activation and made a median of 10.5 tool calls.
 
-![Pi activation time and tool-call count for each of the 12 repairs. A dashed line marks the 19.4-second median.](/assets/gym-rollouts/repair-runtime.png)
+![Pi activation time and tool-call count for each of the 12 repairs. A dashed line marks the 8.8-second median.](/assets/gym-rollouts/repair-runtime.png)
 
 <details markdown>
 <summary>Per-row measurements</summary>
 
 | Task | Pi activation (s) | Tool calls | Verification (s) |
 | --- | ---: | ---: | ---: |
-| `keep_first-01` | 16.68 | 9 | 0.47 |
-| `keep_first-02` | 19.92 | 12 | 0.57 |
-| `keep_first-03` | 19.93 | 10 | 0.54 |
-| `keep_first-04` | 28.00 | 17 | 0.41 |
-| `keep_last-01` | 21.16 | 10 | 0.44 |
-| `keep_last-02` | 20.03 | 12 | 0.56 |
-| `keep_last-03` | 28.08 | 17 | 0.47 |
-| `keep_last-04` | 16.97 | 11 | 0.42 |
-| `ties_keep_last-01` | 13.92 | 9 | 0.46 |
-| `ties_keep_last-02` | 11.79 | 9 | 0.57 |
-| `ties_keep_last-03` | 18.84 | 10 | 0.47 |
-| `ties_keep_last-04` | 14.53 | 7 | 0.41 |
+| `keep_first-01` | 9.56 | 13 | 0.78 |
+| `keep_first-02` | 8.51 | 9 | 0.56 |
+| `keep_first-03` | 9.01 | 12 | 0.57 |
+| `keep_first-04` | 9.38 | 10 | 0.50 |
+| `keep_last-01` | 8.23 | 11 | 0.87 |
+| `keep_last-02` | 6.75 | 9 | 0.51 |
+| `keep_last-03` | 10.08 | 12 | 0.40 |
+| `keep_last-04` | 9.72 | 13 | 0.61 |
+| `ties_keep_last-01` | 9.27 | 11 | 0.48 |
+| `ties_keep_last-02` | 6.68 | 6 | 0.44 |
+| `ties_keep_last-03` | 6.68 | 7 | 0.89 |
+| `ties_keep_last-04` | 6.76 | 6 | 0.52 |
 
 </details>
 
@@ -409,7 +392,7 @@ For a larger run, [`data-designer-slurm`](/slurm/overview) can launch Data Desig
 
 Inspect [one repair row](#one-repair-row) to see the public mismatch, tool calls, and verifier result. To run the prototype, follow the [Python repair rollout recipe](/recipes/code-generation/gym-python-repair). It includes a three-task smoke test and pins Data Designer, the Gym and plugin revisions, and Pi.
 
-The recipe uses OpenRouter for [Kimi K3.1 Pro](https://openrouter.ai/moonshotai/kimi-k3.1-pro) generation and [Nemotron 3.5 Lightning](https://openrouter.ai/nvidia/nemotron-3.5-lightning) repair. All three starters qualified in the single-run smoke test, and all three repairs passed the public test and five held-out tests.
+The recipe uses OpenRouter for [Kimi K3.1 Pro](https://openrouter.ai/moonshotai/kimi-k3.1-pro) generation and [Nemotron 3.5 Lightning](https://openrouter.ai/nvidia/nemotron-3.5-lightning) repair. Use the default of four starters per defect family to run all 12 seed combinations from the experiment.
 
 If you already have Harbor-format tasks, Gym's [Harbor environment server](https://github.com/NVIDIA-NeMo/Gym/tree/main/environment_servers/harbor) can read the task files, run the agent and verifier, and return a scored episode in one call. Our CSV example keeps verification as its own column so you can inspect the artifact handoff and see where the reward comes from.
 
