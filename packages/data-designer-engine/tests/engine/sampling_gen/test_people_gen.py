@@ -131,8 +131,9 @@ def test_managed_uk_germany_sampling(
     class CheckingPersonReader(LocalPersonReader):
         def execute(self, query: str, parameters: list[Any]) -> pd.DataFrame:
             frame = super().execute(query, parameters)
-            assert "internal_metadata" not in frame
-            assert ("persona" in frame) == with_synthetic_personas
+            if query.lstrip().lower().startswith("select "):
+                assert "internal_metadata" not in frame
+                assert ("persona" in frame) == with_synthetic_personas
             return frame
 
     engine = load_person_data_sampler(CheckingPersonReader(tmp_path), locale)

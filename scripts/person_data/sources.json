@@ -37,5 +37,41 @@
       "license": "CC0-1.0",
       "license_url": "https://www.wikidata.org/wiki/Wikidata:Licensing"
     }
+  },
+  "area_code_validation": {
+    "package": {
+      "name": "phonenumbers",
+      "version": "9.0.44",
+      "url": "https://pypi.org/project/phonenumbers/9.0.44/",
+      "license": "Apache-2.0",
+      "license_url": "https://github.com/daviddrysdale/python-phonenumbers/blob/v9.0.44/LICENSE"
+    },
+    "supplements": {
+      "reuse": "US copyright does not protect facts. These are bare factual assignments from state utility agencies.",
+      "reuse_url": "https://www.copyright.gov/help/faq/faq-protect.html",
+      "verified": "2026-12-01",
+      "assignments": {
+        "436": {
+          "state": "OH",
+          "url": "https://www.occ.ohio.gov/factsheet/ohio-area-code-update"
+        },
+        "621": {
+          "state": "TX",
+          "url": "https://ftp.puc.texas.gov/public/puct-info/agency/resources/pubs/news/2025/New_621_Houston_Area_Code_to_Take_Effect_This_Month.pdf"
+        },
+        "624": {
+          "state": "NY",
+          "url": "https://dps.ny.gov/system/files/documents/2023/09/pr23085.pdf"
+        },
+        "837": {
+          "state": "CA",
+          "url": "https://www.cpuc.ca.gov/news-and-updates/all-news/cpuc-reminds-consumers-of-the-new-837-area-code-coming-to-the-530-region-on-january-31"
+        },
+        "861": {
+          "state": "IL",
+          "url": "https://www.illinois.gov/content/dam/soi/en/web/illinois/iisnewsattachments/26076-new-861-area-code-is-coming-to-the-illinois-309-area-code-region.pdf"
+        }
+      }
+    }
   }
 }
