@@ -44,6 +44,7 @@ from data_designer.config.sampler_params import (
 from data_designer.config.utils.code_lang import CodeLang
 from data_designer.config.utils.errors import UserJinjaTemplateSyntaxError
 from data_designer.config.utils.trace_type import TraceType
+from data_designer.config.utils.type_helpers import DECIMAL_SCHEMA_KEY
 from data_designer.config.validator_params import CodeValidatorParams
 
 stub_prompt = "test_prompt {{some_column}}"
@@ -804,21 +805,23 @@ def test_expression_column_skip_value_incompatible_raises() -> None:
         )
 
 
-def test_llm_structured_column_config_keeps_decimal_patterns() -> None:
-    """Decimal fields keep the string pattern that decimal normalization reads, on every pydantic version."""
+def test_llm_structured_column_config_tags_decimal_fields() -> None:
+    """Decimal fields carry their decimal places in the serializable schema, on every pydantic version."""
 
     class Item(BaseModel):
-        price: Decimal = Field(decimal_places=2)
+        price: Decimal = Field(max_digits=3, decimal_places=2)
 
     class Order(BaseModel):
         total: Decimal = Field(decimal_places=1)
+        tip: Decimal | None = None
         item: Item
 
     config = LLMStructuredColumnConfig(
         name="order", prompt=stub_prompt, output_format=Order, model_alias=stub_model_alias
     )
 
-    total = config.output_format["properties"]["total"]["anyOf"]
-    price = config.output_format["$defs"]["Item"]["properties"]["price"]["anyOf"]
-    assert total[1]["pattern"].endswith(r"\d{0,1}0*$")
-    assert price[1]["pattern"].endswith(r"\d{0,2}0*$")
+    properties = config.output_format["properties"]
+    assert properties["total"][DECIMAL_SCHEMA_KEY] == {"decimal_places": 1}
+    assert properties["tip"]["anyOf"][0][DECIMAL_SCHEMA_KEY] == {"decimal_places": None}
+    assert config.output_format["$defs"]["Item"]["properties"]["price"][DECIMAL_SCHEMA_KEY] == {"decimal_places": 2}
+    assert "pattern" in properties["total"]["anyOf"][1]

@@ -107,32 +107,23 @@ def resolve_string_enum(enum_instance: Any, enum_type: type[Enum]) -> Enum:
 SAMPLER_PARAMS = get_sampler_params()
 
 
-def _decimal_pattern(max_digits: int | None, decimal_places: int | None) -> str:
-    """Build the string pattern pydantic < 2.14 put on Decimal fields, which decimal normalization reads."""
-    pattern = r"^(?!^[-+.]*$)[+-]?0*"
-    if max_digits is not None and decimal_places is not None:
-        integer_places = max(0, max_digits - decimal_places)
-        return pattern + (
-            rf"(?:\d{{0,{integer_places}}}|(?=[\d.]{{1,{max_digits + 1}}}0*$)"
-            rf"\d{{0,{integer_places}}}\.\d{{0,{decimal_places}}}0*$)"
-        )
-    if max_digits is not None:
-        return pattern + rf"(?:\d{{0,{max_digits}}}|(?=[\d.]{{1,{max_digits + 1}}}0*$)\d*\.\d*0*$)"
-    if decimal_places is not None:
-        return pattern + rf"\d*\.?\d{{0,{decimal_places}}}0*$"
-    return pattern + r"\d*\.?\d*$"
+DECIMAL_SCHEMA_KEY = "x-data-designer-decimal"
 
 
-class _DecimalPatternJsonSchema(GenerateJsonSchema):
-    """Keep the Decimal string pattern that pydantic 2.14 stopped emitting by default.
-
-    Older pydantic versions never call `get_decimal_pattern` and emit the same pattern themselves.
-    """
+class _DecimalJsonSchema(GenerateJsonSchema):
+    """Tag Decimal fields with their decimal places so structured outputs can be normalized without reading regexes."""
 
     def get_decimal_pattern(self, schema: Any) -> str | None:
-        return _decimal_pattern(schema.get("max_digits"), schema.get("decimal_places"))
+        # Only called by pydantic >= 2.14, which leaves the pattern out by default. Older versions always emit one.
+        return self.build_decimal_pattern(schema)
+
+    def decimal_schema(self, schema: Any) -> dict[str, Any]:
+        json_schema = super().decimal_schema(schema)
+        if self.mode == "validation":
+            json_schema[DECIMAL_SCHEMA_KEY] = {"decimal_places": schema.get("decimal_places")}
+        return json_schema
 
 
 def model_json_schema(model: type[BaseModel]) -> dict[str, Any]:
-    """Return a model's JSON schema with Decimal fields marked the same way on every supported pydantic version."""
-    return model.model_json_schema(schema_generator=_DecimalPatternJsonSchema)
+    """Return a model's JSON schema with each Decimal field tagged under `DECIMAL_SCHEMA_KEY`."""
+    return model.model_json_schema(schema_generator=_DecimalJsonSchema)

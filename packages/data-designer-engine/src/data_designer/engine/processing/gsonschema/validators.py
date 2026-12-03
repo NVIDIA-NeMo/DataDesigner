@@ -12,6 +12,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, overload
 
 import data_designer.lazy_heavy_imports as lazy
+from data_designer.config.utils.type_helpers import DECIMAL_SCHEMA_KEY
 from data_designer.engine.processing.gsonschema.exceptions import JSONSchemaValidationError
 from data_designer.engine.processing.gsonschema.schema_transformers import forbid_additional_properties
 from data_designer.engine.processing.gsonschema.types import DataObjectT, JSONSchemaT, T_primitive
@@ -186,107 +187,94 @@ def extend_jsonschema_validator_with_pruning(validator):
     )
 
 
-def _get_decimal_info_from_anyof(schema: dict) -> tuple[bool, int | None]:
-    """Check if schema is a Decimal anyOf and extract decimal places.
+_NOT_DECIMAL = object()
+_SCHEMA_CHILDREN = ("properties", "$defs", "definitions", "anyOf", "oneOf", "allOf", "items", "prefixItems")
 
-    Returns (is_decimal, decimal_places) where decimal_places is None if no constraint.
-    """
+
+def _legacy_decimal_places(schema: dict) -> int | None | object:
+    """Read the decimal places of an untagged Decimal schema from the string pattern pydantic < 2.14 emitted."""
     any_of = schema.get("anyOf")
-    if not isinstance(any_of, list):
-        return False, None
-
-    has_number = any(item.get("type") == "number" for item in any_of)
-    if not has_number:
-        return False, None
-
+    if not isinstance(any_of, list) or not any(
+        isinstance(item, dict) and item.get("type") == "number" for item in any_of
+    ):
+        return _NOT_DECIMAL
     for item in any_of:
-        if item.get("type") == "string" and "pattern" in item:
-            match = re.search(r"\\d\{0,(\d+)\}", item["pattern"])
-            if match:
-                return True, int(match.group(1))
-            return True, None  # Decimal without precision constraint
-    return False, None
+        if isinstance(item, dict) and item.get("type") == "string" and "pattern" in item:
+            # The decimal places follow the decimal point; with max_digits the pattern starts with the integer places.
+            match = re.search(r"\\\.\??\\d\{0,(\d+)\}", item["pattern"])
+            return int(match.group(1)) if match else None
+    return _NOT_DECIMAL
 
 
-def normalize_decimal_fields(obj: DataObjectT, schema: JSONSchemaT) -> DataObjectT:
-    """Normalize Decimal-like anyOf fields to floats with proper precision."""
-    return _normalize_decimal_fields(obj, schema, schema.get("$defs", {}))
+def _decimal_places(schema: Any) -> int | None | object:
+    if not isinstance(schema, dict):
+        return _NOT_DECIMAL
+    if DECIMAL_SCHEMA_KEY in schema:
+        return (schema[DECIMAL_SCHEMA_KEY] or {}).get("decimal_places")
+    return _legacy_decimal_places(schema)
 
 
-def _resolve_local_ref(schema_part: Any, defs: dict) -> dict:
-    if not isinstance(schema_part, dict):
-        return {}
-    ref = schema_part.get("$ref")
-    if isinstance(ref, str) and ref.startswith("#/$defs/"):
-        return defs.get(ref[len("#/$defs/") :], {})
-    return schema_part
+def _has_decimal_fields(schema: Any) -> bool:
+    if isinstance(schema, list):
+        return any(_has_decimal_fields(child) for child in schema)
+    if not isinstance(schema, dict):
+        return False
+    if _decimal_places(schema) is not _NOT_DECIMAL:
+        return True
+    return any(
+        _has_decimal_fields(list(child.values()) if key in ("properties", "$defs", "definitions") else child)
+        for key, child in schema.items()
+        if key in _SCHEMA_CHILDREN and isinstance(child, (dict, list))
+    )
 
 
-def _alternatives(schema_part: Any, defs: dict) -> list[dict]:
-    """Return the schema and, for unions (`anyOf`/`oneOf`), each alternative, with local `$ref`s resolved."""
-    resolved = _resolve_local_ref(schema_part, defs)
-    alternatives = [resolved]
-    for key in ("anyOf", "oneOf"):
-        alternatives += [_resolve_local_ref(alternative, defs) for alternative in resolved.get(key, [])]
-    return alternatives
+def _is_valid_under(validator: Any, schema: Any, value: Any) -> bool:
+    # An explicit dialect selects the stock validator while evolve retains reference scope.
+    return validator.evolve(
+        schema={"$schema": _get_default_validator().META_SCHEMA["$id"], "anyOf": [schema]}
+    ).is_valid(value)
 
 
-def _is_valid_against(value: Any, schema_part: dict, defs: dict) -> bool:
-    """Check a nested value against one union member, keeping the root `$defs` so `$ref`s still resolve."""
-    return _get_default_validator()({**schema_part, "$defs": defs}).is_valid(value)
+def _normalized_decimal(validator: Any, schema: Any, value: Any) -> Any:
+    """Return a value that already passed `schema` as a rounded float if the branch it matched is a Decimal."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return value
+    places = _decimal_places(schema)
+    if places is _NOT_DECIMAL:
+        alternatives = schema.get("anyOf", schema.get("oneOf")) if isinstance(schema, dict) else None
+        if not isinstance(alternatives, list):
+            return value
+        matches = [alternative for alternative in alternatives if _is_valid_under(validator, alternative, value)]
+        decimal_matches = [m for m in matches if _decimal_places(m) is not _NOT_DECIMAL]
+        # A value that also fits a non-Decimal branch (e.g. a string) is left unchanged.
+        if not decimal_matches or len(decimal_matches) != len(matches):
+            return value
+        places = _decimal_places(decimal_matches[0])
+    d = Decimal(str(value))
+    if places is not None:
+        d = d.quantize(Decimal(f"0.{'0' * places}") if places else Decimal(1), rounding=ROUND_HALF_UP)
+    return float(d)
 
 
-def _object_fit(candidate: dict, value: dict) -> tuple[bool, int]:
-    properties = candidate.get("properties", {})
-    exact = set(candidate.get("required", [])) <= value.keys() <= properties.keys()
-    return exact, len(value.keys() & properties.keys())
+def _properties_with_decimals(
+    validator: Any, properties: dict, instance: DataObjectT, schema: JSONSchemaT
+) -> Iterator[Any]:
+    errors = list(_get_default_validator().VALIDATORS["properties"](validator, properties, instance, schema))
+    yield from errors
+    if errors or not isinstance(instance, dict):
+        return
+    for key, subschema in properties.items():
+        if key in instance:
+            instance[key] = _normalized_decimal(validator, subschema, instance[key])
 
 
-def _object_schema(schema_part: Any, defs: dict, value: dict) -> dict:
-    """Return the object schema that fits a nested dict, e.g. the model in `Model | None` or in `A | B`."""
-    candidates = [alternative for alternative in _alternatives(schema_part, defs) if "properties" in alternative]
-    if len(candidates) < 2:
-        return candidates[0] if candidates else {}
-    return max(candidates, key=lambda c: (_is_valid_against(value, c, defs), *_object_fit(c, value)))
-
-
-def _array_item_schema(schema_part: Any, defs: dict, value: list) -> dict:
-    """Return the item schema of a list field, e.g. of `list[Model] | None` or of `list[A] | list[B]`."""
-    candidates = [alternative for alternative in _alternatives(schema_part, defs) if "items" in alternative]
-    if len(candidates) < 2:
-        return candidates[0]["items"] if candidates else {}
-    items = [v for v in value if isinstance(v, dict)]
-
-    def fit(candidate: dict) -> tuple[bool, int, int]:
-        fits = [_object_fit(_object_schema(candidate["items"], defs, v), v) for v in items]
-        return _is_valid_against(value, candidate, defs), sum(e for e, _ in fits), sum(o for _, o in fits)
-
-    return max(candidates, key=fit)["items"]
-
-
-def _normalize_decimal_fields(obj: DataObjectT, obj_schema: JSONSchemaT, defs: dict) -> DataObjectT:
-    if not isinstance(obj, dict):
-        return obj
-
-    props = _object_schema(obj_schema, defs, obj).get("properties", {})
-
-    for key, value in obj.items():
-        field_schema = _resolve_local_ref(props.get(key, {}), defs)
-
-        if isinstance(value, dict):
-            obj[key] = _normalize_decimal_fields(value, field_schema, defs)
-        elif isinstance(value, list):
-            item_schema = _array_item_schema(field_schema, defs, value)
-            obj[key] = [_normalize_decimal_fields(v, item_schema, defs) if isinstance(v, dict) else v for v in value]
-        elif isinstance(value, (int, float, str)) and not isinstance(value, bool):
-            is_decimal, decimal_places = _get_decimal_info_from_anyof(field_schema)
-            if is_decimal:
-                d = Decimal(str(value))
-                if decimal_places is not None:
-                    d = d.quantize(Decimal(f"0.{'0' * decimal_places}"), rounding=ROUND_HALF_UP)
-                obj[key] = float(d)
-
-    return obj
+def _items_with_decimals(validator: Any, items: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+    errors = list(_get_default_validator().VALIDATORS["items"](validator, items, instance, schema))
+    yield from errors
+    if errors or not isinstance(instance, list):
+        return
+    for index in range(len(schema.get("prefixItems", [])), len(instance)):
+        instance[index] = _normalized_decimal(validator, items, instance[index])
 
 
 ## We don't expect the outer data type (e.g. dict, list, or const) to be
@@ -354,11 +342,22 @@ def validate(
     if no_extra_properties:
         schema = forbid_additional_properties(schema)
 
+    if _has_decimal_fields(schema):
+        # Decimals are rounded as each object or list validates. Alternatives are checked on copies, so only the
+        # union branch that validation selects keeps its rounded values.
+        validator = lazy.jsonschema.validators.extend(
+            validator,
+            {
+                "anyOf": _validate_any_of_with_pruning,
+                "oneOf": _validate_one_of_with_discriminator,
+                "properties": _properties_with_decimals,
+                "items": _items_with_decimals,
+            },
+        )
+
     try:
         validator(schema).validate(final_object)
     except lazy.jsonschema.ValidationError as exc:
         raise JSONSchemaValidationError(str(exc)) from exc
-
-    final_object = normalize_decimal_fields(final_object, schema)
 
     return final_object
