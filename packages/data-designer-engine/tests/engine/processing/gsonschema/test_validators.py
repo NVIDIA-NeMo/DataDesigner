@@ -717,3 +717,35 @@ def test_normalize_decimal_fields_reuses_the_selected_branch() -> None:
         "price": 1.26,
         "label": "ok",
     }
+
+
+def test_normalize_decimals_in_the_selected_conditional_branch() -> None:
+    """A Decimal inside the then/else branch an `if` selects is rounded; the condition check itself records nothing."""
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    schema = {
+        "type": "object",
+        "$defs": {"Price": price},
+        "if": {"properties": {"kind": {"const": "charge"}}},
+        "then": {"properties": {"price": {"$ref": "#/$defs/Price"}}},
+        "else": {"properties": {"price": {"type": "string"}}},
+    }
+
+    assert validate({"kind": "charge", "price": 1.257}, schema) == {"kind": "charge", "price": 1.26}
+    assert validate({"kind": "note", "price": "1.257"}, schema) == {"kind": "note", "price": "1.257"}
+
+
+def test_roundings_follow_children_copied_by_a_later_union() -> None:
+    """A rounding recorded on a child survives a later union that replaces the child with its own (pruned) copy."""
+    item = model_json_schema(_LineItem)
+    schema = {
+        "type": "object",
+        "$defs": item.get("$defs", {}),
+        "properties": {"child": {"type": "object", "properties": {"price": item["properties"]["price"]}}},
+        "allOf": [
+            {"anyOf": [{"type": "object", "properties": {"child": {}}, "additionalProperties": False}]},
+        ],
+    }
+
+    result = validate({"child": {"price": "1.25"}, "extra": 1}, schema, pruning=True)
+
+    assert result == {"child": {"price": 1.25}}

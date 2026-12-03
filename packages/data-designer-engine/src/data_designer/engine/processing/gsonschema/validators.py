@@ -86,8 +86,11 @@ def _validate_alternatives_with_pruning(
     pending = _pending_decimals.get() if _pending_decimals.get() is not None else []
     base = len(pending)
     recorded: dict[int, list[list[Any]]] = {}
+    copies: dict[int, dict[int, Any]] = {}
     for index, subschema in enumerate(alternatives):
-        candidate = deepcopy(instance)
+        # The memo maps each original nested container to its copy in this candidate.
+        copies[index] = {}
+        candidate = deepcopy(instance, copies[index])
         start = len(pending)
         candidate_errors = list(validator.descend(candidate, subschema, schema_path=index))
         # Roundings recorded by this candidate are kept aside and restored only if it is the selected branch.
@@ -124,10 +127,15 @@ def _validate_alternatives_with_pruning(
             return
 
     index, selected = matches[0]
-    # The selected candidate's contents move into the instance, so its own roundings now target the instance.
+    # The selected candidate's contents move into the instance, so its own roundings now target the instance, and
+    # roundings recorded earlier on the instance's nested containers move to the copies that replace them.
     for entry in recorded[index]:
         if entry[0] is selected:
             entry[0] = instance
+    for entry in pending[:base]:
+        copy = copies[index].get(id(entry[0])) if entry[0] is not instance else None
+        if isinstance(copy, (dict, list)):
+            entry[0] = copy
     del pending[base:]
     pending.extend(recorded[index])
     if isinstance(instance, dict):
@@ -328,7 +336,7 @@ def _any_of_with_decimals(validator: Any, any_of: Any, instance: DataObjectT, sc
 
 
 def _without_decimals(base: Any) -> Any:
-    """Wrap a keyword whose subschemas don't decide the value's type (`not`, `if`, `contains`) so they record nothing."""
+    """Wrap a keyword whose subschemas don't decide the value's type (`not`, `contains`) so they record nothing."""
 
     def keyword(validator: Any, value: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
         token = _pending_decimals.set(None)
@@ -339,6 +347,18 @@ def _without_decimals(base: Any) -> Any:
         yield from errors
 
     return keyword
+
+
+def _if_with_decimals(validator: Any, if_schema: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+    """Like the stock `if`, but only the condition check records nothing; the selected then/else branch still does."""
+    token = _pending_decimals.set(None)
+    try:
+        matches_if = validator.evolve(schema=if_schema).is_valid(instance)
+    finally:
+        _pending_decimals.reset(token)
+    branch = "then" if matches_if else "else"
+    if branch in schema:
+        yield from validator.descend(instance, schema[branch], schema_path=branch)
 
 
 def _extend_with_decimals(validator: type) -> type:
@@ -354,7 +374,7 @@ def _extend_with_decimals(validator: type) -> type:
             "items": _items(keywords["items"]),
             "prefixItems": _prefix_items,
             "not": _without_decimals(keywords["not"]),
-            "if": _without_decimals(keywords["if"]),
+            "if": _if_with_decimals,
             "contains": _without_decimals(keywords["contains"]),
         },
     )
@@ -453,7 +473,8 @@ def validate(
     # validation selected: roundings recorded on discarded union candidates aren't part of the result.
     reachable = _containers(final_object)
     for container, key, rounded in pending:
-        if id(container) in reachable:
+        present = key in container if isinstance(container, dict) else key < len(container)
+        if id(container) in reachable and present:
             container[key] = rounded
 
     return final_object
