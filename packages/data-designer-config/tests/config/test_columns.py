@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Literal
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from data_designer.config.base import SkipConfig
 from data_designer.config.column_configs import (
@@ -801,3 +802,23 @@ def test_expression_column_skip_value_incompatible_raises() -> None:
             dtype="int",
             skip=SkipConfig(when="{{ flag }}", value="not-a-number"),
         )
+
+
+def test_llm_structured_column_config_keeps_decimal_patterns() -> None:
+    """Decimal fields keep the string pattern that decimal normalization reads, on every pydantic version."""
+
+    class Item(BaseModel):
+        price: Decimal = Field(decimal_places=2)
+
+    class Order(BaseModel):
+        total: Decimal = Field(decimal_places=1)
+        item: Item
+
+    config = LLMStructuredColumnConfig(
+        name="order", prompt=stub_prompt, output_format=Order, model_alias=stub_model_alias
+    )
+
+    total = config.output_format["properties"]["total"]["anyOf"]
+    price = config.output_format["$defs"]["Item"]["properties"]["price"]["anyOf"]
+    assert total[1]["pattern"].endswith(r"\d{0,1}0*$")
+    assert price[1]["pattern"].endswith(r"\d{0,2}0*$")

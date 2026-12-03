@@ -8,6 +8,8 @@ from decimal import Decimal
 import pytest
 from pydantic import BaseModel, Field
 
+import data_designer.lazy_heavy_imports as lazy
+from data_designer.config.utils.type_helpers import model_json_schema
 from data_designer.engine.processing.gsonschema.validators import JSONSchemaValidationError, validate
 
 
@@ -475,7 +477,7 @@ def test_normalize_decimal_fields_in_nested_models() -> None:
         "items": [{"name": "ink", "price": 7.257}, {"name": "pad", "price": 2}],
     }
 
-    result = validate(data, _Order.model_json_schema(), pruning=True, no_extra_properties=True)
+    result = validate(data, model_json_schema(_Order), pruning=True, no_extra_properties=True)
 
     assert result == {
         "total": 10.5,
@@ -497,7 +499,7 @@ def test_normalize_decimal_fields_uses_the_nested_schema() -> None:
         code: Decimal = Field(decimal_places=1)
         inner: Inner
 
-    result = validate({"code": 1.25, "inner": {"code": "2.25"}}, Outer.model_json_schema())
+    result = validate({"code": 1.25, "inner": {"code": "2.25"}}, model_json_schema(Outer))
 
     assert result == {"code": 1.3, "inner": {"code": "2.25"}}
 
@@ -516,7 +518,7 @@ def test_normalize_decimal_fields_picks_the_matching_union_model() -> None:
     class Entry(BaseModel):
         entry: Note | Charge
 
-    schema = Entry.model_json_schema()
+    schema = model_json_schema(Entry)
 
     note = validate({"entry": {"text": "memo", "price": "2.25"}}, schema)
     charge = validate({"entry": {"amount": "3.25", "price": 1.25}}, schema)
@@ -532,7 +534,7 @@ def test_normalize_decimal_fields_in_optional_list() -> None:
         items: list[_LineItem] | None = None
 
     result = validate(
-        {"items": [{"name": "ink", "price": 7.257}, {"name": "pad", "price": "2.50"}]}, Cart.model_json_schema()
+        {"items": [{"name": "ink", "price": 7.257}, {"name": "pad", "price": "2.50"}]}, model_json_schema(Cart)
     )
 
     assert result == {"items": [{"name": "ink", "price": 7.26}, {"name": "pad", "price": 2.5}]}
@@ -550,10 +552,26 @@ def test_normalize_decimal_fields_picks_the_matching_list_type() -> None:
     class Ledger(BaseModel):
         items: list[Charge] | list[Note]
 
-    schema = Ledger.model_json_schema()
+    schema = model_json_schema(Ledger)
 
     notes = validate({"items": [{"price": "memo"}]}, schema)
     charges = validate({"items": [{"price": 1.257}]}, schema)
 
     assert notes == {"items": [{"price": "memo"}]}
     assert charges == {"items": [{"price": 1.26}]}
+
+
+def test_nested_decimals_write_to_one_parquet_batch(tmp_path) -> None:
+    """A batch mixing string and numeric nested Decimal values ends up with one column type, so Parquet can write it."""
+    schema = model_json_schema(_Order)
+    records = [
+        {"total": "10.50", "item": {"name": "pen", "price": "3.25"}, "items": [{"name": "ink", "price": 7.257}]},
+        {"total": 4, "item": {"name": "pad", "price": 2.505}, "items": [{"name": "nib", "price": "1.5"}]},
+    ]
+
+    batch = lazy.pd.DataFrame([validate(record, schema) for record in records])
+    batch.to_parquet(tmp_path / "batch.parquet", index=False)
+
+    written = lazy.pd.read_parquet(tmp_path / "batch.parquet")
+    assert [row["price"] for row in written["item"]] == [3.25, 2.51]
+    assert [row[0]["price"] for row in written["items"]] == [7.26, 1.5]
