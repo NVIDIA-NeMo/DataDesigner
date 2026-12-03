@@ -231,26 +231,37 @@ def _alternatives(schema_part: Any, defs: dict) -> list[dict]:
     return alternatives
 
 
+def _is_valid_against(value: Any, schema_part: dict, defs: dict) -> bool:
+    """Check a nested value against one union member, keeping the root `$defs` so `$ref`s still resolve."""
+    return _get_default_validator()({**schema_part, "$defs": defs}).is_valid(value)
+
+
+def _object_fit(candidate: dict, value: dict) -> tuple[bool, int]:
+    properties = candidate.get("properties", {})
+    exact = set(candidate.get("required", [])) <= value.keys() <= properties.keys()
+    return exact, len(value.keys() & properties.keys())
+
+
 def _object_schema(schema_part: Any, defs: dict, value: dict) -> dict:
     """Return the object schema that fits a nested dict, e.g. the model in `Model | None` or in `A | B`."""
     candidates = [alternative for alternative in _alternatives(schema_part, defs) if "properties" in alternative]
-    if not candidates:
-        return {}
-
-    def fit(candidate: dict) -> tuple[bool, int]:
-        properties = candidate["properties"]
-        exact = set(candidate.get("required", [])) <= value.keys() <= properties.keys()
-        return exact, len(value.keys() & properties.keys())
-
-    return max(candidates, key=fit)
+    if len(candidates) < 2:
+        return candidates[0] if candidates else {}
+    return max(candidates, key=lambda c: (_is_valid_against(value, c, defs), *_object_fit(c, value)))
 
 
-def _array_item_schema(schema_part: Any, defs: dict) -> dict:
-    """Return the item schema of a list field, e.g. of `list[Model] | None`."""
-    for alternative in _alternatives(schema_part, defs):
-        if "items" in alternative:
-            return alternative["items"]
-    return {}
+def _array_item_schema(schema_part: Any, defs: dict, value: list) -> dict:
+    """Return the item schema of a list field, e.g. of `list[Model] | None` or of `list[A] | list[B]`."""
+    candidates = [alternative for alternative in _alternatives(schema_part, defs) if "items" in alternative]
+    if len(candidates) < 2:
+        return candidates[0]["items"] if candidates else {}
+    items = [v for v in value if isinstance(v, dict)]
+
+    def fit(candidate: dict) -> tuple[bool, int, int]:
+        fits = [_object_fit(_object_schema(candidate["items"], defs, v), v) for v in items]
+        return _is_valid_against(value, candidate, defs), sum(e for e, _ in fits), sum(o for _, o in fits)
+
+    return max(candidates, key=fit)["items"]
 
 
 def _normalize_decimal_fields(obj: DataObjectT, obj_schema: JSONSchemaT, defs: dict) -> DataObjectT:
@@ -265,7 +276,7 @@ def _normalize_decimal_fields(obj: DataObjectT, obj_schema: JSONSchemaT, defs: d
         if isinstance(value, dict):
             obj[key] = _normalize_decimal_fields(value, field_schema, defs)
         elif isinstance(value, list):
-            item_schema = _array_item_schema(field_schema, defs)
+            item_schema = _array_item_schema(field_schema, defs, value)
             obj[key] = [_normalize_decimal_fields(v, item_schema, defs) if isinstance(v, dict) else v for v in value]
         elif isinstance(value, (int, float, str)) and not isinstance(value, bool):
             is_decimal, decimal_places = _get_decimal_info_from_anyof(field_schema)

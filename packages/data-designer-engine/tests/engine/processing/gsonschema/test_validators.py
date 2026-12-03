@@ -536,3 +536,24 @@ def test_normalize_decimal_fields_in_optional_list() -> None:
     )
 
     assert result == {"items": [{"name": "ink", "price": 7.26}, {"name": "pad", "price": 2.5}]}
+
+
+def test_normalize_decimal_fields_picks_the_matching_list_type() -> None:
+    """In a union of list types, the items are normalized with the list type they match, even with the same keys."""
+
+    class Charge(BaseModel):
+        price: Decimal = Field(decimal_places=2)
+
+    class Note(BaseModel):
+        price: str
+
+    class Ledger(BaseModel):
+        items: list[Charge] | list[Note]
+
+    schema = Ledger.model_json_schema()
+
+    notes = validate({"items": [{"price": "memo"}]}, schema)
+    charges = validate({"items": [{"price": 1.257}]}, schema)
+
+    assert notes == {"items": [{"price": "memo"}]}
+    assert charges == {"items": [{"price": 1.26}]}
