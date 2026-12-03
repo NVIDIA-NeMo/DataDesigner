@@ -832,6 +832,29 @@ def test_filesystem_seed_reader_full_output_raises_when_all_manifest_rows_fan_ou
         reader.create_duckdb_connection().execute(f"SELECT * FROM '{reader.get_dataset_uri()}'").df()
 
 
+@pytest.mark.parametrize("directory_name", ["o'brien", "it''s", "'quoted'"])
+def test_local_file_seed_reader_escapes_single_quotes_in_path(tmp_path: Path, directory_name: str) -> None:
+    seed_dir = tmp_path / directory_name
+    seed_dir.mkdir()
+    lazy.pd.DataFrame({"name": ["a", "b", "c"]}).to_parquet(seed_dir / "seed.parquet", index=False)
+
+    reader = LocalFileSeedReader()
+    reader.attach(LocalFileSeedSource(path=str(seed_dir / "seed.parquet")), PlaintextResolver())
+
+    assert reader.get_column_names() == ["name"]
+    assert reader.get_seed_dataset_size() == 3
+
+    full_reader = reader.create_batch_reader(batch_size=10, index_range=None, shuffle=False)
+    assert list(full_reader.read_next_batch().to_pandas()["name"]) == ["a", "b", "c"]
+
+    ranged_reader = reader.create_batch_reader(
+        batch_size=10,
+        index_range=IndexRange(start=1, end=2),
+        shuffle=False,
+    )
+    assert list(ranged_reader.read_next_batch().to_pandas()["name"]) == ["b", "c"]
+
+
 def test_local_file_seed_reader_uses_load_time_runtime_path_when_cwd_changes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
