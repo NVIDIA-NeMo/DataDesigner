@@ -299,6 +299,7 @@ def test_datetime_sampler_sample_respects_start_when_start_is_not_on_unit_bounda
     assert (result < lazy.np.datetime64(end)).all()
 
 
+@pytest.mark.parametrize("fractional_end", [False, True])
 @pytest.mark.parametrize(
     "start,end,unit,expected",
     [
@@ -316,8 +317,10 @@ def test_datetime_sampler_sample_respects_start_when_start_is_not_on_unit_bounda
     ],
 )
 def test_datetime_sampler_sample_keeps_seeded_output_when_start_is_on_unit_boundary(
-    start: str, end: str, unit: str, expected: list[str]
+    start: str, end: str, unit: str, expected: list[str], fractional_end: bool
 ) -> None:
+    if fractional_end:
+        end = f"{lazy.np.datetime64(end, 's')}.500"
     params = DatetimeSamplerParams(start=start, end=end, unit=unit)
     sampler = DatetimeSampler(params=params, random_state=42)
 
@@ -335,6 +338,10 @@ def test_datetime_sampler_sample_keeps_seeded_output_when_start_is_on_unit_bound
         ("2024-01-01T09:30:00", "2024-01-01T10:00:00.500", "h", "2024-01-01T10"),
         ("2024-01-01T09:30:30", "2024-01-01T09:31:00.500", "m", "2024-01-01T09:31"),
         ("2024-01-01T09:30:00.500", "2024-01-01T09:30:01.500", "s", "2024-01-01T09:30:01"),
+        ("1677-09-21T00:12:43.145224193", "1677-09-21T00:12:44.500", "s", "1677-09-21T00:12:44"),
+        ("1677-09-21T00:12:43.145224193", "1677-09-22T00:00:00.500", "D", "1677-09-22"),
+        ("2262-04-11T23:47:16", "2262-04-11T23:47:16.854775807", "s", "2262-04-11T23:47:16"),
+        ("1970-01-01T00:59:58.5+01:00", "1970-01-01T00:59:59.5+01:00", "s", "1969-12-31T23:59:59"),
     ],
 )
 def test_datetime_sampler_sample_returns_only_boundary_before_fractional_end(

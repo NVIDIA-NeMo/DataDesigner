@@ -25,6 +25,7 @@ from data_designer.config.sampler_params import (
     UniformSamplerParams,
     UUIDSamplerParams,
 )
+from data_designer.config.utils.constants import NANOSECONDS_PER_SECOND
 from data_designer.engine.sampling_gen.data_sources.base import (
     DataSource,
     DatetimeFormatMixin,
@@ -44,8 +45,6 @@ from data_designer.engine.sampling_gen.people_gen import PeopleGen
 if TYPE_CHECKING:
     import pandas as pd
     import scipy
-
-ONE_BILLION = 10**9
 
 
 class SamplerRegistry:
@@ -137,17 +136,14 @@ class CategorySampler(TypeConversionMixin, Sampler[CategorySamplerParams]):
 @SamplerRegistry.register(SamplerType.DATETIME)
 class DatetimeSampler(DatetimeFormatMixin, Sampler[DatetimeSamplerParams]):
     def sample(self, num_samples: int) -> NumpyArray1dT:
-        # Samples are floored to `unit`, so draw from the first `unit` boundary at or after `start`.
-        # Otherwise, e.g. start="2024-06-15" with unit="Y" yields 2024-01-01, before `start`.
         start_sec = self.params.first_unit_boundary.astype("datetime64[s]").astype(lazy.np.int64)
-        # Exclusive bound in whole seconds, rounded up so whole seconds before a fractional `end` remain available.
-        end_sec = -(-lazy.pd.to_datetime(self.params.end).value // ONE_BILLION)
+        end_sec = lazy.pd.to_datetime(self.params.end).value // NANOSECONDS_PER_SECOND
+        # Keep the old upper bound for seeded runs unless flooring excludes the only valid sample.
+        if end_sec == start_sec:
+            end_sec += 1
 
-        random_ns = (ONE_BILLION * self.rng.randint(start_sec, end_sec, num_samples, dtype=lazy.np.int64)).view(
-            "datetime64[ns]"
-        )
-
-        return lazy.np.array(random_ns, dtype=f"datetime64[{self.params.unit}]")
+        samples = self.rng.randint(start_sec, end_sec, num_samples, dtype=lazy.np.int64).view("datetime64[s]")
+        return samples.astype(f"datetime64[{self.params.unit}]")
 
 
 @SamplerRegistry.register(SamplerType.PERSON)

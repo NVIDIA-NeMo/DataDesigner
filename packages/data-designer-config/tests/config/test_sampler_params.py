@@ -47,6 +47,22 @@ def test_datetime_sampler_params():
         DatetimeSamplerParams(start="invalid", end="invalid", unit="D")
 
 
+@pytest.mark.parametrize("field", ["start", "end"])
+@pytest.mark.parametrize(
+    "value,match",
+    [
+        ("", "Invalid datetime format"),
+        ("NaT", "Invalid datetime format"),
+        ("1677-09-20", "outside the supported nanosecond range"),
+        ("2262-04-12", "outside the supported nanosecond range"),
+    ],
+)
+def test_datetime_sampler_params_rejects_unrepresentable_endpoints(field: str, value: str, match: str) -> None:
+    params = {"start": "1677-09-22", "end": "2024-01-02", field: value}
+    with pytest.raises(ValidationError, match=match):
+        DatetimeSamplerParams(**params)
+
+
 @pytest.mark.parametrize(
     "start,end,unit",
     [
@@ -57,6 +73,7 @@ def test_datetime_sampler_params():
         ("2024-01-01T09:30:30", "2024-01-01T09:30:45", "m"),
         ("2024-01-01T09:30:00.250", "2024-01-01T09:30:00.750", "s"),
         ("2024-01-01", "2024-01-01", "D"),
+        ("2262-04-10T00:00:00.000000001", "2262-04-11T23:47:16.854775807", "Y"),
     ],
 )
 def test_datetime_sampler_params_rejects_range_without_unit_boundary(start: str, end: str, unit: str) -> None:
