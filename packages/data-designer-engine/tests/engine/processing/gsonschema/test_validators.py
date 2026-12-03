@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from typing import Annotated
 
 import pytest
 from pydantic import BaseModel, Field
@@ -661,3 +662,46 @@ def test_one_of_match_is_checked_before_rounding() -> None:
     }
 
     assert validate({"price": 1.257}, schema, pruning=True) == {"price": 1.26}
+
+
+_TwoPlaces = Annotated[Decimal, Field(decimal_places=2)]
+
+
+@pytest.mark.parametrize("all_of_first", [True, False], ids=["allOf-first", "properties-first"])
+def test_constraints_check_the_value_before_rounding(all_of_first: bool) -> None:
+    """Every constraint sees the original value, whatever order the schema lists them in."""
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    keywords = {
+        "allOf": [{"properties": {"price": {"minimum": 1.26}}}],
+        "properties": {"price": price},
+    }
+    schema = {"type": "object", **(keywords if all_of_first else dict(reversed(keywords.items())))}
+
+    with pytest.raises(JSONSchemaValidationError):
+        validate({"price": 1.257}, schema)
+    assert validate({"price": 1.265}, schema) == {"price": 1.27}
+
+
+def test_normalize_decimal_map_values_and_tuples(tmp_path) -> None:
+    """Decimal dict values (`additionalProperties`) and fixed tuples (`prefixItems`) are rounded too."""
+
+    class Row(BaseModel):
+        prices: dict[str, _TwoPlaces]
+        pair: tuple[_TwoPlaces, _TwoPlaces]
+
+    schema = model_json_schema(Row)
+    rows = [
+        validate({"prices": {"k": "1.25"}, "pair": [1.257, "2.50"]}, schema, pruning=True, no_extra_properties=True),
+        validate({"prices": {"k": 1.257}, "pair": ["3.10", 4]}, schema, pruning=True, no_extra_properties=True),
+    ]
+
+    assert rows == [{"prices": {"k": 1.25}, "pair": [1.26, 2.5]}, {"prices": {"k": 1.26}, "pair": [3.1, 4.0]}]
+    lazy.pd.DataFrame(rows).to_parquet(tmp_path / "batch.parquet", index=False)
+
+
+def test_normalize_decimal_fields_enters_property_reference_scope() -> None:
+    """A property with its own `$id` resolves its local references in its own scope."""
+    schema = model_json_schema(_LineItem)
+    schema["properties"]["name"] = {"$id": "child", "$defs": {"Text": {"type": "string"}}, "$ref": "#/$defs/Text"}
+
+    assert validate({"name": "pen", "price": 1.257}, schema) == {"name": "pen", "price": 1.26}
