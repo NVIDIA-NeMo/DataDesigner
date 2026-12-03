@@ -108,8 +108,13 @@ ignore = [
     "ANN401", # Dynamically typed expressions (Any)
 ]
 
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["I002"]
+"tests_e2e/**" = ["I002"]
+
 [tool.ruff.lint.isort]
 known-first-party = ["data_designer", "data_designer_e2e_tests"]
+required-imports = ["from __future__ import annotations"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
