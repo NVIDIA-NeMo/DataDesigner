@@ -23,7 +23,7 @@ from data_designer.engine.column_generators.utils.prompt_renderer import (
 )
 from data_designer.engine.configurable_task import TaskConfigT
 from data_designer.engine.models.recipes.base import ResponseRecipe
-from data_designer.engine.processing.utils import deserialize_json_values
+from data_designer.engine.processing.utils import TemplateContextPreparer, deserialize_json_values
 
 if TYPE_CHECKING:
     from data_designer.engine.models.utils import ChatMessage
@@ -60,6 +60,14 @@ class ColumnGeneratorWithModelChatCompletion(ColumnGeneratorWithModel[TaskConfig
             jinja_rendering_engine=self.resource_provider.run_config.jinja_rendering_engine,
         )
 
+    @functools.cached_property
+    def template_context(self) -> TemplateContextPreparer:
+        return TemplateContextPreparer(
+            keep_scalar_strings=self.resource_provider.run_config.keep_template_scalar_strings,
+            columns=self.config.required_columns,
+            warned_columns=self.resource_provider.template_coercion_warnings,
+        )
+
     def generate(self, data: dict) -> dict:
         kwargs = self._prepare_generation_kwargs(data)
         response, trace = self.model.generate(**kwargs)
@@ -78,7 +86,7 @@ class ColumnGeneratorWithModelChatCompletion(ColumnGeneratorWithModel[TaskConfig
         # Deserialize input data from previous columns so Jinja2 templates can access nested fields
         # Example: If prev column stored '{"key": "value"}', templates can use {{ prev_column.key }}
         # Note: This creates a new dict and doesn't mutate the original `data` argument
-        deserialized_record = deserialize_json_values(data)
+        deserialized_record = self.template_context.prepare(data)
 
         multi_modal_context = self._build_multi_modal_context(deserialized_record)
 

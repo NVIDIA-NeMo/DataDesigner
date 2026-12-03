@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections import Counter
 from typing import TYPE_CHECKING
@@ -14,7 +15,7 @@ from data_designer.engine.column_generators.utils.errors import ExpressionTempla
 from data_designer.engine.context import format_row_group_tag
 from data_designer.engine.processing.ginja.environment import WithJinja2UserTemplateRendering
 from data_designer.engine.processing.ginja.exceptions import EmptyTemplateRenderError, UserTemplateError
-from data_designer.engine.processing.utils import dataframe_to_records, deserialize_json_values
+from data_designer.engine.processing.utils import TemplateContextPreparer, dataframe_to_records
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -28,6 +29,14 @@ _VALID_DTYPES = {"str", "float", "int", "bool"}
 
 
 class ExpressionColumnGenerator(WithJinja2UserTemplateRendering, ColumnGeneratorFullColumn[ExpressionColumnConfig]):
+    @functools.cached_property
+    def template_context(self) -> TemplateContextPreparer:
+        return TemplateContextPreparer(
+            keep_scalar_strings=self.resource_provider.run_config.keep_template_scalar_strings,
+            columns=self.config.required_columns,
+            warned_columns=self.resource_provider.template_coercion_warnings,
+        )
+
     def generate(self, data: pd.DataFrame) -> pd.DataFrame:
         logger.info(f"🧩 {format_row_group_tag()}Generating column `{self.config.name}` from expression")
 
@@ -59,7 +68,7 @@ class ExpressionColumnGenerator(WithJinja2UserTemplateRendering, ColumnGenerator
             row_records = [{} for _ in row_indexes]
 
         for row_index, record in zip(row_indexes, row_records, strict=True):
-            prepared_record = deserialize_json_values(record)
+            prepared_record = self.template_context.prepare(record)
             try:
                 rendered_value = self.render_template(prepared_record)
             except EmptyTemplateRenderError:

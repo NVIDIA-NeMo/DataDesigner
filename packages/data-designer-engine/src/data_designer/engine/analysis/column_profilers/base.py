@@ -22,6 +22,7 @@ class ColumnConfigWithDataFrame(ConfigBase):
     column_config: SingleColumnConfig
     df: pd.DataFrame
     jinja_rendering_engine: JinjaRenderingEngine = JinjaRenderingEngine.SECURE
+    keep_template_scalar_strings: bool = False
 
     @model_validator(mode="after")
     def validate_column_exists(self) -> Self:
