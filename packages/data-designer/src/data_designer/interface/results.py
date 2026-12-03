@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -219,6 +221,10 @@ class DatasetCreationResults(WithRecordSamplerMixin):
         in memory — it reads batch parquet files one at a time and appends each to
         the output file, keeping peak memory proportional to a single batch.
 
+        The export is written to a temporary file in the destination directory and
+        moved into place only after every batch succeeds, so a failed export leaves
+        an existing destination untouched and never leaves a partial file behind.
+
         Args:
             path: Output file path. The exact path is used as-is; the extension is
                 not rewritten.
@@ -249,12 +255,17 @@ class DatasetCreationResults(WithRecordSamplerMixin):
                 f"Unsupported export format: {resolved_format!r}. Choose one of: {', '.join(SUPPORTED_EXPORT_FORMATS)}."
             )
         batch_files = self._get_batch_files()
-        if resolved_format == "jsonl":
-            _export_jsonl(batch_files, path)
-        elif resolved_format == "csv":
-            _export_csv(batch_files, path)
-        elif resolved_format == "parquet":
-            _export_parquet(batch_files, path)
+        temporary_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            if resolved_format == "jsonl":
+                _export_jsonl(batch_files, temporary_path)
+            elif resolved_format == "csv":
+                _export_csv(batch_files, temporary_path)
+            elif resolved_format == "parquet":
+                _export_parquet(batch_files, temporary_path)
+            os.replace(temporary_path, path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
         return path
 
     def push_to_hub(

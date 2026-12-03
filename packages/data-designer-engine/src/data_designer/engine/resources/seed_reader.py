@@ -295,10 +295,15 @@ class SeedReader(ABC, Generic[SourceT]):
         conn.register(table_name, dataframe)
         return conn
 
+    @staticmethod
+    def _quote_dataset_uri(dataset_uri: str) -> str:
+        """Return the dataset URI as a single-quoted SQL string literal."""
+        return "'" + dataset_uri.replace("'", "''") + "'"
+
     def get_seed_dataset_size(self) -> int:
         self._ensure_attached()
         conn = self._get_duckdb_connection()
-        return conn.execute(f"SELECT COUNT(*) FROM '{self.get_dataset_uri()}'").fetchone()[0]
+        return conn.execute(f"SELECT COUNT(*) FROM {self._quote_dataset_uri(self.get_dataset_uri())}").fetchone()[0]
 
     def create_batch_reader(
         self,
@@ -349,7 +354,7 @@ class SeedReader(ABC, Generic[SourceT]):
         """Returns the seed dataset's column names"""
         self._ensure_attached()
         conn = self._get_duckdb_connection()
-        describe_query = f"DESCRIBE SELECT * FROM '{self.get_dataset_uri()}'"
+        describe_query = f"DESCRIBE SELECT * FROM {self._quote_dataset_uri(self.get_dataset_uri())}"
         column_descriptions = conn.execute(describe_query).fetchall()
         return [col[0] for col in column_descriptions]
 
@@ -373,17 +378,18 @@ class SeedReader(ABC, Generic[SourceT]):
         shuffle: bool,
     ) -> str:
         shuffle_query = " ORDER BY RANDOM()" if shuffle else ""
+        dataset_uri_literal = SeedReader._quote_dataset_uri(dataset_uri)
 
         if index_range is not None:
             offset_value = index_range.start
             limit_value = index_range.end - index_range.start + 1
             read_query = f"""
-                SELECT * FROM '{dataset_uri}'
+                SELECT * FROM {dataset_uri_literal}
                 LIMIT {limit_value} OFFSET {offset_value}
             """
             return f"SELECT * FROM ({read_query}){shuffle_query}"
 
-        return f"SELECT * FROM '{dataset_uri}'{shuffle_query}"
+        return f"SELECT * FROM {dataset_uri_literal}{shuffle_query}"
 
     def get_seed_type(self) -> str:
         """Return the seed_type of the source class this reader is generic over."""
