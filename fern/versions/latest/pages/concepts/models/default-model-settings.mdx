@@ -96,7 +96,7 @@ When the Data Designer library or the CLI is initialized, default model configur
   Upgrades do not overwrite existing configuration files. If `nvidia-text`, `nvidia-reasoning`, or an `openai-*` alias still references a retired model (for example `gpt-5` or `gpt-4.1`), update `~/.data-designer/model_configs.yaml` manually or run `data-designer config reset` to restore the current defaults. Resetting deletes all custom configurations.
 </Note>
 
-If you only change the `model` of an existing alias, the saved inference parameters stay as they were. `gpt-5.6-luna` also needed `reasoning_effort` set explicitly for the text alias (omitting it returned HTTP 400), and `gpt-6-luna` is expected to behave the same, so update the parameters together with the model. For example, an `openai-text` alias that used to point at `gpt-4.1`:
+Changing only `model` in a saved alias keeps its existing API route and inference parameters. Apply the settings below to the matching entries in your `model_configs.yaml` file. Set `api` at the alias level, alongside `model` and `provider`.
 
 ```yaml
 model_configs:
@@ -108,6 +108,20 @@ model_configs:
       top_p: 0.95
       extra_body:
         reasoning_effort: none
+  - alias: openai-reasoning
+    model: gpt-6-luna
+    provider: openai
+    api: responses
+    inference_parameters:
+      extra_body:
+        reasoning_effort: medium
+  - alias: openai-vision
+    model: gpt-6-luna
+    provider: openai
+    api: responses
+    inference_parameters:
+      extra_body:
+        reasoning_effort: medium
 ```
 
 `openai-reasoning` and `openai-vision` set `api: responses`, so columns and MCP tool loops use the Responses API. Direct `ModelFacade.completion()` / `acompletion()` calls keep using Chat Completions, where `gpt-6-luna` rejects tool requests with `reasoning_effort: medium` (HTTP 400). Call `responses()` / `aresponses()` instead and carry `response.message.replay_data` into the assistant message of each tool turn:
