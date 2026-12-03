@@ -11,6 +11,7 @@ import pytest
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.processors import SchemaTransformProcessorConfig
+from data_designer.config.run_config import RunConfig
 from data_designer.engine.processing.processors.schema_transform import SchemaTransformProcessor
 from data_designer.engine.resources.resource_provider import ResourceProvider
 from data_designer.engine.storage.artifact_storage import BatchStage
@@ -236,6 +237,41 @@ def test_process_after_batch_with_nested_field_access(
 
     data = lazy.pd.DataFrame(input_data)
     processor.process_after_batch(data, current_batch_number=0)
+    written: pd.DataFrame = processor.artifact_storage.write_batch_to_parquet_file.call_args.kwargs["dataframe"]
+
+    assert written.to_dict(orient="records") == expected_records
+
+
+@pytest.mark.parametrize(
+    ("keep_scalar_strings", "expected_records"),
+    [
+        pytest.param(
+            False,
+            [{"version": "v1.1", "flag": "true"}, {"version": "v007", "flag": "null"}],
+            id="default-coerces",
+        ),
+        pytest.param(
+            True,
+            [{"version": "v1.10", "flag": "true"}, {"version": "v007", "flag": "null"}],
+            id="keep-scalar-strings",
+        ),
+    ],
+)
+def test_process_after_batch_scalar_strings(
+    keep_scalar_strings: bool, expected_records: list[dict], stub_resource_provider: ResourceProvider
+) -> None:
+    stub_resource_provider.artifact_storage = Mock()
+    stub_resource_provider.run_config = RunConfig(keep_template_scalar_strings=keep_scalar_strings)
+    processor = SchemaTransformProcessor(
+        config=SchemaTransformProcessorConfig(
+            template={"version": "v{{ version }}", "flag": "{{ flag }}"}, name="scalar_test"
+        ),
+        resource_provider=stub_resource_provider,
+    )
+
+    processor.process_after_batch(
+        lazy.pd.DataFrame({"version": ["1.10", "007"], "flag": ["true", "null"]}), current_batch_number=0
+    )
     written: pd.DataFrame = processor.artifact_storage.write_batch_to_parquet_file.call_args.kwargs["dataframe"]
 
     assert written.to_dict(orient="records") == expected_records

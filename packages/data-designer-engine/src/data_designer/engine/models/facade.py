@@ -107,6 +107,7 @@ _COMPLETION_REQUEST_FIELDS = frozenset(
         "stop",
         "seed",
         "response_format",
+        "api",
         "frequency_penalty",
         "presence_penalty",
         "timeout",
@@ -307,6 +308,16 @@ class ModelFacade:
                     is_request_successful=response is not None,
                 )
 
+    def responses(self, messages: list[ChatMessage], **kwargs: Any) -> ChatCompletionResponse:
+        """Return an answer and replay data using the provider's conversation API."""
+        kwargs["api"] = "responses"
+        return self.completion(messages, **kwargs)
+
+    async def aresponses(self, messages: list[ChatMessage], **kwargs: Any) -> ChatCompletionResponse:
+        """Async counterpart of responses()."""
+        kwargs["api"] = "responses"
+        return await self.acompletion(messages, **kwargs)
+
     # --- generate / agenerate ---
 
     @catch_llm_exceptions
@@ -410,7 +421,8 @@ class ModelFacade:
                 completion_kwargs.pop("tool_choice", None)
 
             try:
-                completion_response = self.completion(
+                completion = self.responses if self._model_config.api == "responses" else self.completion
+                completion_response = completion(
                     messages,
                     skip_usage_tracking=skip_usage_tracking,
                     allow_multiple_choices=False,
@@ -557,7 +569,8 @@ class ModelFacade:
                 completion_kwargs.pop("tool_choice", None)
 
             try:
-                completion_response = await self.acompletion(
+                completion = self.aresponses if self._model_config.api == "responses" else self.acompletion
+                completion_response = await completion(
                     messages,
                     skip_usage_tracking=skip_usage_tracking,
                     allow_multiple_choices=False,
@@ -771,7 +784,16 @@ class ModelFacade:
             images = [img.b64_data for img in response.images]
 
             if not images:
-                raise ImageGenerationError("No image data found in image generation response")
+                raise ImageGenerationError(
+                    "No inline image data found in image generation response. "
+                    "Data Designer does not download generated-image URLs. "
+                    "Configure the provider to return inline base64 image data. For Images API providers "
+                    'that support it, use ImageInferenceParams(extra_body={"response_format": "b64_json"}). '
+                    "String response_format values apply to the Images API; OpenRouter's chat route "
+                    "expects an object and should not receive this string option. "
+                    "Omit the option when the model already returns inline images, "
+                    "or choose a provider that supports inline image output."
+                )
 
             got_usable_images = True
             if not skip_usage_tracking:
@@ -830,7 +852,16 @@ class ModelFacade:
             images = [img.b64_data for img in response.images]
 
             if not images:
-                raise ImageGenerationError("No image data found in image generation response")
+                raise ImageGenerationError(
+                    "No inline image data found in image generation response. "
+                    "Data Designer does not download generated-image URLs. "
+                    "Configure the provider to return inline base64 image data. For Images API providers "
+                    'that support it, use ImageInferenceParams(extra_body={"response_format": "b64_json"}). '
+                    "String response_format values apply to the Images API; OpenRouter's chat route "
+                    "expects an object and should not receive this string option. "
+                    "Omit the option when the model already returns inline images, "
+                    "or choose a provider that supports inline image output."
+                )
 
             got_usable_images = True
             if not skip_usage_tracking:
@@ -977,10 +1008,6 @@ class ModelFacade:
 
     def _track_usage(self, usage: Usage | None, *, is_request_successful: bool) -> None:
         """Unified usage tracking from canonical Usage type."""
-        if not is_request_successful:
-            self._usage_stats.extend(request_usage=RequestUsageStats(successful_requests=0, failed_requests=1))
-            return
-
         token_usage = None
         if usage is not None and (usage.input_tokens is not None or usage.output_tokens is not None):
             token_usage = TokenUsageStats(
@@ -992,8 +1019,13 @@ class ModelFacade:
 
         self._usage_stats.extend(
             token_usage=token_usage,
-            request_usage=RequestUsageStats(successful_requests=1, failed_requests=0),
+            request_usage=RequestUsageStats(
+                successful_requests=int(is_request_successful), failed_requests=int(not is_request_successful)
+            ),
         )
+        if not is_request_successful and token_usage is None:
+            return
+
         emit_token_usage_event(
             TokenUsageEvent(
                 model_alias=self.model_alias,
