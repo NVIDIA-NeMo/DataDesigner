@@ -9,11 +9,13 @@ import { Authors } from "@/components/Authors";
 
 ![The Data Designer palette mascot and a Gym robot work together at one terminal.](/assets/gym-rollouts/gym-rollout-hero-terminal.jpg)
 
-A rollout records what an agent tried, what its tools returned, and how the task ended. For post-training, rollouts give us examples of how agents use tools and recover from errors. For evaluation, the trace gives us evidence to inspect alongside a score.
+A rollout records one attempt by an agent to complete a task. It captures what the agent tried, what its tools returned, and how the task ended. For post-training, rollouts give us examples of how agents use tools and recover from errors. For evaluation, the trace gives us evidence to inspect alongside a score.
 
 [NeMo Gym](https://github.com/NVIDIA-NeMo/Gym) runs agents in environments that give them tools and define how to check their work. An environment might give an agent access to an API or a workspace in a sandbox. Gym can run the interaction and return the trajectory along with an outcome such as a verifier's reward.
 
 [NeMo Data Designer](https://github.com/NVIDIA-NeMo/DataDesigner) already supports tool-use trajectories through MCP. The [Gym plugin](https://github.com/NVIDIA-NeMo/DataDesignerPlugins/tree/main/plugins/data-designer-gym) lets Data Designer call Gym during a pipeline run and keep the execution evidence with the row that started the call.
+
+We'll start with how the plugin calls Gym and what it saves with each row. Then we'll generate Python repair tasks, collect the agent's attempts, and verify its fixes in one Data Designer run. Finally, we'll use Wordle to show how to collect several attempts at the same task and choose a trajectory using verifier feedback.
 
 {/* more */}
 
@@ -53,11 +55,13 @@ The plugin stores the full request and response in a dataset artifact. The row g
 }
 ```
 
-`status` describes the call, and `episode_status` describes the episode. A completed episode can have reward 0. Data Designer can use the reward and mask to decide which trajectories to keep, or feed execution results into another column.
+`status` describes the call, and `episode_status` describes the episode. A completed episode can have reward 0.
+
+You can generate tasks, collect rollouts, and use the results in later columns of the same Data Designer workflow. Use the reward and mask to select trajectories, inspect the saved evidence for examples of recovery from tool errors, or use tool outputs to generate follow-up tasks.
 
 ## Example 1. Collecting Python repair rollouts
 
-In this example, we deliberately generate faulty Python so we can collect rollouts of an agent diagnosing and fixing a reproducible bug. We ask Kimi K3.1 Pro to inject a specific defect into each starter. Pi, driven by Nemotron 3.5 Lightning, repairs the starters that reproduce a public-test mismatch in a Gym-managed Docker sandbox. We save its commands, tool outputs, and edits, then check the exported file on held-out inputs. After curation, successful trajectories can serve as supervised fine-tuning examples of debugging with tools. The demo verifier runs candidate code in the same process as its checks. For reinforcement learning, keep scoring in a separate, trusted process.
+In this example, we deliberately generate faulty Python so we can collect rollouts of an agent diagnosing and fixing a reproducible bug. We ask Kimi K3.1 Pro to inject a specific defect into each starter. The [Pi](https://pi.dev/) coding harness uses Nemotron 3.5 Lightning to repair the starters that reproduce a public-test mismatch in a Gym-managed Docker sandbox. The resulting dataset pairs each repair task with the agent's actions, tool outputs, and test results.
 
 The recipe runs five columns in one Data Designer call. Every row records its qualification result. Qualified rows go through repair and verification, keeping the verifier result and a link to the rollout evidence.
 
@@ -67,7 +71,43 @@ The recipe runs five columns in one Data Designer call. Every row records its qu
 
 We start with one function, `dedupe(rows)`. It returns one record per `order_id`, keeping the newest `updated_at`. Distinct IDs stay in the order they first appeared. When dates tie, the first record wins.
 
-The seed rows tell Kimi which defect to inject and which implementation style to try. We used four prompts for each of three defects: always keep the first record, always keep the last record, or keep the last record when dates tie. For each seed row, Data Designer fills in the prompt with the row's `defect` and `style`, sends it to Kimi K3.1 Pro, and stores the returned Python in the `starter_code` column. The CSV inputs and expected outputs come from fixtures we wrote.
+Each seed row pairs a defect with an implementation style. Combining three defects with four styles gives us 12 tasks. Here are two of those seed rows and the text generation column. The builder already has a `generator` model alias for Kimi K3.1 Pro.
+
+```python
+import pandas as pd
+
+import data_designer.config as dd
+
+cases = [
+    {
+        "row_id": "keep_first-02",
+        "family": "keep_first",
+        "defect": "keep the first record for every ID, ignoring subsequent dates",
+        "style": "mapping-based loop",
+    },
+    {
+        "row_id": "ties_keep_last-01",
+        "family": "ties_keep_last",
+        "defect": "select the newest date, but on tied dates keep the last record",
+        "style": "one-pass loop",
+    },
+]
+builder.with_seed_dataset(dd.DataFrameSeedSource(df=pd.DataFrame(cases)), sampling_strategy="ordered")
+
+builder.add_column(dd.LLMTextColumnConfig(
+    name="starter_code",
+    model_alias="generator",
+    prompt="""Write a deliberately buggy Python starter for a repair exercise.
+Implement dedupe(rows), where rows is a list of dictionaries with order_id and updated_at.
+Return one original record per order_id in the order the IDs were first seen. The intended
+rule is to keep the newest ISO date, keeping the first record when dates tie.
+Introduce this bug and only this bug: {{ defect }}.
+Use this implementation style if practical: {{ style }}.
+Return Python source only, no markdown, prose, inputs/outputs or imports.""",
+))
+```
+
+Data Designer fills in `defect` and `style` for each row and stores the generated Python in `starter_code`. The CSV inputs and expected outputs come from fixtures we wrote.
 
 Here's the public input for `ties_keep_last-01`, a row generated from the one-pass loop prompt. The row order matters.
 
@@ -107,17 +147,15 @@ The service exports the edited file before closing the session. Gym removes the 
 
 A second `gym-resource` column checks the exported file. It reruns the public test and executes five held-out cases in fresh, network-disabled containers. The held-out cases cover newer records in both positions, equal dates, interleaved IDs and ties, and empty input. They also check that the function preserves its input.
 
-The recipe's `/verify` route reads the exported file by row ID. The plugin records the HTTP call outcome in `rollout.status`. The verifier request maps the repair outcome from `rollout.response_json.status`, which makes `verifier` depend on `rollout`. If qualification skips repair, Data Designer skips verification too and records `accepted = false`.
+The demo verifier runs candidate code in the same process as its checks. For reinforcement learning, keep scoring in a separate, trusted process.
 
-Here is the column configuration once the builder has the seeds and model configuration. The recipe's `qualify` function uses `@dd.custom_column_generator` to declare its dependencies on `row_id`, `family`, and `starter_code`. It writes the task files and adds the public-test result to the row.
+The recipe's `/verify` route reads the exported file by row ID. The plugin records the HTTP call outcome in `rollout.status`. The verifier request maps the repair outcome from `rollout.response_json.status`, which makes `verifier` depend on `rollout`. If qualification skips repair, Data Designer propagates the skip from `rollout` through `verifier` to `accepted`. The explicit `SkipConfig` on `accepted` sets it to `false` on those rows.
+
+Continuing from Step 1, we add the remaining columns to the same builder. The recipe's `qualify` function uses `@dd.custom_column_generator` to declare its dependencies on `row_id`, `family`, and `starter_code`. It writes the task files and adds the public-test result to the row.
 
 ```python
-import data_designer.config as dd
 from data_designer_gym.config import GymResourceColumnConfig
 
-builder.add_column(dd.LLMTextColumnConfig(
-    name="starter_code", model_alias="generator", prompt=GENERATION_PROMPT,
-))
 builder.add_column(dd.CustomColumnConfig(
     name="qualification",
     generator_function=qualify,
@@ -301,7 +339,9 @@ These excerpts show the row from the original experiment in the current recipe's
 
 ### What happened in the run
 
-In our original 12-task experiment, we ran generation and repair as separate Data Designer runs. All 12 starters reproduced their public failure. Pi completed all 12 repairs, and Data Designer accepted every row after verification. We ran the same five held-out tests before and after each repair. The starters passed 32 of 60 checks, and the repairs passed all 60.
+The results below come from the original 12-task experiment, which used separate Data Designer runs for generation and repair. The current recipe combines both in one run, which we smoke-tested on three tasks.
+
+All 12 starters reproduced their public failure. Pi completed all 12 repairs, and Data Designer accepted every row after verification. We ran the same five held-out tests before and after each repair. The starters passed 32 of 60 checks, and the repairs passed all 60.
 
 ![Paired held-out results for 12 tasks. Each cell is one check on one task. The starters passed 32 of 60 checks and the repairs passed all 60.](/assets/gym-rollouts/held-out-matrix.png)
 
@@ -331,7 +371,7 @@ In the original run, Gym and Docker ran on an Apple Silicon machine and called h
 
 </details>
 
-The saved Gym responses also record the reasoning text exposed to Pi in the `summary` field of each reasoning item. We can curate and export that text with the corresponding tool calls and results for post-training.
+After curation, successful trajectories can serve as supervised fine-tuning examples of debugging with tools. The saved Gym responses also record the reasoning text exposed to Pi in the `summary` field of each reasoning item. We can export that text with the corresponding tool calls and results.
 
 ## Example 2. Selecting trajectories with verifier feedback
 
