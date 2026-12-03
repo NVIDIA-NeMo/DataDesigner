@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.utils.constants import DEFAULT_AGE_RANGE
+from data_designer.engine.processing.utils import dataframe_to_records
 from data_designer.engine.resources.managed_dataset_generator import ManagedDatasetGenerator
 from data_designer.engine.sampling_gen.entities.dataset_based_person_fields import PERSONA_FIELDS, PII_FIELDS
 from data_designer.engine.sampling_gen.entities.person import (
@@ -129,23 +130,23 @@ class PeopleGenFromDataset(PeopleGen):
         with_synthetic_personas = kw.pop("with_synthetic_personas", False)
         kw["age"] = self._get_ages(kw.pop("age_range", DEFAULT_AGE_RANGE))
 
-        # Generate samples and drop columns where all rows are null.
-        df = self._engine.generate_samples(size=n, evidence=kw).dropna(axis=1, how="all")
+        fields = PII_FIELDS + PERSONA_FIELDS if with_synthetic_personas else PII_FIELDS
+        # Injected generators may implement the original (size, evidence) sampling interface.
+        if type(self._engine) is ManagedDatasetGenerator:
+            df = self._engine.generate_samples(size=n, evidence=kw, columns=fields)
+        else:
+            df = self._engine.generate_samples(size=n, evidence=kw)
+        df = df.dropna(axis=1, how="all")
 
         # We need this for derived fields.
         df["locale"] = self.locale
 
-        # Only keep columns that are listed in the schema.
-        fields = [field for field in PII_FIELDS if field in df.columns]
-        if with_synthetic_personas:
-            fields.extend([field for field in PERSONA_FIELDS if field in df.columns])
-
-        return df[fields]
+        return df[[field for field in fields if field in df.columns]]
 
     def generate(self, n: int, **kwargs) -> list[dict[str, Any]]:
         return [
             generate_and_insert_derived_fields(p)
-            for p in self._generate_from_dataset(n, **kwargs).to_dict(orient="records")
+            for p in dataframe_to_records(self._generate_from_dataset(n, **kwargs))
         ]
 
 

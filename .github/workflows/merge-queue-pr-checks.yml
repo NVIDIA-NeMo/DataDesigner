@@ -1,0 +1,17 @@
+name: Merge queue PR checks
+
+on:
+  merge_group:
+    types: [checks_requested]
+
+permissions: {}
+
+jobs:
+  pr-checks:
+    name: semantic-pull-request / semantic-pull-request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # GitHub requires the PR title check before queue admission.
+      - name: Acknowledge PR title check
+        run: echo "PR title check passed before merge queue admission."

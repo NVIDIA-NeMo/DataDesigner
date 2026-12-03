@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections import Counter
 from typing import TYPE_CHECKING
@@ -14,7 +15,7 @@ from data_designer.engine.column_generators.utils.errors import ExpressionTempla
 from data_designer.engine.context import format_row_group_tag
 from data_designer.engine.processing.ginja.environment import WithJinja2UserTemplateRendering
 from data_designer.engine.processing.ginja.exceptions import EmptyTemplateRenderError, UserTemplateError
-from data_designer.engine.processing.utils import deserialize_json_values
+from data_designer.engine.processing.utils import TemplateContextPreparer, dataframe_to_records
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -28,6 +29,14 @@ _VALID_DTYPES = {"str", "float", "int", "bool"}
 
 
 class ExpressionColumnGenerator(WithJinja2UserTemplateRendering, ColumnGeneratorFullColumn[ExpressionColumnConfig]):
+    @functools.cached_property
+    def template_context(self) -> TemplateContextPreparer:
+        return TemplateContextPreparer(
+            keep_scalar_strings=self.resource_provider.run_config.keep_template_scalar_strings,
+            columns=self.config.required_columns,
+            warned_columns=self.resource_provider.template_coercion_warnings,
+        )
+
     def generate(self, data: pd.DataFrame) -> pd.DataFrame:
         logger.info(f"🧩 {format_row_group_tag()}Generating column `{self.config.name}` from expression")
 
@@ -47,19 +56,19 @@ class ExpressionColumnGenerator(WithJinja2UserTemplateRendering, ColumnGenerator
         retained_indexes: list[object] = []
         drop_counts: Counter[str] = Counter()
 
-        # ``DataFrame.to_dict(orient="records")`` returns ``[]`` for a 0-column
+        # ``dataframe_to_records`` returns ``[]`` for a 0-column
         # DataFrame regardless of its row count, so a root expression dispatched
         # against a fresh row group buffer (no upstream columns) would otherwise
         # skip rendering entirely. Synthesize empty per-row dicts in that case so
         # the loop still fires once per row and the template can render its
         # constant value (or drop the row uniformly).
         row_indexes = data.index.to_list()
-        row_records = data.to_dict(orient="records")
+        row_records = dataframe_to_records(data)
         if not row_records and row_indexes:
             row_records = [{} for _ in row_indexes]
 
         for row_index, record in zip(row_indexes, row_records, strict=True):
-            prepared_record = deserialize_json_values(record)
+            prepared_record = self.template_context.prepare(record)
             try:
                 rendered_value = self.render_template(prepared_record)
             except EmptyTemplateRenderError:

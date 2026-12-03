@@ -1555,6 +1555,78 @@ def test_build_if_possible_starts_fresh_on_dropped_column_artifact_policy_mismat
     assert final_path != dataset_dir / "parquet-files"
 
 
+def test_build_resume_always_raises_when_keep_template_scalar_strings_changes(
+    stub_resource_provider: Mock,
+    stub_test_config_builder: DataDesignerConfigBuilder,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """resume=ALWAYS rejects a template string mode change; metadata without the key counts as False."""
+    dataset_dir = tmp_path / "dataset"
+    _write_metadata(
+        dataset_dir,
+        target_num_records=4,
+        buffer_size=2,
+        num_completed_batches=1,
+        actual_num_records=2,
+    )
+
+    builder = _make_resume_builder(stub_resource_provider, stub_test_config_builder, tmp_path, buffer_size=2)
+    stub_resource_provider.run_config = RunConfig(buffer_size=2, keep_template_scalar_strings=True)
+
+    with caplog.at_level(logging.WARNING):
+        with pytest.raises(DatasetGenerationError, match="keep_template_scalar_strings setting does not match"):
+            builder.build(num_records=4, resume=ResumeMode.ALWAYS)
+
+    assert any("keep_template_scalar_strings changed from False to True" in record.message for record in caplog.records)
+
+
+def test_build_if_possible_starts_fresh_when_keep_template_scalar_strings_changes(
+    stub_resource_provider: Mock,
+    stub_test_config_builder: DataDesignerConfigBuilder,
+    tmp_path: Path,
+) -> None:
+    """resume=IF_POSSIBLE starts fresh when the template string mode differs."""
+    dataset_dir = tmp_path / "dataset"
+    _write_metadata(
+        dataset_dir,
+        target_num_records=4,
+        buffer_size=2,
+        num_completed_batches=1,
+        actual_num_records=2,
+        keep_template_scalar_strings=True,
+    )
+
+    storage = ArtifactStorage(artifact_path=tmp_path, resume=ResumeMode.IF_POSSIBLE)
+    stub_resource_provider.artifact_storage = storage
+    stub_resource_provider.run_config = RunConfig(buffer_size=2)
+    builder = DatasetBuilder(
+        data_designer_config=stub_test_config_builder.build(),
+        resource_provider=stub_resource_provider,
+    )
+
+    with patch.object(builder_mod, "run_readiness_check"):
+        with patch.object(builder, "_build_async", return_value=True):
+            final_path = builder.build(num_records=4, resume=ResumeMode.IF_POSSIBLE)
+
+    assert storage.resume == ResumeMode.NEVER
+    assert final_path != dataset_dir / "parquet-files"
+
+
+def test_set_metadata_defaults_records_keep_template_scalar_strings(
+    stub_resource_provider: Mock, stub_test_config_builder: DataDesignerConfigBuilder
+) -> None:
+    stub_resource_provider.run_config = RunConfig(keep_template_scalar_strings=True)
+    builder = DatasetBuilder(
+        data_designer_config=stub_test_config_builder.build(),
+        resource_provider=stub_resource_provider,
+    )
+
+    builder._set_metadata_defaults()
+
+    assert stub_resource_provider.artifact_storage._metadata_defaults["keep_template_scalar_strings"] is True
+
+
 def test_build_resume_raises_on_corrupt_metadata(stub_resource_provider, stub_test_config_builder, tmp_path):
     """resume=ALWAYS raises clearly when metadata.json was partially written."""
     dataset_dir = tmp_path / "dataset"

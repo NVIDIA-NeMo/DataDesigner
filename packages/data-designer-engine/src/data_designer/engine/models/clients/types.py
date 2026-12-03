@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
-from typing import Any, ClassVar, Protocol
+from typing import Any, ClassVar, Literal, Protocol
 
 from data_designer.engine.models.usage import TokenCountSource
 
@@ -48,18 +48,28 @@ class ToolCall:
     arguments_json: str
 
 
+@dataclass(frozen=True)
+class ProviderReplayData:
+    """Opaque provider-owned data required to replay an assistant message."""
+
+    provider_type: str
+    payload: object
+
+
 @dataclass
 class AssistantMessage:
     content: str | None = None
     reasoning_content: str | None = None
     tool_calls: list[ToolCall] = field(default_factory=list)
     images: list[ImagePayload] = field(default_factory=list)
+    replay_data: ProviderReplayData | None = None
 
 
 @dataclass
 class ChatCompletionRequest:
     model: str
     messages: list[dict[str, Any]]
+    api: Literal["chat-completions", "responses"] = field(default="chat-completions", kw_only=True)
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
     n: int | None = None
@@ -74,6 +84,14 @@ class ChatCompletionRequest:
     timeout: float | None = None
     extra_body: dict[str, Any] | None = None
     extra_headers: dict[str, str] | None = None
+    # Entries align with messages; an empty list means no replay data.
+    message_replay_data: list[ProviderReplayData | None] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.api not in {"chat-completions", "responses"}:
+            raise ValueError(f"Unsupported completion API: {self.api!r}")
+        if self.message_replay_data and len(self.message_replay_data) != len(self.messages):
+            raise ValueError("message_replay_data must match the number of messages")
 
 
 @dataclass
@@ -151,7 +169,9 @@ class TransportKwargs:
     - ``headers``: Extra HTTP headers to attach to the outgoing request.
     """
 
-    _META_FIELDS: ClassVar[frozenset[str]] = frozenset({"extra_body", "extra_headers", "timeout"})
+    _META_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {"extra_body", "extra_headers", "timeout", "message_replay_data", "api"}
+    )
 
     body: dict[str, Any]
     headers: dict[str, str]

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import data_designer.lazy_heavy_imports as lazy
+from data_designer.config.analysis.dataset_profiler import DatasetProfilerResults
 from data_designer.config.column_configs import CustomColumnConfig, ExpressionColumnConfig, SamplerColumnConfig
 from data_designer.config.config_builder import DataDesignerConfigBuilder
 from data_designer.config.custom_column import custom_column_generator
@@ -19,6 +20,7 @@ from data_designer.config.dataset_metadata import DatasetMetadata
 from data_designer.config.models import ModelConfig, ModelProvider
 from data_designer.config.preview_results import PreviewResults
 from data_designer.config.processors import DropColumnsProcessorConfig, SchemaTransformProcessorConfig
+from data_designer.config.run_config import RunConfig
 from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.seed_source_dataframe import DataFrameSeedSource
 from data_designer.engine.secret_resolver import PlaintextResolver
@@ -62,6 +64,7 @@ def _result_from_df(
         analysis=stub_dataset_profiler_results,
         config_builder=config_builder,
         dataset_metadata=DatasetMetadata(),
+        requested_num_records=len(df),
     )
 
 
@@ -633,6 +636,65 @@ def test_composite_workflow_resume_if_possible_skips_legacy_completed_stages(
     assert resumed_metadata["workflow_extension"] is True
     assert [stage["stage_extension"] for stage in resumed_metadata["stages"]] == [{"value": 0}, {"value": 1}]
     assert all("stage_output_override_path" not in stage for stage in resumed_metadata["stages"])
+    base_result = results["base"]
+    assert isinstance(base_result, DatasetCreationResults)
+    assert base_result.requested_num_records == 3
+    assert base_result.actual_num_records == 3
+    assert base_result.is_partial is False
+    assert base_result.early_shutdown is None
+    assert base_result.requested_resume_mode is None
+    assert base_result.effective_resume_mode is None
+
+
+def test_composite_workflow_resume_if_possible_missing_requested_count_reruns_stages(
+    stub_artifact_path: Path,
+    stub_model_providers: list[ModelProvider],
+    stub_model_configs: list[ModelConfig],
+    stub_dataset_profiler_results,
+) -> None:
+    data_designer = _data_designer(stub_artifact_path, stub_model_providers)
+    create_mock = _patch_create(data_designer, stub_dataset_profiler_results)
+    workflow = data_designer.compose_workflow(name="resume-missing-count")
+    workflow.add_stage("base", _category_builder(stub_model_configs), num_records=3)
+    workflow.add_stage("copy", _copy_builder(stub_model_configs))
+    workflow.run()
+    metadata_path = stub_artifact_path / "resume-missing-count" / "workflow-metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["stages"][0].pop("num_records_requested")
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    create_mock.reset_mock()
+
+    resumed = data_designer.compose_workflow(name="resume-missing-count")
+    resumed.add_stage("base", _category_builder(stub_model_configs), num_records=3)
+    resumed.add_stage("copy", _copy_builder(stub_model_configs))
+    resumed.run(resume=ResumeMode.IF_POSSIBLE)
+
+    assert [call.kwargs["dataset_name"] for call in create_mock.call_args_list] == ["stage-0-base", "stage-1-copy"]
+
+
+def test_composite_workflow_reused_stage_reports_partial_result(
+    stub_artifact_path: Path,
+    stub_model_providers: list[ModelProvider],
+    stub_model_configs: list[ModelConfig],
+    stub_dataset_profiler_results,
+) -> None:
+    data_designer = _data_designer(stub_artifact_path, stub_model_providers)
+    create_mock = _patch_create(data_designer, stub_dataset_profiler_results)
+    workflow = data_designer.compose_workflow(name="resume-partial")
+    workflow.add_stage("base", _category_builder(stub_model_configs), num_records=3)
+    first = workflow.run()
+    batch_path = first["base"].artifact_storage.final_dataset_path / "batch_00000.parquet"
+    lazy.pd.read_parquet(batch_path).head(2).to_parquet(batch_path, index=False)
+    create_mock.reset_mock()
+
+    resumed = data_designer.compose_workflow(name="resume-partial")
+    resumed.add_stage("base", _category_builder(stub_model_configs), num_records=3)
+    results = resumed.run(resume=ResumeMode.IF_POSSIBLE)
+
+    assert create_mock.call_count == 0
+    assert results["base"].requested_num_records == 3
+    assert results["base"].actual_num_records == 2
+    assert results["base"].is_partial is True
 
 
 def test_composite_workflow_resume_if_possible_skips_stage_with_output_processors(
@@ -1040,6 +1102,59 @@ def test_composite_workflow_resume_always_rejects_invalid_stage_metadata(
 
     with pytest.raises(DataDesignerWorkflowError, match="workflow metadata has invalid shape"):
         resumed.run(resume=ResumeMode.ALWAYS)
+
+
+@pytest.mark.parametrize("prior_status", ["completed", "running"])
+def test_composite_workflow_resume_if_possible_reruns_stages_when_keep_template_scalar_strings_changes(
+    stub_artifact_path: Path,
+    stub_model_providers: list[ModelProvider],
+    stub_model_configs: list[ModelConfig],
+    stub_dataset_profiler_results: DatasetProfilerResults,
+    prior_status: str,
+) -> None:
+    data_designer = _data_designer(stub_artifact_path, stub_model_providers)
+    create_mock = _patch_create(data_designer, stub_dataset_profiler_results)
+    workflow = data_designer.compose_workflow(name="resume-scalar-strings")
+    workflow.add_stage("base", _category_builder(stub_model_configs), num_records=2)
+    workflow.add_stage("copy", _copy_builder(stub_model_configs))
+    workflow.run()
+    if prior_status != "completed":
+        metadata_path = stub_artifact_path / "resume-scalar-strings" / "workflow-metadata.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        _mark_stage_resumable(metadata, 0, prior_status)
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    create_mock.reset_mock()
+
+    data_designer.set_run_config(RunConfig(keep_template_scalar_strings=True))
+    resumed = data_designer.compose_workflow(name="resume-scalar-strings")
+    resumed.add_stage("base", _category_builder(stub_model_configs), num_records=2)
+    resumed.add_stage("copy", _copy_builder(stub_model_configs))
+    resumed.run(resume=ResumeMode.IF_POSSIBLE)
+
+    assert [call.kwargs["dataset_name"] for call in create_mock.call_args_list] == ["stage-0-base", "stage-1-copy"]
+    assert [call.kwargs["resume"] for call in create_mock.call_args_list] == [ResumeMode.NEVER, ResumeMode.NEVER]
+
+
+def test_composite_workflow_resume_always_rejects_keep_template_scalar_strings_change(
+    stub_artifact_path: Path,
+    stub_model_providers: list[ModelProvider],
+    stub_model_configs: list[ModelConfig],
+    stub_dataset_profiler_results: DatasetProfilerResults,
+) -> None:
+    data_designer = _data_designer(stub_artifact_path, stub_model_providers)
+    create_mock = _patch_create(data_designer, stub_dataset_profiler_results)
+    workflow = data_designer.compose_workflow(name="resume-always-scalar-strings")
+    workflow.add_stage("base", _category_builder(stub_model_configs), num_records=2)
+    workflow.run()
+    create_mock.reset_mock()
+
+    data_designer.set_run_config(RunConfig(keep_template_scalar_strings=True))
+    resumed = data_designer.compose_workflow(name="resume-always-scalar-strings")
+    resumed.add_stage("base", _category_builder(stub_model_configs), num_records=2)
+    with pytest.raises(DataDesignerWorkflowError, match="not reusable"):
+        resumed.run(resume=ResumeMode.ALWAYS)
+
+    assert create_mock.call_count == 0
 
 
 def test_composite_workflow_resume_always_rejects_changed_stage(

@@ -83,6 +83,7 @@ from data_designer.engine.observability import (
     scheduler_event_sink_accepts,
 )
 from data_designer.engine.processing.ginja.exceptions import UserTemplateError
+from data_designer.engine.processing.utils import CoercedColumnWarnings, TemplateContextPreparer, dataframe_to_records
 from data_designer.engine.progress.reporter import (
     DEFAULT_REPORT_INTERVAL,
     AsyncProgressReporter,
@@ -91,6 +92,7 @@ from data_designer.engine.progress.terminal.throughput_panel import TerminalThro
 from data_designer.engine.progress.tracker import ProgressTracker
 
 if TYPE_CHECKING:
+    from data_designer.config.base import SkipConfig
     from data_designer.engine.column_generators.generators.base import ColumnGenerator
     from data_designer.engine.dataset_builders.utils.execution_graph import ExecutionGraph
     from data_designer.engine.dataset_builders.utils.row_group_buffer import RowGroupBufferManager
@@ -211,6 +213,8 @@ class AsyncTaskScheduler:
         adaptive_row_group_initial_target: int = 1,
         request_pressure_provider: RequestPressureSnapshotProvider | None = None,
         request_pressure_advisory: bool = False,
+        keep_template_scalar_strings: bool = False,
+        template_coercion_warnings: CoercedColumnWarnings | None = None,
     ) -> None:
         self._generators = generators
         self._graph = graph
@@ -266,6 +270,10 @@ class AsyncTaskScheduler:
         self._shutdown_error_window = shutdown_error_window
         self._disable_early_shutdown = disable_early_shutdown
         self._early_shutdown = False
+
+        self._keep_template_scalar_strings = keep_template_scalar_strings
+        self._template_coercion_warnings = template_coercion_warnings
+        self._skip_template_contexts: dict[str, TemplateContextPreparer] = {}
 
         # Multi-column dedup: group output columns by generator identity.
         # _gen_instance_to_columns holds only real (graph-registered) columns
@@ -2263,9 +2271,10 @@ class AsyncTaskScheduler:
         # Write results to buffer (include side-effect columns)
         if self._buffer_manager is not None:
             write_cols = self._gen_instance_to_columns_including_side_effects.get(id(generator), [task.column])
+            result_records = dataframe_to_records(result_df)
             for col in write_cols:
                 if col in result_df.columns:
-                    values = result_df[col].tolist()
+                    values = [record[col] for record in result_records]
                     self._buffer_manager.update_batch(task.row_group, col, values)
 
         return result_df
@@ -2383,7 +2392,19 @@ class AsyncTaskScheduler:
             propagate_skip=self._graph.should_propagate_skip(column),
             required_columns=self._graph.get_required_columns(column),
             skip_config_when=skip_config.when if skip_config is not None else None,
+            template_context=self._skip_template_context(column, skip_config) if skip_config is not None else None,
         )
+
+    def _skip_template_context(self, column: str, skip_config: SkipConfig) -> TemplateContextPreparer:
+        context = self._skip_template_contexts.get(column)
+        if context is None:
+            context = TemplateContextPreparer(
+                keep_scalar_strings=self._keep_template_scalar_strings,
+                columns=skip_config.columns,
+                warned_columns=self._template_coercion_warnings,
+            )
+            self._skip_template_contexts[column] = context
+        return context
 
     def _apply_skip_to_record(self, task: Task, record: dict) -> None:
         """Write skip metadata directly into *record* (the live buffer row)."""
@@ -2514,7 +2535,7 @@ class AsyncTaskScheduler:
         active_row_indices: list[int],
         supports_row_drops: bool,
     ) -> dict[int, dict[str, Any]]:
-        result_records = result_df.to_dict(orient="records")
+        result_records = dataframe_to_records(result_df)
         if supports_row_drops:
             return dict(zip(result_df.index.to_list(), result_records, strict=True))
         return dict(zip(active_row_indices, result_records, strict=True))

@@ -64,8 +64,13 @@ def test_get_builtin_model_configs():
         extra_body={"chat_template_kwargs": {"enable_thinking": False}},
     )
     assert builtin_model_configs[1].alias == "nvidia-reasoning"
-    assert builtin_model_configs[1].model == "nvidia/nemotron-3-super-120b-a12b"
+    assert builtin_model_configs[1].model == "nvidia/nemotron-3.5-super-vl-120b-a12b"
     assert builtin_model_configs[1].provider == "nvidia"
+    assert builtin_model_configs[1].inference_parameters == ChatCompletionInferenceParams(
+        temperature=1.0,
+        top_p=0.95,
+        extra_body={"reasoning_effort": "high"},
+    )
     assert builtin_model_configs[2].alias == "nvidia-vision"
     assert builtin_model_configs[2].model == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
     assert builtin_model_configs[2].provider == "nvidia"
@@ -73,14 +78,24 @@ def test_get_builtin_model_configs():
     assert builtin_model_configs[3].model == "nvidia/nemotron-3-embed-1b"
     assert builtin_model_configs[3].provider == "nvidia"
     assert builtin_model_configs[4].alias == "openai-text"
-    assert builtin_model_configs[4].model == "gpt-4.1"
+    assert builtin_model_configs[4].model == "gpt-6-luna"
     assert builtin_model_configs[4].provider == "openai"
+    assert builtin_model_configs[4].api == "chat-completions"
+    assert builtin_model_configs[4].inference_parameters == ChatCompletionInferenceParams(
+        temperature=0.85,
+        top_p=0.95,
+        extra_body={"reasoning_effort": "none"},
+    )
     assert builtin_model_configs[5].alias == "openai-reasoning"
-    assert builtin_model_configs[5].model == "gpt-5"
+    assert builtin_model_configs[5].model == "gpt-6-luna"
     assert builtin_model_configs[5].provider == "openai"
+    assert builtin_model_configs[5].api == "responses"
+    assert builtin_model_configs[5].inference_parameters.extra_body == {"reasoning_effort": "medium"}
     assert builtin_model_configs[6].alias == "openai-vision"
-    assert builtin_model_configs[6].model == "gpt-5"
+    assert builtin_model_configs[6].model == "gpt-6-luna"
     assert builtin_model_configs[6].provider == "openai"
+    assert builtin_model_configs[6].api == "responses"
+    assert builtin_model_configs[6].inference_parameters.extra_body == {"reasoning_effort": "medium"}
     assert builtin_model_configs[7].alias == "openai-embedding"
     assert builtin_model_configs[7].model == "text-embedding-3-large"
     assert builtin_model_configs[7].provider == "openai"
