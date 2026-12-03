@@ -96,7 +96,7 @@ When the Data Designer library or the CLI is initialized, default model configur
   Upgrades do not overwrite existing configuration files. If `nvidia-text`, `nvidia-reasoning`, or an `openai-*` alias still references a retired model (for example `gpt-5` or `gpt-4.1`), update `~/.data-designer/model_configs.yaml` manually or run `data-designer config reset` to restore the current defaults. Resetting deletes all custom configurations.
 </Note>
 
-Changing only `model` in a saved alias keeps its existing API route and inference parameters. Apply the settings below to the matching entries in your `model_configs.yaml` file. Set `api` at the alias level, alongside `model` and `provider`.
+Changing only `model` in a saved alias keeps its existing API route and inference parameters. Edit the matching entries directly in `model_configs.yaml` and keep the rest of the file intact. Set `api` at the alias level, alongside `model` and `provider`. When migrating `openai-reasoning` or `openai-vision` to `gpt-6-luna` at medium reasoning effort, remove any saved `temperature` and `top_p` values from those entries.
 
 ```yaml
 model_configs:
