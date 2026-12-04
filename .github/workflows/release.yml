@@ -1,0 +1,402 @@
+name: Kitmaker release (opt-in)
+
+# Human publication of the reviewed GitHub draft is the only approval gate.
+# Opt in per release with mode=prepare (or the Kitmaker marker in draft notes).
+# Existing make publish commands and unmarked releases retain their original path.
+# Give the maintainers team Maintain access and protect v* tags against changes.
+# Configure the kitmaker environment WITHOUT reviewers or wait timers. See
+# kitmaker.yml for environment secret/runner settings. Releases must remain mutable.
+# Feature-branch prereleases must retain the release workflows inherited from main.
+
+on:
+  workflow_run:
+    workflows: [Request Kitmaker publication]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, for example v1.1.0rc1; human publication creates it if missing"
+        required: true
+        type: string
+      source_ref:
+        description: "Preparation source branch; defaults to an existing draft's target or main"
+        required: false
+        type: string
+      mode:
+        description: "Prepare a draft, retry publication of an already-published release, or validate only"
+        type: choice
+        options: [prepare, publish, validate, record-uuid]
+        default: prepare
+      artifact:
+        description: "Recovery only: exact filename confirmed missing on BOTH indexes"
+        required: false
+        type: string
+      validation_attempt:
+        description: "Keep 1 to resume; increment only after a terminal Kitmaker validation failure"
+        type: string
+        default: "1"
+      publication_attempt:
+        description: "Keep 1 to resume; increment only for a failed single-file upload absent on BOTH indexes"
+        type: string
+        default: "1"
+      receipt:
+        description: "record-uuid only: interrupted receipt basename; recover original request without resubmission"
+        type: string
+        required: false
+      test_pypi:
+        description: "Optional draft preparation: publish and smoke-test all four packages on TestPyPI"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.event.workflow_run.display_title || format('kitmaker:{0}', inputs.tag) }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  resolve:
+    if: github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.display_title, 'kitmaker:v'))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      mode: ${{ steps.resolve.outputs.mode }}
+      reused: ${{ steps.reuse.outputs.reused }}
+      prepared_manifest_sha256: ${{ steps.reuse.outputs.manifest_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - name: Resolve source, authorize maintainer and check publication state
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.workflow_run.display_title || inputs.tag }}
+          RELEASE_MODE: ${{ github.event_name == 'workflow_run' && 'publish' || inputs.mode }}
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          RELEASE_TAG="${RELEASE_TAG#kitmaker:}"
+          case "$RELEASE_TAG" in v*) ;; *) echo "::error::Expected a v-prefixed release tag"; exit 1 ;; esac
+          uv run --script scripts/github_release.py resolve "${RELEASE_TAG#v}" --mode "$RELEASE_MODE" --source-ref "$SOURCE_REF"
+      # Drafts require push-level access. This job executes only protected-main code.
+      - name: Restore original prepared assets with trusted release access
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          RELEASE_SOURCE_SHA: ${{ steps.resolve.outputs.commit }}
+        run: uv run --script scripts/github_release.py reuse "$VERSION" --output-dir "$RUNNER_TEMP/release-distributions"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.reuse.outputs.reused == 'true'
+        with:
+          name: prepared-distributions
+          path: ${{ runner.temp }}/release-distributions/
+          if-no-files-found: error
+
+  preflight:
+    if: needs.resolve.outputs.mode != 'record-uuid'
+    needs: resolve
+    uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    permissions:
+      actions: read
+      contents: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      operation: preflight
+      mode: ${{ needs.resolve.outputs.mode }}
+      source_ref: ${{ needs.resolve.outputs.commit }}
+      manifest_sha256: ${{ needs.resolve.outputs.prepared_manifest_sha256 }}
+
+  recover:
+    if: needs.resolve.outputs.mode == 'record-uuid'
+    needs: resolve
+    uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    permissions:
+      actions: read
+      contents: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      operation: record-uuid
+      artifact: ${{ inputs.artifact || '' }}
+      receipt: ${{ inputs.receipt || '' }}
+      validation_attempt: ${{ inputs.validation_attempt || '1' }}
+      publication_attempt: ${{ inputs.publication_attempt || '1' }}
+      manifest_sha256: ${{ needs.resolve.outputs.prepared_manifest_sha256 }}
+
+  build:
+    if: needs.resolve.outputs.mode != 'record-uuid'
+    needs: [resolve, preflight]
+    outputs:
+      manifest_sha256: ${{ needs.resolve.outputs.prepared_manifest_sha256 || steps.build.outputs.manifest_sha256 }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Source builds/tests receive no GitHub write credential or Portal token.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.resolve.outputs.reused == 'true'
+        with:
+          name: prepared-distributions
+          path: ${{ runner.temp }}/release-distributions/
+      - name: Install locked test dependencies
+        run: uv sync --locked --all-packages --group dev
+      - name: Test and build all four wheels and source archives
+        id: build
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          REUSED: ${{ needs.resolve.outputs.reused }}
+        run: |
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          if [ "$REUSED" = true ]; then
+            make test
+          else
+            python scripts/kitmaker_release.py "$VERSION" --prepare --allow-branch
+            mkdir -p "$RUNNER_TEMP/release-distributions"
+            cp "dist/kitmaker/$VERSION/"*.whl "dist/kitmaker/$VERSION/"*.tar.gz \
+              "dist/kitmaker/$VERSION/manifest.json" "$RUNNER_TEMP/release-distributions/"
+          fi
+          uv run --script scripts/github_release.py check-artifacts "$VERSION" --output-dir "$RUNNER_TEMP/release-distributions"
+          echo "manifest_sha256=$(sha256sum "$RUNNER_TEMP/release-distributions/kitmaker-manifest.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-distributions
+          path: ${{ runner.temp }}/release-distributions/
+          if-no-files-found: error
+          retention-days: 90
+
+  test-pypi:
+    if: github.event_name == 'workflow_dispatch' && inputs.test_pypi && needs.resolve.outputs.mode == 'prepare'
+    needs: [resolve, build, build-seal]
+    runs-on: ubuntu-latest
+    # Configure this environment and four TestPyPI Trusted Publishers for
+    # NVIDIA-NeMo/DataDesigner, workflow release.yml, environment test-pypi.
+    # Allow main only. No reviewers/timer: the explicit opt-in dispatch authorizes this test upload.
+    environment: test-pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-distributions
+          path: dist/kitmaker/${{ needs.resolve.outputs.version }}/
+      - name: Select only distribution files for upload
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          source = Path("dist/kitmaker") / os.environ["VERSION"]
+          manifest = (source / "manifest.json").read_bytes()
+          if hashlib.sha256(manifest).hexdigest() != os.environ["MANIFEST_SHA256"]:
+              raise SystemExit("TestPyPI manifest differs from the sealed build")
+
+          destination = Path("dist/test-pypi")
+          destination.mkdir()
+          for item in json.loads(manifest)["artifacts"]:
+              archive = destination / item["filename"]
+              shutil.copyfile(source / item["filename"], archive)
+              with archive.open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
+                      raise SystemExit(f"TestPyPI checksum mismatch for {archive.name}")
+      - name: Publish to TestPyPI using its separate Trusted Publishers
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/test-pypi/
+          skip-existing: true
+
+  test-pypi-verify:
+    needs: [resolve, build, test-pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-distributions
+          path: dist/kitmaker/${{ needs.resolve.outputs.version }}/
+      - name: Verify TestPyPI files and install its exact wheels with the Slurm extra
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_SOURCE_SHA: ${{ needs.resolve.outputs.commit }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: uv run --script scripts/github_release.py verify-testpypi "$VERSION" --manifest-sha256 "$MANIFEST_SHA256"
+
+  github-assets:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-distributions
+          path: dist/kitmaker/${{ needs.resolve.outputs.version }}/
+      - name: Attach tested artifacts and preserve human release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_MODE: ${{ needs.resolve.outputs.mode }}
+          RELEASE_SOURCE_SHA: ${{ needs.resolve.outputs.commit }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: uv run --script scripts/github_release.py stage "$VERSION" --mode "$RELEASE_MODE" --manifest-sha256 "$MANIFEST_SHA256"
+
+  build-seal:
+    needs: [resolve, build, github-assets]
+    uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    permissions:
+      actions: read
+      contents: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      operation: seal-artifacts
+      mode: ${{ needs.resolve.outputs.mode }}
+      source_ref: ${{ needs.resolve.outputs.commit }}
+      manifest_sha256: ${{ needs.build.outputs.manifest_sha256 }}
+      create_seal: ${{ needs.resolve.outputs.reused != 'true' }}
+
+  validate:
+    if: needs.resolve.outputs.mode == 'publish' || needs.resolve.outputs.mode == 'validate'
+    needs: [resolve, build, github-assets, build-seal]
+    # Privileged automation always comes from protected main, including for RCs.
+    uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    permissions:
+      actions: read
+      contents: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      artifact: ${{ inputs.artifact || '' }}
+      operation: validate
+      validation_attempt: ${{ inputs.validation_attempt || '1' }}
+      publication_attempt: ${{ inputs.publication_attempt || '1' }}
+      manifest_sha256: ${{ needs.build.outputs.manifest_sha256 }}
+
+  publish:
+    if: needs.resolve.outputs.mode == 'publish'
+    needs: [resolve, build, validate]
+    uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    permissions:
+      actions: read
+      contents: write
+    with:
+      tag: ${{ needs.resolve.outputs.tag }}
+      version: ${{ needs.resolve.outputs.version }}
+      artifact: ${{ inputs.artifact || '' }}
+      operation: publish
+      validation_attempt: ${{ inputs.validation_attempt || '1' }}
+      publication_attempt: ${{ inputs.publication_attempt || '1' }}
+      manifest_sha256: ${{ needs.build.outputs.manifest_sha256 }}
+
+  verify:
+    needs: [resolve, build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - name: Verify both indexes and clean-install the Slurm extra with read-only permissions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_SOURCE_SHA: ${{ needs.resolve.outputs.commit }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: uv run --script scripts/github_release.py verify "$VERSION" --manifest-sha256 "$MANIFEST_SHA256"
+
+  complete:
+    # Serialize semantic-version promotion across tags without dropping pending completions.
+    concurrency:
+      group: release-promotion
+      cancel-in-progress: false
+      queue: max
+    needs: [resolve, build, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: "0.13.4"
+          python-version: "3.11"
+      - name: Recheck exact index files and promote after the read-only installation check
+        id: promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          RELEASE_SOURCE_SHA: ${{ needs.resolve.outputs.commit }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        run: uv run --script scripts/github_release.py promote "$VERSION" --manifest-sha256 "$MANIFEST_SHA256"
+      - name: Dispatch follow-up automation for this exact release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          PROMOTED_LATEST: ${{ steps.promote.outputs.latest }}
+          RELEASE_SOURCE_SHA: ${{ needs.resolve.outputs.commit }}
+        run: |
+          if [ "$PROMOTED_LATEST" = true ]; then
+            gh workflow run build-fern-docs.yml --repo "$GITHUB_REPOSITORY" --ref main \
+              -f release_tag="$RELEASE_TAG" -f source_ref="$RELEASE_SOURCE_SHA"
+          fi
+          gh workflow run pack-tutorials.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f release_tag="$RELEASE_TAG" -f source_sha="$RELEASE_SOURCE_SHA"
+          gh workflow run health-checks.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f release_tag="$RELEASE_TAG" -f source_sha="$RELEASE_SOURCE_SHA"
