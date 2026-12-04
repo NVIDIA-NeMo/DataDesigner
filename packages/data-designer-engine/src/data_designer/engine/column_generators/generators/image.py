@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 from typing import TYPE_CHECKING
 
 from data_designer.config.column_configs import ImageColumnConfig
 from data_designer.engine.column_generators.generators.base import ColumnGeneratorWithModel, GenerationStrategy
 from data_designer.engine.processing.ginja.environment import WithJinja2UserTemplateRendering
-from data_designer.engine.processing.utils import deserialize_json_values
+from data_designer.engine.processing.utils import TemplateContextPreparer
 
 if TYPE_CHECKING:
     from data_designer.engine.storage.media_storage import MediaStorage
@@ -28,13 +29,21 @@ class ImageCellGenerator(WithJinja2UserTemplateRendering, ColumnGeneratorWithMod
         """Get media storage from resource provider."""
         return self._resource_provider.artifact_storage.media_storage
 
+    @functools.cached_property
+    def template_context(self) -> TemplateContextPreparer:
+        return TemplateContextPreparer(
+            keep_scalar_strings=self.resource_provider.run_config.keep_template_scalar_strings,
+            columns=self.config.required_columns,
+            warned_columns=self.resource_provider.template_coercion_warnings,
+        )
+
     @staticmethod
     def get_generation_strategy() -> GenerationStrategy:
         return GenerationStrategy.CELL_BY_CELL
 
     def _prepare_image_inputs(self, data: dict) -> tuple[str, list[dict] | None]:
         """Validate inputs and render prompt for image generation."""
-        deserialized_record = deserialize_json_values(data)
+        deserialized_record = self.template_context.prepare(data)
         missing_columns = list(set(self.config.required_columns) - set(data.keys()))
         if len(missing_columns) > 0:
             raise ValueError(

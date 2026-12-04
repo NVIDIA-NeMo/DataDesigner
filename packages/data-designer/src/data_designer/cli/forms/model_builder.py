@@ -8,7 +8,7 @@ from typing import Any
 from data_designer.cli.forms.builder import FormBuilder
 from data_designer.cli.forms.field import NumericField, SelectField, TextField
 from data_designer.cli.forms.form import Form
-from data_designer.cli.ui import confirm_action, print_error, print_text
+from data_designer.cli.ui import confirm_action, print_error, print_text, print_warning
 from data_designer.config.models import (
     ChatCompletionInferenceParams,
     EmbeddingInferenceParams,
@@ -274,8 +274,27 @@ class ModelFormBuilder(FormBuilder[ModelConfig]):
             # Build inference_parameters dict from individual fields
             inference_params = self.build_inference_params(generation_type, params_result)
 
+            # Keep settings the form does not edit (e.g. extra_body) only for the same model on the same provider
+            if initial_params:
+                form_fields = {field.name for field in params_form.fields} | {"generation_type"}
+                hidden = {k: v for k, v in initial_params.items() if k not in form_fields and v is not None}
+                same_model = (
+                    initial_params.get("generation_type", GenerationType.CHAT_COMPLETION) == generation_type
+                    and initial_data.get("model") == basic_result.get("model")
+                    and self._resolve_provider(initial_data) == self._resolve_provider(basic_result)
+                )
+                if hidden and same_model:
+                    inference_params = {**hidden, **inference_params}
+                elif hidden:
+                    print_warning(
+                        "Dropped inference parameters not shown in this form because the model, provider or "
+                        f"generation type changed: {', '.join(sorted(hidden))}"
+                    )
+
             # Merge results
             full_data = {**basic_result, "inference_parameters": inference_params}
+            if initial_data and generation_type == GenerationType.CHAT_COMPLETION:
+                full_data["api"] = initial_data.get("api", "chat-completions")
 
             try:
                 config = self.build_config(full_data)
@@ -284,6 +303,14 @@ class ModelFormBuilder(FormBuilder[ModelConfig]):
                 print_error(f"Configuration error: {e}")
                 if not confirm_action("Try again?", default=True):
                     return None
+
+    def _resolve_provider(self, form_data: dict[str, Any]) -> str | None:
+        """Return the provider a config would use, falling back to the only available provider."""
+        if form_data.get("provider"):
+            return form_data["provider"]
+        if len(self.available_providers) == 1:
+            return self.available_providers[0]
+        return None
 
     def build_config(self, form_data: dict[str, Any]) -> ModelConfig:
         """Build ModelConfig from form data."""
@@ -319,6 +346,7 @@ class ModelFormBuilder(FormBuilder[ModelConfig]):
         return ModelConfig(
             alias=form_data["alias"],
             model=form_data["model"],
+            api=form_data.get("api", "chat-completions"),
             provider=provider,
             inference_parameters=inference_params,
         )

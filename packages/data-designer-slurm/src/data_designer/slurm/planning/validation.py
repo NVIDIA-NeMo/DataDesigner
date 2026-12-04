@@ -16,6 +16,7 @@ from data_designer.slurm.planning.model_providers import load_hosted_model_provi
 from data_designer.slurm.planning.models import (
     ResolvedDependencyLock,
     ResolvedSlurmRunPlan,
+    with_legacy_run_config_defaults,
 )
 
 
@@ -44,7 +45,9 @@ def validate_resolved_plan(
         mode="json",
         exclude_unset=True,
     )
-    _require_json_subset(plan.invocation.effective_run_config, explicit_run_config, path="run_config")
+    _require_json_subset(
+        with_legacy_run_config_defaults(plan.invocation.effective_run_config), explicit_run_config, path="run_config"
+    )
     _require(plan.client.authored == authored.client, "resolved client does not match authored input")
     _require(
         tuple(deployment.authored for deployment in plan.deployments) == tuple(authored.deployments),

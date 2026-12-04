@@ -347,6 +347,7 @@ class CompositeWorkflow:
                 stage=stage,
                 num_records=num_records,
                 upstream_fingerprint=previous_stage_fingerprint,
+                keep_template_scalar_strings=self._data_designer.run_config.keep_template_scalar_strings,
             )
             stage_path = workflow_path / stage_dir_name
             prior_stage_metadata = _get_prior_stage_metadata(prior_metadata, index, stage, stage_dir_name)
@@ -809,8 +810,9 @@ def _stage_fingerprint(
     stage: _WorkflowStage,
     num_records: int,
     upstream_fingerprint: str | None,
+    keep_template_scalar_strings: bool,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "config_fingerprint": stage_config.fingerprint(),
         "num_records": num_records,
         "sampling_strategy": stage.sampling_strategy.value,
@@ -822,6 +824,9 @@ def _stage_fingerprint(
         "library_version": get_library_version(),
         "upstream_fingerprint": upstream_fingerprint,
     }
+    # Only added when enabled, so stages run with the default keep their fingerprints.
+    if keep_template_scalar_strings:
+        payload["keep_template_scalar_strings"] = True
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 

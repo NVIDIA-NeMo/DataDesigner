@@ -22,6 +22,7 @@ from data_designer.engine.column_generators.generators.llm_completion import (
     LLMTextCellGenerator,
 )
 from data_designer.engine.models.utils import ChatMessage
+from data_designer.engine.processing.utils import CoercedColumnWarnings
 from data_designer.logging import LOG_DOUBLE_INDENT, LOG_INDENT
 
 
@@ -37,6 +38,7 @@ def _create_generator_with_mocks(config_class=LLMTextColumnConfig, **config_kwar
     mock_provider = Mock()
 
     mock_resource_provider.model_registry = mock_model_registry
+    mock_resource_provider.template_coercion_warnings = CoercedColumnWarnings()
     mock_resource_provider.run_config = RunConfig(
         max_conversation_restarts=7,
         max_conversation_correction_steps=2,
@@ -331,6 +333,7 @@ def test_judge_generator_max_conversation_restarts_override():
     mock_inference_params = Mock()
 
     mock_resource_provider.model_registry = mock_model_registry
+    mock_resource_provider.template_coercion_warnings = CoercedColumnWarnings()
     mock_resource_provider.run_config = RunConfig(
         max_conversation_restarts=7,
         max_conversation_correction_steps=2,
@@ -400,6 +403,25 @@ def test_generate_with_json_deserialization():
     result = generator.generate(data)
 
     assert result["test_column"] == {"result": "json_output"}
+
+
+@pytest.mark.parametrize(
+    ("keep_scalar_strings", "expected_record"),
+    [
+        pytest.param(False, {"version": 1.1, "flag": True, "meta": {"score": 95}}, id="default-coerces"),
+        pytest.param(True, {"version": "1.10", "flag": "true", "meta": {"score": 95}}, id="keep-scalar-strings"),
+    ],
+)
+def test_generate_scalar_strings_in_prompt_record(keep_scalar_strings: bool, expected_record: dict) -> None:
+    generator, mock_resource_provider, mock_model, _, _, mock_prompt_renderer, mock_response_recipe = (
+        _create_generator_with_mocks(prompt="{{ version }} {{ flag }} {{ meta.score }}")
+    )
+    mock_resource_provider.run_config = RunConfig(keep_template_scalar_strings=keep_scalar_strings)
+    _setup_generate_mocks(mock_prompt_renderer, mock_response_recipe, mock_model)
+
+    generator.generate({"version": "1.10", "flag": "true", "meta": '{"score": 95}'})
+
+    assert mock_prompt_renderer.render.call_args_list[0].kwargs["record"] == expected_record
 
 
 def test_generate_passes_tool_alias() -> None:

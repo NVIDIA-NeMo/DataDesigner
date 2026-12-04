@@ -156,6 +156,18 @@ def test_plan_rejects_unmaterialized_run_config(multi_node_plan: ResolvedSlurmRu
         ResolvedSlurmRunPlan.model_validate(payload)
 
 
+def test_plan_written_before_keep_template_scalar_strings_still_loads(
+    multi_node_plan: ResolvedSlurmRunPlan,
+) -> None:
+    payload = multi_node_plan.model_dump(mode="json")
+    payload["invocation"]["effective_run_config"].pop("keep_template_scalar_strings", None)
+
+    plan = ResolvedSlurmRunPlan.model_validate_json(json.dumps(payload))
+
+    assert "keep_template_scalar_strings" not in plan.invocation.effective_run_config
+    assert plan.model_dump(mode="json") == payload
+
+
 def test_plan_requires_default_non_inference_worker_count(
     multi_node_plan: ResolvedSlurmRunPlan,
 ) -> None:

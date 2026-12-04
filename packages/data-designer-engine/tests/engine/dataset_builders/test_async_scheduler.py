@@ -5133,6 +5133,74 @@ async def test_scheduler_skip_cell_by_cell_with_propagation() -> None:
 
 
 @pytest.mark.asyncio(loop_scope="session")
+@pytest.mark.parametrize(
+    ("keep_template_scalar_strings", "expected_skipped"),
+    [
+        pytest.param(False, [False, True, False, True], id="default-coerces-text-flags"),
+        pytest.param(True, [True, True, True, True], id="keep-text-flags"),
+    ],
+)
+async def test_scheduler_skip_when_follows_keep_template_scalar_strings(
+    keep_template_scalar_strings: bool, expected_skipped: list[bool]
+) -> None:
+    """``skip.when`` sees text flags as booleans by default and as non-empty text when they are kept."""
+    provider = _mock_provider()
+    num_records = 4
+
+    configs = [
+        SamplerColumnConfig(name="flag", sampler_type=SamplerType.CATEGORY, params={"values": ["A"]}),
+        LLMTextColumnConfig(
+            name="review",
+            prompt="{{ flag }}",
+            model_alias=MODEL_ALIAS,
+            skip=SkipConfig(when="{{ flag }}"),
+        ),
+    ]
+    strategies = {"flag": GenerationStrategy.FULL_COLUMN, "review": GenerationStrategy.CELL_BY_CELL}
+
+    class TextFlagGenerator(FromScratchColumnGenerator[ExpressionColumnConfig]):
+        @staticmethod
+        def get_generation_strategy() -> GenerationStrategy:
+            return GenerationStrategy.FULL_COLUMN
+
+        def generate(self, data: lazy.pd.DataFrame) -> lazy.pd.DataFrame:
+            return data
+
+        def generate_from_scratch(self, num_records: int) -> lazy.pd.DataFrame:
+            return lazy.pd.DataFrame({"flag": ["false", "true"] * (num_records // 2)})
+
+    generators: dict[str, ColumnGenerator] = {
+        "flag": TextFlagGenerator(config=_expr_config("flag"), resource_provider=provider),
+        "review": MockCellGenerator(config=_expr_config("review"), resource_provider=provider),
+    }
+
+    storage = MagicMock()
+    storage.dataset_name = "test"
+    storage.get_file_paths.return_value = {}
+    buffer_mgr = RowGroupBufferManager(storage)
+
+    graph = ExecutionGraph.create(configs, strategies)
+    row_groups = [(0, num_records)]
+    tracker = CompletionTracker.with_graph(graph, row_groups)
+
+    scheduler = AsyncTaskScheduler(
+        generators=generators,
+        graph=graph,
+        tracker=tracker,
+        row_groups=row_groups,
+        buffer_manager=buffer_mgr,
+        num_records=num_records,
+        buffer_size=num_records,
+        keep_template_scalar_strings=keep_template_scalar_strings,
+    )
+    await asyncio.wait_for(scheduler.run(), timeout=10.0)
+
+    assert tracker.is_row_group_complete(0, num_records, ["flag", "review"])
+    skipped = [buffer_mgr.get_row(0, ri).get("review") is None for ri in range(num_records)]
+    assert skipped == expected_skipped
+
+
+@pytest.mark.asyncio(loop_scope="session")
 async def test_scheduler_skip_propagates_through_side_effect_dependency() -> None:
     """A downstream dependency on a skipped side-effect should auto-skip.
 
