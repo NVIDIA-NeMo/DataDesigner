@@ -749,3 +749,139 @@ def test_roundings_follow_children_copied_by_a_later_union() -> None:
     result = validate({"child": {"price": "1.25"}, "extra": 1}, schema, pruning=True)
 
     assert result == {"child": {"price": 1.25}}
+
+
+def test_decimal_branch_that_already_matches_stops_the_any_of() -> None:
+    """A Decimal branch that accepts the value as-is wins, so a later branch's remote `$ref` is never looked up."""
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    schema = {"type": "object", "properties": {"price": {"anyOf": [price, {"$ref": "https://example.invalid/p.json"}]}}}
+
+    assert validate({"price": 1.257}, schema) == {"price": 1.26}
+    assert validate({"price": 1.257}, schema, pruning=True) == {"price": 1.26}
+
+
+class _Short(BaseModel):
+    price: float
+
+
+class _Full(BaseModel):
+    price: Decimal = Field(decimal_places=2)
+    currency: str
+
+
+class _Priced(BaseModel):
+    item: _Short | _Full
+
+
+def test_union_prefers_the_branch_that_keeps_every_field() -> None:
+    """A Decimal field doesn't make its branch count as pruned, so `Full` wins over `Short` dropping `currency`."""
+    schema = model_json_schema(_Priced)
+
+    result = validate({"item": {"price": 1.257, "currency": "USD"}}, schema, pruning=True, no_extra_properties=True)
+
+    assert result == {"item": {"price": 1.26, "currency": "USD"}}
+
+
+def test_one_of_without_pruning_keeps_exactly_one_match() -> None:
+    """Without pruning, a Decimal field anywhere in the schema doesn't switch oneOf to the discriminator shortcut."""
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    schema = {
+        "type": "object",
+        "properties": {"amount": price},
+        "oneOf": [{"$ref": "#/$defs/Check"}, {"$ref": "#/$defs/Score"}],
+        "discriminator": {"propertyName": "kind", "mapping": {"check": "#/$defs/Check"}},
+        "$defs": {
+            "Check": {"type": "object", "required": ["kind"]},
+            "Score": {"type": "object", "required": ["score"]},
+        },
+    }
+
+    with pytest.raises(JSONSchemaValidationError):
+        validate({"kind": "check", "score": 1, "is_valid": True}, schema)
+    assert validate({"kind": "check", "amount": 1.257}, schema) == {"kind": "check", "amount": 1.26}
+
+
+class _DecimalOrText(BaseModel):
+    value: Annotated[Decimal, Field(decimal_places=2)] | str
+
+
+def test_decimal_that_cannot_be_rounded_is_left_unchanged() -> None:
+    """No Decimal arithmetic happens while branches are tried, and a value the context can't quantize stays as-is."""
+    digits = "1" * 27
+
+    assert validate({"value": digits}, model_json_schema(_DecimalOrText)) == {"value": digits}
+    assert validate({"value": 1.257}, model_json_schema(_DecimalOrText)) == {"value": 1.26}
+
+
+def test_failed_branch_checked_by_unevaluated_properties_records_nothing() -> None:
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    schema = {
+        "type": "object",
+        "anyOf": [
+            {"properties": {"price": price, "currency": {"type": "string"}}, "required": ["price", "currency"]},
+            {"properties": {"price": {"type": "number"}}},
+        ],
+        "unevaluatedProperties": False,
+    }
+
+    assert validate({"price": 1.257}, schema) == {"price": 1.257}
+    assert validate({"price": 1.257, "currency": "USD"}, schema) == {"price": 1.26, "currency": "USD"}
+
+
+class _Bounded(BaseModel):
+    price: Decimal = Field(max_digits=6, decimal_places=2)
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [
+        ("1234.56", True),
+        ("001234.5600", True),
+        ("-0.5", True),
+        (".5", True),
+        ("5.", True),
+        ("1.5e3", True),
+        ("12345.6", False),
+        ("1.234", False),
+        ("1234567", False),
+        ("", False),
+        (".", False),
+        ("+", False),
+        ("1.2.3", False),
+        ("12x", False),
+        ("NaN", False),
+        ("١٢", False),
+    ],
+)
+def test_decimal_strings_are_checked_against_the_field_constraints(value: str, valid: bool) -> None:
+    schema = model_json_schema(_Bounded)
+    if valid:
+        assert isinstance(validate({"price": value}, schema)["price"], float)
+    else:
+        with pytest.raises(JSONSchemaValidationError):
+            validate({"price": value}, schema)
+
+
+def test_long_malformed_decimal_string_is_rejected_in_linear_time() -> None:
+    import time
+
+    schema = model_json_schema(_LineItem)
+    start = time.process_time()
+    for _ in range(20):
+        with pytest.raises(JSONSchemaValidationError):
+            validate({"name": "pen", "price": "1" * 12_288 + "X"}, schema)
+    assert time.process_time() - start < 2
+
+
+def test_unsupported_decimal_places_skip_rounding() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "x": {
+                "anyOf": [{"type": "number"}, {"type": "string"}],
+                "x-data-designer-decimal": {"decimal_places": 10**6},
+            }
+        },
+    }
+
+    assert validate({"x": 1}, schema) == {"x": 1.0}

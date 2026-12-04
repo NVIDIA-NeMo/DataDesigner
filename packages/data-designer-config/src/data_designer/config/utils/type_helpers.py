@@ -108,20 +108,52 @@ SAMPLER_PARAMS = get_sampler_params()
 
 
 DECIMAL_SCHEMA_KEY = "x-data-designer-decimal"
+# Larger precisions can't be quantized in the default Decimal context, and huge ones are costly to build.
+MAX_DECIMAL_PLACES = 28
 
 
 class _DecimalJsonSchema(GenerateJsonSchema):
-    """Tag Decimal fields with their decimal places so structured outputs can be normalized without reading regexes."""
-
-    def get_decimal_pattern(self, schema: Any) -> str | None:
-        # Only called by pydantic >= 2.14, which leaves the pattern out by default. Older versions always emit one.
-        return self.build_decimal_pattern(schema)
+    """Tag Decimal fields with their constraints so structured outputs can be checked and normalized without regexes."""
 
     def decimal_schema(self, schema: Any) -> dict[str, Any]:
         json_schema = super().decimal_schema(schema)
         if self.mode == "validation":
-            json_schema[DECIMAL_SCHEMA_KEY] = {"decimal_places": schema.get("decimal_places")}
+            # The engine checks Decimal strings with a bounded parser, so the pattern pydantic < 2.14 emits is dropped.
+            for item in json_schema.get("anyOf", []):
+                if isinstance(item, dict) and item.get("type") == "string":
+                    item.pop("pattern", None)
+            allow_inf_nan = schema.get("allow_inf_nan")
+            if allow_inf_nan is None:
+                allow_inf_nan = self._config.config_dict.get("allow_inf_nan", False)
+            json_schema[DECIMAL_SCHEMA_KEY] = {
+                "decimal_places": schema.get("decimal_places"),
+                "max_digits": schema.get("max_digits"),
+                "allow_inf_nan": bool(allow_inf_nan),
+            }
         return json_schema
+
+
+def check_decimal_places(schema: Any, path: str = "#") -> None:
+    """Raise a ValueError if a tagged Decimal field in a JSON schema asks for an unsupported precision."""
+    if isinstance(schema, list):
+        for index, child in enumerate(schema):
+            check_decimal_places(child, f"{path}/{index}")
+        return
+    if not isinstance(schema, dict):
+        return
+    tag = schema.get(DECIMAL_SCHEMA_KEY)
+    if isinstance(tag, dict):
+        places = tag.get("decimal_places")
+        if places is not None and (
+            isinstance(places, bool) or not isinstance(places, int) or not 0 <= places <= MAX_DECIMAL_PLACES
+        ):
+            raise ValueError(
+                f"decimal_places for the Decimal field at {path} must be an integer from 0 to {MAX_DECIMAL_PLACES}, "
+                f"got {places!r}."
+            )
+    for key, child in schema.items():
+        if key != DECIMAL_SCHEMA_KEY:
+            check_decimal_places(child, f"{path}/{key}")
 
 
 def model_json_schema(model: type[BaseModel]) -> dict[str, Any]:

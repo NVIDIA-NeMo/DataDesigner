@@ -9,11 +9,11 @@ import re
 from collections.abc import Iterator
 from contextvars import ContextVar
 from copy import deepcopy
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal, overload
 
 import data_designer.lazy_heavy_imports as lazy
-from data_designer.config.utils.type_helpers import DECIMAL_SCHEMA_KEY
+from data_designer.config.utils.type_helpers import DECIMAL_SCHEMA_KEY, MAX_DECIMAL_PLACES
 from data_designer.engine.processing.gsonschema.exceptions import JSONSchemaValidationError
 from data_designer.engine.processing.gsonschema.schema_transformers import forbid_additional_properties
 from data_designer.engine.processing.gsonschema.types import DataObjectT, JSONSchemaT, T_primitive
@@ -26,11 +26,13 @@ def _get_default_validator() -> type:
 
 logger = logging.getLogger(__name__)
 
-# Decimal roundings found during validation, as [container, key, rounded value]. They are written only after the whole
-# schema has validated the original values, and only into containers that end up in the validated object.
-_pending_decimals: ContextVar[list[list[Any]] | None] = ContextVar("_pending_decimals", default=None)
-# The container and key of the child value being validated, so a Decimal schema reached from it can record a rounding.
-_current_slot: ContextVar[tuple[Any, Any] | None] = ContextVar("_current_slot", default=None)
+# Decimal fields accepted during validation, as (path, decimal places). Each union candidate records into its own
+# list, and only the selected candidate's records are kept. The values are rounded once the whole schema has validated.
+_pending_decimals: ContextVar[list[tuple[tuple[Any, ...], int | None]] | None] = ContextVar(
+    "_pending_decimals", default=None
+)
+# The path of the value being validated, from the root of the validated object.
+_current_path: ContextVar[tuple[Any, ...]] = ContextVar("_current_path", default=())
 
 
 def prune_additional_properties(
@@ -73,6 +75,24 @@ def prune_additional_properties(
         logger.info(f"{n_removed} unspecified properties removed from data object.")
 
 
+def _descend_isolated(
+    validator: Any, instance: Any, subschema: Any, index: int
+) -> tuple[list[Any], list[tuple[tuple[Any, ...], int | None]]]:
+    """Validate one alternative, keeping the Decimal fields it records apart from everyone else's."""
+    token = _pending_decimals.set([] if _pending_decimals.get() is not None else None)
+    try:
+        errors = list(validator.descend(instance, subschema, schema_path=index))
+        return errors, _pending_decimals.get() or []
+    finally:
+        _pending_decimals.reset(token)
+
+
+def _keep_decimals(records: list[tuple[tuple[Any, ...], int | None]]) -> None:
+    pending = _pending_decimals.get()
+    if pending is not None:
+        pending.extend(records)
+
+
 def _validate_alternatives_with_pruning(
     validator: Any,
     alternatives: list[JSONSchemaT],
@@ -81,29 +101,20 @@ def _validate_alternatives_with_pruning(
 ) -> Iterator[Any]:
     """Prefer unchanged matches, falling back to isolated pruning candidates."""
     errors = []
-    unpruned_matches: list[tuple[int, DataObjectT]] = []
-    pruned_matches: list[tuple[int, DataObjectT]] = []
-    pending = _pending_decimals.get() if _pending_decimals.get() is not None else []
-    base = len(pending)
-    recorded: dict[int, list[list[Any]]] = {}
-    copies: dict[int, dict[int, Any]] = {}
+    unpruned_matches: list[tuple[int, DataObjectT, list[Any]]] = []
+    pruned_matches: list[tuple[int, DataObjectT, list[Any]]] = []
     for index, subschema in enumerate(alternatives):
-        # The memo maps each original nested container to its copy in this candidate.
-        copies[index] = {}
-        candidate = deepcopy(instance, copies[index])
-        start = len(pending)
-        candidate_errors = list(validator.descend(candidate, subschema, schema_path=index))
-        # Roundings recorded by this candidate are kept aside and restored only if it is the selected branch.
-        recorded[index] = pending[start:]
-        del pending[start:]
+        candidate = deepcopy(instance)
+        candidate_errors, records = _descend_isolated(validator, candidate, subschema, index)
         if candidate_errors:
             errors.extend(candidate_errors)
-        elif candidate == instance and not recorded[index]:
-            unpruned_matches.append((index, candidate))
+        elif candidate == instance:
+            unpruned_matches.append((index, candidate, records))
             if keyword == "anyOf":
+                _keep_decimals(records)
                 return
         else:
-            pruned_matches.append((index, candidate))
+            pruned_matches.append((index, candidate, records))
 
     matches = unpruned_matches or pruned_matches
     if not matches:
@@ -115,34 +126,50 @@ def _validate_alternatives_with_pruning(
         yield lazy.jsonschema.ValidationError(f"{instance!r} is valid under more than one of the given schemas")
         return
 
+    index, selected, records = matches[0]
     if keyword == "oneOf":
         # An explicit dialect selects the stock validator while evolve retains reference scope.
         strict_validator = validator.evolve(
             schema={"$schema": _get_default_validator().META_SCHEMA["$id"], "oneOf": alternatives}
         )
-        index, selected = matches[0]
         final_errors = list(strict_validator.iter_errors(selected))
         if final_errors:
             yield from final_errors
             return
 
-    index, selected = matches[0]
-    # The selected candidate's contents move into the instance, so its own roundings now target the instance, and
-    # roundings recorded earlier on the instance's nested containers move to the copies that replace them.
-    for entry in recorded[index]:
-        if entry[0] is selected:
-            entry[0] = instance
-    for entry in pending[:base]:
-        copy = copies[index].get(id(entry[0])) if entry[0] is not instance else None
-        if isinstance(copy, (dict, list)):
-            entry[0] = copy
-    del pending[base:]
-    pending.extend(recorded[index])
+    # Records are paths, so they stay valid when the selected candidate's contents move into the instance.
+    _keep_decimals(records)
     if isinstance(instance, dict):
         instance.clear()
         instance.update(selected)
     elif isinstance(instance, list):
         instance[:] = selected
+
+
+def _validate_alternatives(
+    validator: Any, alternatives: list[JSONSchemaT], instance: DataObjectT, keyword: Literal["anyOf", "oneOf"]
+) -> Iterator[Any]:
+    """Stock anyOf/oneOf semantics (no pruning), keeping only the matching alternative's Decimal fields."""
+    errors = []
+    matches: list[tuple[int, list[Any]]] = []
+    for index, subschema in enumerate(alternatives):
+        candidate_errors, records = _descend_isolated(validator, instance, subschema, index)
+        if candidate_errors:
+            errors.extend(candidate_errors)
+            continue
+        matches.append((index, records))
+        if keyword == "anyOf":
+            break
+    if not matches:
+        yield lazy.jsonschema.ValidationError(
+            f"{instance!r} is not valid under any of the given schemas", context=errors
+        )
+        return
+    if keyword == "oneOf" and len(matches) > 1:
+        reprs = ", ".join(repr(alternatives[index]) for index, _ in matches)
+        yield lazy.jsonschema.ValidationError(f"{instance!r} is valid under each of {reprs}")
+        return
+    _keep_decimals(matches[0][1])
 
 
 def _validate_any_of_with_pruning(
@@ -220,6 +247,9 @@ def extend_jsonschema_validator_with_pruning(validator):
 _NOT_DECIMAL = object()
 _SCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions")
 _SCHEMA_CHILDREN = (*_SCHEMA_MAPS, "additionalProperties", "anyOf", "oneOf", "allOf", "items", "prefixItems")
+# Linear-time syntax check for Decimal strings: sign, digits with an optional point, optional exponent.
+_DECIMAL_STRING = re.compile(r"([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE][+-]?[0-9]+)?")
+_NON_FINITE = re.compile(r"[+-]?(?:inf(?:inity)?|s?nan[0-9]*)", re.IGNORECASE)
 
 
 def _legacy_decimal_places(schema: dict) -> int | None | object:
@@ -237,12 +267,21 @@ def _legacy_decimal_places(schema: dict) -> int | None | object:
     return _NOT_DECIMAL
 
 
-def _decimal_places(schema: Any) -> int | None | object:
+def _decimal_tag(schema: Any) -> dict[str, Any] | object:
+    """Return the Decimal constraints of a schema node, or `_NOT_DECIMAL` if it isn't a Decimal field."""
     if not isinstance(schema, dict):
         return _NOT_DECIMAL
     if DECIMAL_SCHEMA_KEY in schema:
-        return (schema[DECIMAL_SCHEMA_KEY] or {}).get("decimal_places")
-    return _legacy_decimal_places(schema)
+        tag = schema[DECIMAL_SCHEMA_KEY]
+        return tag if isinstance(tag, dict) else {}
+    places = _legacy_decimal_places(schema)
+    return _NOT_DECIMAL if places is _NOT_DECIMAL else {"decimal_places": places, "legacy": True}
+
+
+def _supported_places(places: Any) -> int | None:
+    if isinstance(places, int) and not isinstance(places, bool) and 0 <= places <= MAX_DECIMAL_PLACES:
+        return places
+    return None
 
 
 def _has_decimal_fields(schema: Any) -> bool:
@@ -250,7 +289,7 @@ def _has_decimal_fields(schema: Any) -> bool:
         return any(_has_decimal_fields(child) for child in schema)
     if not isinstance(schema, dict):
         return False
-    if _decimal_places(schema) is not _NOT_DECIMAL:
+    if _decimal_tag(schema) is not _NOT_DECIMAL:
         return True
     return any(
         _has_decimal_fields(list(child.values()) if key in _SCHEMA_MAPS else child)
@@ -259,12 +298,40 @@ def _has_decimal_fields(schema: Any) -> bool:
     )
 
 
+def _is_decimal_string(value: str, tag: dict[str, Any]) -> bool:
+    """Check a string against pydantic's Decimal syntax and its max_digits/decimal_places, in linear time.
+
+    Mirrors the pattern pydantic builds in validation mode: constraints apply to strings without an exponent, and
+    leading zeros of the whole part and trailing zeros of the fraction don't count.
+    """
+    if tag.get("allow_inf_nan") and _NON_FINITE.fullmatch(value):
+        return True
+    match = _DECIMAL_STRING.fullmatch(value)
+    if match is None:
+        return False
+    whole, fraction = match.group(2), match.group(3) or ""
+    if not whole and not fraction:
+        return False
+    if "e" in value or "E" in value:
+        return True
+    whole, fraction = whole.lstrip("0"), fraction.rstrip("0")
+    places, max_digits = tag.get("decimal_places"), tag.get("max_digits")
+    if places is not None and len(fraction) > places:
+        return False
+    if max_digits is not None:
+        if len(whole) + len(fraction) > max_digits:
+            return False
+        if places is not None and len(whole) > max(0, max_digits - places):
+            return False
+    return True
+
+
 def _descend_child(validator: Any, container: Any, key: Any, subschema: Any, **kwargs: Any) -> Iterator[Any]:
-    token = _current_slot.set((container, key))
+    token = _current_path.set((*_current_path.get(), key))
     try:
         errors = list(validator.descend(container[key], subschema, path=key, **kwargs))
     finally:
-        _current_slot.reset(token)
+        _current_path.reset(token)
     yield from errors
 
 
@@ -314,29 +381,45 @@ def _prefix_items(validator: Any, prefix_items: Any, instance: DataObjectT, sche
             yield from _descend_child(validator, instance, index, subschema, schema_path=index)
 
 
-def _rounded(value: Any, places: int | None) -> float:
-    d = Decimal(str(value))
-    if places is not None:
-        d = d.quantize(Decimal(f"0.{'0' * places}") if places else Decimal(1), rounding=ROUND_HALF_UP)
+def _rounded(value: Any, places: int | None) -> Any:
+    """Convert a Decimal field's value to a float, rounded to its decimal places. Values the default Decimal context
+    can't represent at that precision are left as they are."""
+    try:
+        d = Decimal(str(value))
+        if places is not None:
+            d = d.quantize(Decimal((0, (1,), -places)), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return value
     return float(d)
 
 
-def _any_of_with_decimals(validator: Any, any_of: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
-    """Validate an anyOf; if it is a Decimal schema that accepted the current child value, record its rounding."""
-    errors = list(_validate_any_of_with_pruning(validator, any_of, instance, schema))
-    yield from errors
-    pending, slot = _pending_decimals.get(), _current_slot.get()
-    if errors or pending is None or slot is None or isinstance(instance, bool):
-        return
-    if not isinstance(instance, (int, float, str)) or slot[0][slot[1]] is not instance:
-        return
-    places = _decimal_places(schema)
-    if places is not _NOT_DECIMAL:
-        pending.append([slot[0], slot[1], _rounded(instance, places)])
+def _any_of_with_decimals(alternatives: Any) -> Any:
+    def keyword(validator: Any, any_of: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+        """Validate an anyOf; if it is a Decimal field that accepts the value, record the value's path."""
+        errors = list(alternatives(validator, any_of, instance, "anyOf"))
+        yield from errors
+        tag = _decimal_tag(schema)
+        if errors or tag is _NOT_DECIMAL or isinstance(instance, bool) or not isinstance(instance, (int, float, str)):
+            return
+        if isinstance(instance, str) and not tag.get("legacy") and not _is_decimal_string(instance, tag):
+            yield lazy.jsonschema.ValidationError(f"{instance!r} is not a valid decimal for this field")
+            return
+        # Only the path and precision are recorded: no arithmetic until validation has picked the winning branches.
+        _keep_decimals([(_current_path.get(), _supported_places(tag.get("decimal_places")))])
+
+    return keyword
+
+
+def _one_of(alternatives: Any) -> Any:
+    def keyword(validator: Any, one_of: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+        yield from alternatives(validator, one_of, instance, "oneOf")
+
+    return keyword
 
 
 def _without_decimals(base: Any) -> Any:
-    """Wrap a keyword whose subschemas don't decide the value's type (`not`, `contains`) so they record nothing."""
+    """Wrap a keyword that only inspects values (`not`, `contains`, `propertyNames`, `unevaluated*`) so it records
+    nothing."""
 
     def keyword(validator: Any, value: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
         token = _pending_decimals.set(None)
@@ -361,13 +444,15 @@ def _if_with_decimals(validator: Any, if_schema: Any, instance: DataObjectT, sch
         yield from validator.descend(instance, schema[branch], schema_path=branch)
 
 
-def _extend_with_decimals(validator: type) -> type:
+def _extend_with_decimals(validator: type, pruning: bool) -> type:
     keywords = validator.VALIDATORS
+    alternatives = _validate_alternatives_with_pruning if pruning else _validate_alternatives
     return lazy.jsonschema.validators.extend(
         validator,
         {
-            "anyOf": _any_of_with_decimals,
-            "oneOf": _validate_one_of_with_discriminator,
+            "anyOf": _any_of_with_decimals(alternatives),
+            # With pruning, a discriminator picks the oneOf branch; without it, oneOf keeps its exactly-one rule.
+            "oneOf": _validate_one_of_with_discriminator if pruning else _one_of(alternatives),
             "properties": _properties,
             "patternProperties": _pattern_properties,
             "additionalProperties": _additional_properties(keywords["additionalProperties"]),
@@ -376,19 +461,32 @@ def _extend_with_decimals(validator: type) -> type:
             "not": _without_decimals(keywords["not"]),
             "if": _if_with_decimals,
             "contains": _without_decimals(keywords["contains"]),
+            "propertyNames": _without_decimals(keywords["propertyNames"]),
+            "unevaluatedProperties": _without_decimals(keywords["unevaluatedProperties"]),
+            "unevaluatedItems": _without_decimals(keywords["unevaluatedItems"]),
         },
     )
 
 
-def _containers(obj: Any) -> set[int]:
-    found: set[int] = set()
-    stack = [obj]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, (dict, list)) and id(item) not in found:
-            found.add(id(item))
-            stack.extend(item.values() if isinstance(item, dict) else item)
-    return found
+def _apply_decimals(obj: Any, records: list[tuple[tuple[Any, ...], int | None]]) -> Any:
+    """Round each recorded Decimal field that is still present in the validated object."""
+    for path, places in dict(records).items():
+        if not path:
+            obj = _rounded(obj, places) if not isinstance(obj, bool) else obj
+            continue
+        container = obj
+        for key in path[:-1]:
+            try:
+                container = container[key]
+            except (KeyError, IndexError, TypeError):
+                container = None
+                break
+        key = path[-1]
+        if isinstance(container, dict) and key in container or isinstance(container, list) and key < len(container):
+            value = container[key]
+            if isinstance(value, (int, float, str)) and not isinstance(value, bool):
+                container[key] = _rounded(value, places)
+    return obj
 
 
 ## We don't expect the outer data type (e.g. dict, list, or const) to be
@@ -458,23 +556,21 @@ def validate(
 
     has_decimals = _has_decimal_fields(schema)
     if has_decimals:
-        validator = _extend_with_decimals(validator)
+        validator = _extend_with_decimals(validator, pruning)
 
-    pending: list[list[Any]] = []
+    pending: list[tuple[tuple[Any, ...], int | None]] = []
     token = _pending_decimals.set(pending if has_decimals else None)
+    path_token = _current_path.set(())
     try:
         validator(schema).validate(final_object)
     except lazy.jsonschema.ValidationError as exc:
         raise JSONSchemaValidationError(str(exc)) from exc
     finally:
+        _current_path.reset(path_token)
         _pending_decimals.reset(token)
 
-    # Decimals are rounded only after every constraint has checked the original values, and only in the branches
-    # validation selected: roundings recorded on discarded union candidates aren't part of the result.
-    reachable = _containers(final_object)
-    for container, key, rounded in pending:
-        present = key in container if isinstance(container, dict) else key < len(container)
-        if id(container) in reachable and present:
-            container[key] = rounded
+    # Decimals are rounded only after every constraint has checked the original values, and only for the branches
+    # validation selected. Paths that pruning removed are skipped.
+    final_object = _apply_decimals(final_object, pending)
 
     return final_object

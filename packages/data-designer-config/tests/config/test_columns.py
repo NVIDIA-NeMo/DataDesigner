@@ -821,7 +821,28 @@ def test_llm_structured_column_config_tags_decimal_fields() -> None:
     )
 
     properties = config.output_format["properties"]
-    assert properties["total"][DECIMAL_SCHEMA_KEY] == {"decimal_places": 1}
-    assert properties["tip"]["anyOf"][0][DECIMAL_SCHEMA_KEY] == {"decimal_places": None}
-    assert config.output_format["$defs"]["Item"]["properties"]["price"][DECIMAL_SCHEMA_KEY] == {"decimal_places": 2}
-    assert "pattern" in properties["total"]["anyOf"][1]
+    plain = {"max_digits": None, "allow_inf_nan": False}
+    assert properties["total"][DECIMAL_SCHEMA_KEY] == {"decimal_places": 1, **plain}
+    assert properties["tip"]["anyOf"][0][DECIMAL_SCHEMA_KEY] == {"decimal_places": None, **plain}
+    assert config.output_format["$defs"]["Item"]["properties"]["price"][DECIMAL_SCHEMA_KEY] == {
+        "decimal_places": 2,
+        "max_digits": 3,
+        "allow_inf_nan": False,
+    }
+    # Strings are checked by the engine's bounded parser, so no regex is left in the schema.
+    assert "pattern" not in properties["total"]["anyOf"][1]
+
+
+@pytest.mark.parametrize("places", [-1, 29, 1_000_000, 1.5, True])
+def test_llm_structured_column_config_rejects_unsupported_decimal_places(places: object) -> None:
+    output_format = {
+        "type": "object",
+        "properties": {
+            "x": {"anyOf": [{"type": "number"}, {"type": "string"}], DECIMAL_SCHEMA_KEY: {"decimal_places": places}}
+        },
+    }
+
+    with pytest.raises(ValueError, match="decimal_places for the Decimal field at #/properties/x"):
+        LLMStructuredColumnConfig(
+            name="x", prompt=stub_prompt, output_format=output_format, model_alias=stub_model_alias
+        )
