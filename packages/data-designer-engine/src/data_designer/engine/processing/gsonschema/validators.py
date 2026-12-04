@@ -13,7 +13,7 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal, overload
 
 import data_designer.lazy_heavy_imports as lazy
-from data_designer.config.utils.type_helpers import DECIMAL_SCHEMA_KEY, MAX_DECIMAL_PLACES
+from data_designer.config.utils.type_helpers import DECIMAL_SCHEMA_KEY, MAX_DECIMAL_PLACES, iter_subschemas
 from data_designer.engine.processing.gsonschema.exceptions import JSONSchemaValidationError
 from data_designer.engine.processing.gsonschema.schema_transformers import forbid_additional_properties
 from data_designer.engine.processing.gsonschema.types import DataObjectT, JSONSchemaT, T_primitive
@@ -93,6 +93,18 @@ def _keep_decimals(records: list[tuple[tuple[Any, ...], int | None]]) -> None:
         pending.extend(records)
 
 
+def _converts_string(instance: Any, records: list[tuple[tuple[Any, ...], int | None]]) -> bool:
+    """Whether a branch would turn this string into a number: a Decimal field accepted the string itself."""
+    here = _current_path.get()
+    return isinstance(instance, str) and any(path == here for path, _ in records)
+
+
+def _first_keeping_strings(instance: Any, matches: list[Any]) -> Any:
+    """Pick the first match, preferring one that keeps a string as a string (like pydantic's smart unions, where `str`
+    wins over `Decimal` for string input)."""
+    return next((match for match in matches if not _converts_string(instance, match[-1])), matches[0])
+
+
 def _validate_alternatives_with_pruning(
     validator: Any,
     alternatives: list[JSONSchemaT],
@@ -110,7 +122,7 @@ def _validate_alternatives_with_pruning(
             errors.extend(candidate_errors)
         elif candidate == instance:
             unpruned_matches.append((index, candidate, records))
-            if keyword == "anyOf":
+            if keyword == "anyOf" and not _converts_string(instance, records):
                 _keep_decimals(records)
                 return
         else:
@@ -126,7 +138,7 @@ def _validate_alternatives_with_pruning(
         yield lazy.jsonschema.ValidationError(f"{instance!r} is valid under more than one of the given schemas")
         return
 
-    index, selected, records = matches[0]
+    index, selected, records = _first_keeping_strings(instance, matches) if keyword == "anyOf" else matches[0]
     if keyword == "oneOf":
         # An explicit dialect selects the stock validator while evolve retains reference scope.
         strict_validator = validator.evolve(
@@ -158,7 +170,7 @@ def _validate_alternatives(
             errors.extend(candidate_errors)
             continue
         matches.append((index, records))
-        if keyword == "anyOf":
+        if keyword == "anyOf" and not _converts_string(instance, records):
             break
     if not matches:
         yield lazy.jsonschema.ValidationError(
@@ -169,7 +181,7 @@ def _validate_alternatives(
         reprs = ", ".join(repr(alternatives[index]) for index, _ in matches)
         yield lazy.jsonschema.ValidationError(f"{instance!r} is valid under each of {reprs}")
         return
-    _keep_decimals(matches[0][1])
+    _keep_decimals(_first_keeping_strings(instance, matches)[1])
 
 
 def _validate_any_of_with_pruning(
@@ -245,8 +257,6 @@ def extend_jsonschema_validator_with_pruning(validator):
 
 
 _NOT_DECIMAL = object()
-_SCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions")
-_SCHEMA_CHILDREN = (*_SCHEMA_MAPS, "additionalProperties", "anyOf", "oneOf", "allOf", "items", "prefixItems")
 # Linear-time syntax check for Decimal strings: sign, digits with an optional point, optional exponent.
 _DECIMAL_STRING = re.compile(r"([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE][+-]?[0-9]+)?")
 _NON_FINITE = re.compile(r"[+-]?(?:inf(?:inity)?|s?nan[0-9]*)", re.IGNORECASE)
@@ -285,17 +295,9 @@ def _supported_places(places: Any) -> int | None:
 
 
 def _has_decimal_fields(schema: Any) -> bool:
-    if isinstance(schema, list):
-        return any(_has_decimal_fields(child) for child in schema)
-    if not isinstance(schema, dict):
-        return False
     if _decimal_tag(schema) is not _NOT_DECIMAL:
         return True
-    return any(
-        _has_decimal_fields(list(child.values()) if key in _SCHEMA_MAPS else child)
-        for key, child in schema.items()
-        if key in _SCHEMA_CHILDREN and isinstance(child, (dict, list))
-    )
+    return any(_has_decimal_fields(child) for _, child in iter_subschemas(schema))
 
 
 def _is_decimal_string(value: str, tag: dict[str, Any]) -> bool:
@@ -444,6 +446,35 @@ def _if_with_decimals(validator: Any, if_schema: Any, instance: DataObjectT, sch
         yield from validator.descend(instance, schema[branch], schema_path=branch)
 
 
+def _unevaluated_properties(validator: Any, extra: Any, instance: DataObjectT, schema: JSONSchemaT) -> Iterator[Any]:
+    """Like the stock keyword, but only the probes that find the evaluated keys record nothing; the unevaluated
+    values are validated (and record their Decimals) at their own paths."""
+    from jsonschema._utils import extras_msg, find_evaluated_property_keys_by_schema
+
+    if not validator.is_type(instance, "object"):
+        return
+    token = _pending_decimals.set(None)
+    try:
+        # The stock probe also counts keys that `unevaluatedProperties` itself accepts, which would skip them here.
+        others = {key: value for key, value in schema.items() if key != "unevaluatedProperties"}
+        evaluated = find_evaluated_property_keys_by_schema(validator, instance, others)
+    finally:
+        _pending_decimals.reset(token)
+    invalid = [
+        key
+        for key in list(instance)
+        if key not in evaluated and any(True for _ in _descend_child(validator, instance, key, extra, schema_path=key))
+    ]
+    if not invalid:
+        return
+    if extra is False:
+        message = "Unevaluated properties are not allowed (%s %s unexpected)"
+        yield lazy.jsonschema.ValidationError(message % extras_msg(sorted(invalid, key=str)))
+    else:
+        message = "Unevaluated properties are not valid under the given schema (%s %s unevaluated and invalid)"
+        yield lazy.jsonschema.ValidationError(message % extras_msg(invalid))
+
+
 def _extend_with_decimals(validator: type, pruning: bool) -> type:
     keywords = validator.VALIDATORS
     alternatives = _validate_alternatives_with_pruning if pruning else _validate_alternatives
@@ -462,7 +493,7 @@ def _extend_with_decimals(validator: type, pruning: bool) -> type:
             "if": _if_with_decimals,
             "contains": _without_decimals(keywords["contains"]),
             "propertyNames": _without_decimals(keywords["propertyNames"]),
-            "unevaluatedProperties": _without_decimals(keywords["unevaluatedProperties"]),
+            "unevaluatedProperties": _unevaluated_properties,
             "unevaluatedItems": _without_decimals(keywords["unevaluatedItems"]),
         },
     )

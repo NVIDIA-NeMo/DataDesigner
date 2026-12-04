@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Iterator
 from enum import Enum
 from typing import Any, Literal, get_args, get_origin
 
@@ -133,12 +134,47 @@ class _DecimalJsonSchema(GenerateJsonSchema):
         return json_schema
 
 
-def check_decimal_places(schema: Any, path: str = "#") -> None:
-    """Raise a ValueError if a tagged Decimal field in a JSON schema asks for an unsupported precision."""
-    if isinstance(schema, list):
-        for index, child in enumerate(schema):
-            check_decimal_places(child, f"{path}/{index}")
+# JSON Schema keywords whose values are subschemas: maps of subschemas, lists of subschemas, and single subschemas.
+# Other keywords (`const`, `enum`, `default`, `examples`, ...) hold literal data and are never walked.
+_SUBSCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_SUBSCHEMA_LISTS = ("anyOf", "oneOf", "allOf", "prefixItems")
+_SUBSCHEMA_VALUES = (
+    "additionalProperties",
+    "items",
+    "additionalItems",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+    "propertyNames",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+)
+
+
+def iter_subschemas(schema: Any) -> Iterator[tuple[str, Any]]:
+    """Yield `(relative JSON pointer, subschema)` for each direct subschema of a schema node."""
+    if not isinstance(schema, dict):
         return
+    for key, value in schema.items():
+        if key in _SUBSCHEMA_MAPS and isinstance(value, dict):
+            for name, child in value.items():
+                yield f"{key}/{name}", child
+        elif key in _SUBSCHEMA_LISTS and isinstance(value, list):
+            for index, child in enumerate(value):
+                yield f"{key}/{index}", child
+        elif key in _SUBSCHEMA_VALUES:
+            # Draft 2019 and earlier allow a list under `items`.
+            for index, child in enumerate(value) if isinstance(value, list) else [(None, value)]:
+                yield (key if index is None else f"{key}/{index}"), child
+
+
+def check_decimal_places(schema: Any, path: str = "#") -> None:
+    """Raise a ValueError if a tagged Decimal field in a JSON schema asks for an unsupported precision.
+
+    Only schema nodes are checked, so a tag inside literal data such as `const` or `enum` is left alone.
+    """
     if not isinstance(schema, dict):
         return
     tag = schema.get(DECIMAL_SCHEMA_KEY)
@@ -151,9 +187,8 @@ def check_decimal_places(schema: Any, path: str = "#") -> None:
                 f"decimal_places for the Decimal field at {path} must be an integer from 0 to {MAX_DECIMAL_PLACES}, "
                 f"got {places!r}."
             )
-    for key, child in schema.items():
-        if key != DECIMAL_SCHEMA_KEY:
-            check_decimal_places(child, f"{path}/{key}")
+    for pointer, child in iter_subschemas(schema):
+        check_decimal_places(child, f"{path}/{pointer}")
 
 
 def model_json_schema(model: type[BaseModel]) -> dict[str, Any]:

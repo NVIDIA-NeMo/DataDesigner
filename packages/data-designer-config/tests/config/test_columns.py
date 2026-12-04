@@ -846,3 +846,14 @@ def test_llm_structured_column_config_rejects_unsupported_decimal_places(places:
         LLMStructuredColumnConfig(
             name="x", prompt=stub_prompt, output_format=output_format, model_alias=stub_model_alias
         )
+
+
+def test_llm_structured_column_config_leaves_decimal_tags_in_literals_alone() -> None:
+    """A tag inside `const` is literal data the user wants back, not a Decimal declaration."""
+    output_format = {"const": {DECIMAL_SCHEMA_KEY: {"decimal_places": "two"}}}
+
+    config = LLMStructuredColumnConfig(
+        name="x", prompt=stub_prompt, output_format=output_format, model_alias=stub_model_alias
+    )
+
+    assert config.output_format == output_format

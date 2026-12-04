@@ -885,3 +885,47 @@ def test_unsupported_decimal_places_skip_rounding() -> None:
     }
 
     assert validate({"x": 1}, schema) == {"x": 1.0}
+
+
+class _Code(BaseModel):
+    code: Decimal | str
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+def test_string_that_fits_the_str_branch_stays_a_string(pruning: bool) -> None:
+    """Like pydantic's smart unions, a string that `str` accepts as-is keeps its leading zeros; numbers still round."""
+    schema = model_json_schema(_Code)
+
+    assert validate({"code": "0012"}, schema, pruning=pruning) == {"code": "0012"}
+    assert validate({"code": 12.5}, schema, pruning=pruning) == {"code": 12.5}
+    # A Decimal-only field still converts the string.
+    assert validate({"name": "pen", "price": "0012"}, model_json_schema(_LineItem), pruning=pruning)["price"] == 12.0
+
+
+def test_decimals_under_unevaluated_properties_write_to_one_parquet_batch(tmp_path) -> None:
+    """Values validated by `unevaluatedProperties` are normalized; only the evaluated-key probes record nothing."""
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    schema = {
+        "type": "object",
+        "properties": {"note": price},
+        "unevaluatedProperties": {"type": "object", "properties": {"price": price}},
+    }
+    records = [{"item": {"price": "1.25"}}, {"item": {"price": 1.257}}]
+
+    batch = lazy.pd.DataFrame([validate(record, schema) for record in records])
+    batch.to_parquet(tmp_path / "batch.parquet", index=False)
+
+    written = lazy.pd.read_parquet(tmp_path / "batch.parquet")
+    assert [row["price"] for row in written["item"]] == [1.25, 1.26]
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_inline_decimal_in_a_conditional_branch_is_normalized(inline: bool) -> None:
+    """Moving the Decimal declaration from `$defs` into `then` leaves the output unchanged."""
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    then = {"properties": {"price": price if inline else {"$ref": "#/$defs/Price"}}}
+    schema = {"type": "object", "if": {"properties": {"kind": {"const": "charge"}}}, "then": then}
+    if not inline:
+        schema["$defs"] = {"Price": price}
+
+    assert validate({"kind": "charge", "price": "1.25"}, schema) == {"kind": "charge", "price": 1.25}
