@@ -1219,6 +1219,34 @@ def test_prepare_preflight_checks_all_configured_projects_before_building(
     assert jobs["preflight"]["with"]["operation"] == "preflight"
 
 
+@pytest.mark.parametrize(
+    "change,expected", [("none", 0), ("different_saved_manifest", 1), ("removed", 1), ("appeared", 1)]
+)
+def test_preflight_binds_the_saved_prepared_manifest_to_its_build_seal(
+    change: str, expected: int, distributions: Path, remote: dict[str, Any]
+) -> None:
+    assert invoke("stage", distributions) == 0
+    seal_build(distributions)
+    sealed = remote["assets"][RELEASE.MANIFEST]
+    assets = remote["assets"].copy()
+    if change == "different_saved_manifest":
+        remote["assets"][RELEASE.MANIFEST] = sealed + b"\n"
+    elif change == "appeared":
+        remote["assets"].clear()
+
+    saved = distributions / "resolved-runner"
+    assert invoke("reuse", saved) == 0
+    outputs = dict(line.split("=", 1) for line in (distributions / "outputs").read_text().splitlines())
+    if change == "removed":
+        del remote["assets"][RELEASE.MANIFEST]
+    else:
+        remote["assets"].update(assets)
+    preflight = distributions / "preflight-runner"
+    digest = outputs.get("manifest_sha256", "")
+    assert invoke("preflight", preflight, "--mode", "prepare", "--manifest-sha256", digest) == expected
+    assert not remote["posts"]
+
+
 def test_prepare_preflight_is_read_only_and_supports_a_new_draft_tag(
     distributions: Path, remote: dict[str, Any]
 ) -> None:
@@ -1836,21 +1864,23 @@ def test_stable_release_remains_provisional_until_verification(
     assert RELEASE.VERIFIED in remote["info"]["body"]
 
 
-def test_direct_ui_stable_release_is_provisional_before_environment_failure(
-    distributions: Path, remote: dict[str, Any]
+@pytest.mark.parametrize("prepared", [False, True])
+def test_ui_stable_release_is_provisional_before_environment_failure(
+    prepared: bool, distributions: Path, remote: dict[str, Any]
 ) -> None:
-    remote["info"] = {
-        "id": 7,
-        "tag_name": "v" + VERSION,
-        "draft": False,
-        "prerelease": False,
-        "body": "Notes\n\n" + RELEASE.KITMAKER_MANAGED,
-    }
+    if prepared:
+        publish_draft(distributions, remote)
+        assert RELEASE.MANIFEST in remote["assets"]
+    else:
+        remote["info"] = {"id": 7, "tag_name": "v" + VERSION, "draft": False}
+    notes = "Reviewed notes\n\n" + RELEASE.KITMAKER_MANAGED
+    remote["info"].update(prerelease=False, body=notes)
     remote["latest"] = "v" + VERSION
     remote["environment"]["protection_rules"] = [{"type": "required_reviewers"}]
     assert invoke("resolve", distributions, "--mode", "publish") == 1
     assert remote["info"]["prerelease"]
     assert remote["latest"] != "v" + VERSION
+    assert notes in remote["info"]["body"]
     assert RELEASE.PENDING in remote["info"]["body"]
     assert RELEASE.VERIFIED not in remote["info"]["body"]
     assert not remote["posts"]
@@ -2003,7 +2033,8 @@ def test_changed_manifest_and_wheel_cannot_replace_the_authenticated_build(
     remote["assets"][RELEASE.MANIFEST] = json.dumps(manifest).encode()
     fresh = distributions / "fresh-runner"
     assert invoke("reuse", fresh) == 0
-    assert invoke("preflight", fresh, "--mode", "publish") == 1
+    digest = hashlib.sha256((fresh / RELEASE.MANIFEST).read_bytes()).hexdigest()
+    assert invoke("preflight", fresh, "--mode", "publish", "--manifest-sha256", digest) == 1
     assert invoke("publish", fresh) == 1
     assert not remote["posts"]
 
@@ -2075,6 +2106,9 @@ def test_workflow_seals_only_fresh_builds_and_requires_seal_before_validation() 
     assert seal["with"]["operation"] == "seal-artifacts"
     assert seal["with"]["create_seal"] == "${{ needs.resolve.outputs.reused != 'true' }}"
     assert seal["with"]["manifest_sha256"] == "${{ needs.build.outputs.manifest_sha256 }}"
+    assert jobs["preflight"]["with"]["manifest_sha256"] == "${{ needs.resolve.outputs.prepared_manifest_sha256 }}"
+    assert "preflight" in jobs["build"]["needs"]
+    assert "build-seal" in jobs["test-pypi"]["needs"]
     assert "build-seal" in jobs["validate"]["needs"]
     assert seal["uses"].endswith("kitmaker.yml@main")
     assert "environment" not in jobs["build"]

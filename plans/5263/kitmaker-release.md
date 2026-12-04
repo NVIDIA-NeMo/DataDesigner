@@ -161,6 +161,8 @@ each of the four projects for NVIDIA-NeMo/DataDesigner, workflow `release.yml`,
 environment `test-pypi`. Restrict that environment to main without reviewers or
 wait timers. This rehearsal does not publish to production or publish the draft.
 
+The TestPyPI upload waits for staging and sealing. It checks the saved manifest
+digest and copies only the eight distributions whose hashes match the sealed manifest.
 Verification checks every TestPyPI file/hash and installs the exact four wheel
 URLs with `[slurm]`; other dependencies resolve from production PyPI. Existing
 TestPyPI files may be skipped, but their checksums must match. Upload and
@@ -192,9 +194,9 @@ block a new upload. Never delete submission evidence to force a retry.
 The protected build-seal job authenticates the original manifest digest together
 with its repository, tag and source commit. It uses the existing state encryption
 key, without giving the source build a publishing credential. Preflight verifies
-the seal before rebuilding reused artifacts; validation, publication and UUID
-recovery also require it. A fresh seal can be created only from the original
-Actions build digest, and an existing seal is never overwritten. If sealing was
+the saved manifest digest against the seal before the build can use restored
+artifacts. Validation, publication and UUID recovery also require the seal. Only
+the original Actions build can create a seal, using its own manifest digest. If sealing was
 interrupted, rerun that job in the original Actions run; a new retry must not
 approve a replacement manifest from mutable release assets.
 

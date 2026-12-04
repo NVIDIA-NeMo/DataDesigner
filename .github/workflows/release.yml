@@ -118,6 +118,7 @@ jobs:
       operation: preflight
       mode: ${{ needs.resolve.outputs.mode }}
       source_ref: ${{ needs.resolve.outputs.commit }}
+      manifest_sha256: ${{ needs.resolve.outputs.prepared_manifest_sha256 }}
 
   recover:
     if: needs.resolve.outputs.mode == 'record-uuid'
@@ -188,7 +189,7 @@ jobs:
 
   test-pypi:
     if: github.event_name == 'workflow_dispatch' && inputs.test_pypi && needs.resolve.outputs.mode == 'prepare'
-    needs: [resolve, build]
+    needs: [resolve, build, build-seal]
     runs-on: ubuntu-latest
     # Configure this environment and four TestPyPI Trusted Publishers for
     # NVIDIA-NeMo/DataDesigner, workflow release.yml, environment test-pypi.
@@ -205,9 +206,28 @@ jobs:
       - name: Select only distribution files for upload
         env:
           VERSION: ${{ needs.resolve.outputs.version }}
+          MANIFEST_SHA256: ${{ needs.build.outputs.manifest_sha256 }}
+        shell: python
         run: |
-          mkdir -p dist/test-pypi
-          cp "dist/kitmaker/$VERSION/"*.whl "dist/kitmaker/$VERSION/"*.tar.gz dist/test-pypi/
+          import hashlib
+          import json
+          import os
+          import shutil
+          from pathlib import Path
+
+          source = Path("dist/kitmaker") / os.environ["VERSION"]
+          manifest = (source / "manifest.json").read_bytes()
+          if hashlib.sha256(manifest).hexdigest() != os.environ["MANIFEST_SHA256"]:
+              raise SystemExit("TestPyPI manifest differs from the sealed build")
+
+          destination = Path("dist/test-pypi")
+          destination.mkdir()
+          for item in json.loads(manifest)["artifacts"]:
+              archive = destination / item["filename"]
+              shutil.copyfile(source / item["filename"], archive)
+              with archive.open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
+                      raise SystemExit(f"TestPyPI checksum mismatch for {archive.name}")
       - name: Publish to TestPyPI using its separate Trusted Publishers
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:

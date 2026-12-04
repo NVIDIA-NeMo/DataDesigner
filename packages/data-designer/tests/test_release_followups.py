@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -115,3 +116,48 @@ def test_fern_rechecks_current_release_before_default_docs_mutations() -> None:
     resolve = jobs["resolve-release"]["steps"][0]["run"]
     assert "refs/tags/$EVENT_RELEASE_TAG" in resolve
     assert "refs/tags/$INPUT_RELEASE_TAG" in resolve
+
+
+@pytest.mark.parametrize("change", ["extra-archive", "changed-manifest", "changed-wheel"])
+def test_testpypi_upload_uses_only_the_sealed_distributions(tmp_path: Path, change: str) -> None:
+    version = "1.2.3"
+    source = tmp_path / "dist" / "kitmaker" / version
+    source.mkdir(parents=True)
+    artifacts = []
+    for project in ("data_designer", "data_designer_config", "data_designer_engine", "data_designer_slurm"):
+        for suffix in ("-py3-none-any.whl", ".tar.gz"):
+            archive = source / f"{project}-{version}{suffix}"
+            archive.write_text(archive.name)
+            artifacts.append({"filename": archive.name, "sha256": hashlib.sha256(archive.read_bytes()).hexdigest()})
+    manifest = source / "manifest.json"
+    manifest.write_text(json.dumps({"artifacts": artifacts}))
+    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    (source / "unlisted-1.0.tar.gz").touch()
+    if change == "changed-manifest":
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+    elif change == "changed-wheel":
+        (source / artifacts[0]["filename"]).write_text("changed after staging")
+
+    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
+    steps = jobs["test-pypi"]["steps"]
+    select = next(step for step in steps if step.get("name") == "Select only distribution files for upload")
+    publisher = next(step for step in steps if "pypa/gh-action" in step.get("uses", ""))
+    assert steps.index(select) < steps.index(publisher)
+    assert publisher["with"]["packages-dir"] == "dist/test-pypi/"
+    assert select["env"]["MANIFEST_SHA256"] == "${{ needs.build.outputs.manifest_sha256 }}"
+    assert select["shell"] == "python"
+    result = subprocess.run(
+        [sys.executable, "-c", select["run"]],
+        cwd=tmp_path,
+        env={**os.environ, "VERSION": version, "MANIFEST_SHA256": digest},
+        capture_output=True,
+        text=True,
+    )
+    if change == "extra-archive":
+        assert result.returncode == 0, result.stderr
+        uploaded = {path.name for path in (tmp_path / "dist/test-pypi").iterdir()}
+        assert uploaded == {item["filename"] for item in artifacts}
+    else:
+        assert result.returncode != 0
+        expected_error = "manifest differs" if change == "changed-manifest" else "checksum mismatch"
+        assert expected_error in result.stderr

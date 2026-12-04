@@ -188,8 +188,8 @@ class GitHubRelease:
             "commit": manifest["commit"],
             "manifest_sha256": digest,
         }
-        if create and (not re.fullmatch(r"[0-9a-f]{64}", expected_sha256) or digest != expected_sha256):
-            raise portal.ReleaseError("Sealing requires the trusted original Actions build's manifest digest.")
+        if (create or expected_sha256) and digest != expected_sha256:
+            raise portal.ReleaseError("GitHub manifest differs from the expected Actions manifest digest.")
         if BUILD_SEAL in self.assets:
             try:
                 record = json.loads(self.download(BUILD_SEAL))
@@ -553,11 +553,7 @@ def resolve(version: str, mode: str = "prepare", source_ref: str = "", *, read_o
             raise portal.ReleaseError("Publish the reviewed GitHub draft before invoking Kitmaker.")
         if os.environ.get("GITHUB_EVENT_NAME") == "release" and os.environ.get("GITHUB_SHA") != commit:
             raise portal.ReleaseError("Release tag changed after the human publication event.")
-        if (
-            mode == "publish"
-            and not read_only
-            and (MANIFEST not in release.assets or PENDING in (release.info.get("body") or ""))
-        ):
+        if mode == "publish" and not read_only:
             release.mark_pending()
     check_environment("kitmaker")
     output = f"version={version}\ntag={tag}\ncommit={commit}\nmode={mode}\n"
@@ -1233,11 +1229,15 @@ def main(argv: list[str] | None = None) -> int:
             resolve(args.version, args.mode, args.source_ref, read_only=True)
             check_access()
             release = GitHubRelease(args.version, directory)
-            if MANIFEST in release.assets:
+            if bool(args.manifest_sha256) != (MANIFEST in release.assets):
+                raise portal.ReleaseError(
+                    "Prepared manifest appeared or disappeared after resolution; restart the run."
+                )
+            if args.manifest_sha256:
                 directory.mkdir(parents=True, exist_ok=True)
                 (directory / MANIFEST).write_bytes(release.download(MANIFEST))
                 manifest = read_manifest(directory, args.version, check_files=False)
-                release.check_build_seal(manifest)
+                release.check_build_seal(manifest, expected_sha256=args.manifest_sha256)
         elif args.operation == "reuse":
             reuse(args.version, directory)
         elif args.operation == "discover-projects":
