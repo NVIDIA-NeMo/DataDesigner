@@ -160,6 +160,15 @@ class RunConfig(ConfigBase):
             "restrictions; `secure` uses Data Designer's hardened sandbox with additional AST, filter, and output guards."
         ),
     )
+    keep_template_scalar_strings: bool = Field(
+        default=False,
+        description=(
+            "If True, templates (LLM and image prompts, expression columns, `skip.when` and schema transforms) see "
+            'text values such as "1.10", "true" or "null" as written instead of converting them to a number, '
+            "boolean or None first. Text holding a JSON object or array is still decoded for nested access. "
+            "When False, a warning is logged once per column whose text values are converted."
+        ),
+    )
 
     # Request admission
     request_admission: RequestAdmissionTuningConfig | None = Field(

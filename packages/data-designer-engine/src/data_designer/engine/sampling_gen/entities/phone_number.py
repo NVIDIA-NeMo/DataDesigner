@@ -4,26 +4,48 @@
 from __future__ import annotations
 
 import functools
+import os
 import random
+from collections import defaultdict
+from itertools import accumulate
 from pathlib import Path
+from threading import Lock
 
 from pydantic import BaseModel, Field, field_validator
 
 import data_designer.lazy_heavy_imports as lazy
 
+_zip_area_code_lock = Lock()
+
+
+def _reset_zip_area_code_lock_after_fork() -> None:
+    # The parent may have forked while another thread was loading the index.
+    global _zip_area_code_lock
+    _zip_area_code_lock = Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_zip_area_code_lock_after_fork)
+
 
 @functools.lru_cache(maxsize=1)
-def _load_zip_area_code_data() -> tuple[dict[str, tuple[str, ...]], dict[str, float]]:
-    """Load and cache the ZIP-to-area-code mapping from the parquet asset.
-
-    Returns:
-        A tuple of (area_code_map, population_map).
-    """
+def _load_zip_area_code_data() -> tuple[dict[str, tuple[str, ...]], dict[str, tuple[list[str], list[float]]]]:
+    """Load area codes and index population-weighted ZIP draws by prefix."""
     data = lazy.pd.read_parquet(Path(__file__).parent / "assets" / "zip_area_code_map.parquet")
     candidates = data["area_codes"] if "area_codes" in data else data["area_code"].map(lambda value: [value])
     area_code_map = dict(zip(data["zipcode"], (tuple(str(code) for code in values) for values in candidates)))
     population_map = dict(zip(data["zipcode"], data["count"]))
-    return area_code_map, population_map
+    zipcodes_by_prefix: defaultdict[str, list[str]] = defaultdict(list)
+    for zipcode in population_map:
+        # The empty prefix represents the nationwide draw. Preserve the asset's ZIP order for seeded draws.
+        for length in range(len(zipcode)):
+            zipcodes_by_prefix[zipcode[:length]].append(zipcode)
+
+    distributions = {
+        prefix: (zipcodes, list(accumulate(population_map[zipcode] for zipcode in zipcodes)))
+        for prefix, zipcodes in zipcodes_by_prefix.items()
+    }
+    return area_code_map, distributions
 
 
 def get_area_code(zip_prefix: str | None = None) -> str:
@@ -36,22 +58,19 @@ def get_area_code(zip_prefix: str | None = None) -> str:
     Returns:
         An area-code candidate for a matching ZIP.
     """
-    area_code_map, population_map = _load_zip_area_code_data()
-
-    if zip_prefix is None:
-        zipcodes, weights = zip(*population_map.items())
-        zipcode = random.choices(zipcodes, weights=weights, k=1)[0]
-        return random.choice(area_code_map[zipcode])
-    if len(zip_prefix) == 5:
-        try:
-            return random.choice(area_code_map[zip_prefix])
-        except KeyError:
+    # Concurrent misses of lru_cache can each build the full index.
+    with _zip_area_code_lock:
+        area_code_map, distributions = _load_zip_area_code_data()
+    if zip_prefix is not None and len(zip_prefix) == 5:
+        if zip_prefix not in area_code_map:
             raise ValueError(f"ZIP code {zip_prefix} not found.")
-    matching_zipcodes = [[z, c] for z, c in population_map.items() if z.startswith(zip_prefix)]
-    zipcodes, weights = zip(*matching_zipcodes)
-    if not zipcodes:
-        raise ValueError(f"No ZIP codes found with prefix {zip_prefix}.")
-    zipcode = random.choices(zipcodes, weights=weights, k=1)[0]
+        zipcode = zip_prefix
+    else:
+        distribution = distributions.get(zip_prefix or "")
+        if distribution is None:
+            raise ValueError(f"No ZIP codes found with prefix {zip_prefix}.")
+        zipcodes, cumulative_weights = distribution
+        zipcode = random.choices(zipcodes, cum_weights=cumulative_weights, k=1)[0]
     return random.choice(area_code_map[zipcode])
 
 

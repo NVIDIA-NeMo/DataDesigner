@@ -137,13 +137,7 @@ Signed-off-by: Your Name <you@example.com>
 
 Review the certification before signing off. When submitting a pull request, ensure that all of its commits contain the required sign-off.
 
-First-time contributors must also complete the DCO Assistant's PR-comment signature. When the bot asks you to sign, read the DCO and post this exact comment on your pull request:
-
-```text
-I have read the DCO document and I hereby sign the DCO.
-```
-
-Complete both steps: sign off every commit and, when prompted, sign through the bot. If the bot needs to check again after you have signed, post `recheck` on the pull request.
+The [DCO GitHub App](https://github.com/apps/dco) verifies that the `Signed-off-by` email matches the commit author's email. To rerun a stale check, submit a pull request review with `@dcoapp recheck` on its own line.
 
 ### Developer Certificate of Origin
 

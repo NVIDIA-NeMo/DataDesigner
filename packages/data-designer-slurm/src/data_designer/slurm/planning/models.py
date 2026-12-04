@@ -55,6 +55,16 @@ from data_designer.slurm.planning.model_providers import (
 )
 from data_designer.slurm.types import NetworkPort, PartitionSelection
 
+# RunConfig fields added after plans started being persisted, with the value an older plan that lacks the field
+# implies. Resolution leaves a field out while it has that value and validation fills it back in for comparison,
+# so plans keep the same bytes and digest across versions.
+LEGACY_RUN_CONFIG_DEFAULTS: dict[str, JsonValue] = {"keep_template_scalar_strings": False}
+
+
+def with_legacy_run_config_defaults(run_config: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Return ``run_config`` with omitted legacy fields filled in at the value they imply."""
+    return {**LEGACY_RUN_CONFIG_DEFAULTS, **run_config}
+
 
 class ResolvedImage(ContractValue):
     """Immutable SQSH path and the digest-bound inspection that approved it."""
@@ -227,8 +237,9 @@ class ResolvedInvocation(ContractValue):
     @field_validator("effective_run_config")
     @classmethod
     def validate_run_config_is_materialized(cls, value: dict[str, JsonValue]) -> dict[str, JsonValue]:
-        materialized = RunConfig.model_validate(value).model_dump(mode="json")
-        if value != materialized:
+        with_legacy_defaults = with_legacy_run_config_defaults(value)
+        materialized = RunConfig.model_validate(with_legacy_defaults).model_dump(mode="json")
+        if with_legacy_defaults != materialized:
             raise ValueError("effective_run_config must contain the fully materialized Data Designer RunConfig")
         return value
 

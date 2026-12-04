@@ -17,6 +17,7 @@ from data_designer.config.utils.constants import (
     LOCALES_WITH_MANAGED_DATASETS_STR,
     MAX_AGE,
     MIN_AGE,
+    NANOSECONDS_PER_SECOND,
 )
 
 
@@ -91,6 +92,8 @@ class DatetimeSamplerParams(ConfigBase):
 
     Samples datetime values uniformly between a start and end date with a specified granularity.
     The sampling unit determines the smallest possible time interval between consecutive samples.
+    Samples are floored to `unit`, so sampling starts at the first `unit` boundary at or after `start`;
+    construction fails if the range contains no such boundary.
 
     Attributes:
         start (required): Earliest possible datetime for the sampling range (inclusive). Must be a valid
@@ -118,10 +121,35 @@ class DatetimeSamplerParams(ConfigBase):
     @classmethod
     def _validate_param_is_datetime(cls, value: str) -> str:
         try:
-            lazy.pd.to_datetime(value)
+            timestamp = lazy.pd.to_datetime(value).as_unit("ns")
+        except lazy.pd.errors.OutOfBoundsDatetime:
+            raise ValueError(f"Datetime is outside the supported nanosecond range: {value}") from None
         except ValueError:
+            raise ValueError(f"Invalid datetime format: {value}") from None
+        if lazy.pd.isna(timestamp):
             raise ValueError(f"Invalid datetime format: {value}")
         return value
+
+    @property
+    def first_unit_boundary(self) -> lazy.np.datetime64:
+        """Return the first `unit` boundary at or after `start`."""
+        start_ns = lazy.pd.to_datetime(self.start).value
+        start = lazy.np.datetime64(start_ns // NANOSECONDS_PER_SECOND, "s")
+        boundary = start.astype(f"datetime64[{self.unit}]")
+        boundary_sec = int(boundary.astype("datetime64[s]").astype(lazy.np.int64))
+        if boundary_sec * NANOSECONDS_PER_SECOND < start_ns:
+            boundary += lazy.np.timedelta64(1, self.unit)
+        return boundary
+
+    @model_validator(mode="after")
+    def _validate_range_contains_unit_boundary(self) -> Self:
+        boundary_sec = int(self.first_unit_boundary.astype("datetime64[s]").astype(lazy.np.int64))
+        if boundary_sec * NANOSECONDS_PER_SECOND >= lazy.pd.to_datetime(self.end).value:
+            raise ValueError(
+                f"No '{self.unit}' boundary falls in the range from 'start' ({self.start}) to 'end' ({self.end}); "
+                "widen the range or use a smaller 'unit'"
+            )
+        return self
 
 
 class SubcategorySamplerParams(ConfigBase):

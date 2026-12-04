@@ -1,6 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from __future__ import annotations
+
+from unittest.mock import patch
+
 import pytest
 
 from data_designer.cli.forms.field import ValidationError
@@ -524,3 +528,103 @@ def test_validate_encoding_format_accepts_clear_keywords() -> None:
         is_valid, error = builder.validate_encoding_format(keyword)
         assert is_valid is True, f"Failed for keyword: {keyword}"
         assert error is None
+
+
+@pytest.mark.parametrize(
+    ("api", "generation_type", "expected_api"),
+    [
+        ("chat-completions", GenerationType.CHAT_COMPLETION, "chat-completions"),
+        ("responses", GenerationType.CHAT_COMPLETION, "responses"),
+        ("responses", GenerationType.EMBEDDING, "chat-completions"),
+    ],
+)
+def test_edit_model_api(api: str, generation_type: GenerationType, expected_api: str) -> None:
+    initial = ModelConfig(alias="test", model="gpt-test", provider="openai", api=api)
+    answers = [{"alias": "test", "model": "updated", "generation_type": generation_type}, {}]
+    with (
+        patch("data_designer.cli.forms.form.Form.prompt_all", side_effect=answers),
+        patch("data_designer.cli.forms.model_builder.confirm_action", return_value=False) as confirm,
+    ):
+        updated = ModelFormBuilder(available_providers=["openai"]).run(initial.model_dump())
+    confirm.assert_not_called()
+    assert updated is not None
+    assert updated.model == "updated"
+    assert updated.generation_type == generation_type
+    assert updated.api == expected_api
+
+
+def test_edit_model_preserves_inference_params_not_in_form() -> None:
+    initial = ModelConfig(
+        alias="test",
+        model="gpt-test",
+        provider="openai",
+        inference_parameters={"temperature": 0.5, "top_p": 1.0, "extra_body": {"reasoning_effort": "none"}},
+    )
+    answers = [
+        {"alias": "test", "model": "gpt-test", "generation_type": GenerationType.CHAT_COMPLETION},
+        {"temperature": 0.5, "top_p": 1.0, "timeout": 120},
+    ]
+    with patch("data_designer.cli.forms.form.Form.prompt_all", side_effect=answers):
+        updated = ModelFormBuilder(available_providers=["openai"]).run(
+            initial.model_dump(mode="json", exclude_none=True)
+        )
+    assert updated is not None
+    assert updated.inference_parameters.timeout == 120
+    assert updated.inference_parameters.extra_body == {"reasoning_effort": "none"}
+
+
+def test_edit_model_drops_chat_params_when_switching_to_embedding() -> None:
+    initial = ModelConfig(
+        alias="test",
+        model="gpt-test",
+        provider="openai",
+        inference_parameters={"extra_body": {"reasoning_effort": "none"}},
+    )
+    answers = [{"alias": "test", "model": "embed", "generation_type": GenerationType.EMBEDDING}, {}]
+    with patch("data_designer.cli.forms.form.Form.prompt_all", side_effect=answers):
+        updated = ModelFormBuilder(available_providers=["openai"]).run(
+            initial.model_dump(mode="json", exclude_none=True)
+        )
+    assert updated is not None
+    assert updated.generation_type == GenerationType.EMBEDDING
+    assert updated.inference_parameters.extra_body is None
+
+
+@pytest.mark.parametrize(
+    ("basic_answer", "providers"),
+    [
+        ({"alias": "test", "model": "gpt-other", "generation_type": GenerationType.CHAT_COMPLETION}, ["openai"]),
+        (
+            {
+                "alias": "test",
+                "model": "gpt-test",
+                "provider": "nvidia",
+                "generation_type": GenerationType.CHAT_COMPLETION,
+            },
+            ["openai", "nvidia"],
+        ),
+    ],
+    ids=["model-changed", "provider-changed"],
+)
+def test_edit_model_drops_hidden_inference_params_when_model_or_provider_changes(
+    basic_answer: dict, providers: list[str]
+) -> None:
+    initial = ModelConfig(
+        alias="test",
+        model="gpt-test",
+        provider="openai",
+        inference_parameters={"temperature": 0.5, "top_p": 1.0, "extra_body": {"reasoning_effort": "none"}},
+    )
+    answers = [basic_answer, {"temperature": 0.5, "top_p": 1.0, "timeout": 120}]
+    with (
+        patch("data_designer.cli.forms.form.Form.prompt_all", side_effect=answers),
+        patch("data_designer.cli.forms.model_builder.print_warning") as mock_warning,
+    ):
+        updated = ModelFormBuilder(available_providers=providers).run(
+            initial.model_dump(mode="json", exclude_none=True)
+        )
+    assert updated is not None
+    assert updated.inference_parameters.timeout == 120
+    assert updated.inference_parameters.extra_body is None
+    mock_warning.assert_called_once()
+    assert "extra_body" in mock_warning.call_args.args[0]

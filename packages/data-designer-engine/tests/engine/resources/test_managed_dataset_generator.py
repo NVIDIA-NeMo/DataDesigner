@@ -84,15 +84,15 @@ def test_generate_samples_scenarios(
 
 
 def test_generate_samples_different_locale(stub_reader: Mock) -> None:
-    stub_reader.get_dataset_uri.return_value = "/data/datasets/ja_JP.parquet"
-    generator = ManagedDatasetGenerator(stub_reader, locale="ja_JP")
+    stub_reader.get_dataset_uri.return_value = "/data/datasets/en_IN.parquet"
+    generator = ManagedDatasetGenerator(stub_reader, locale="en_IN")
 
     result = generator.generate_samples(size=1)
 
-    stub_reader.get_dataset_uri.assert_called_once_with("ja_JP")
+    stub_reader.get_dataset_uri.assert_called_once_with("en_IN")
     stub_reader.execute.assert_called_once()
     call_args = stub_reader.execute.call_args[0][0]
-    assert "'/data/datasets/ja_JP.parquet'" in call_args
+    assert "'/data/datasets/en_IN.parquet'" in call_args
 
     assert isinstance(result, lazy.pd.DataFrame)
 
@@ -122,14 +122,51 @@ def test_load_person_data_sampler_invalid_locale() -> None:
         load_person_data_sampler(mock_reader, locale="invalid_locale")
 
 
-@pytest.mark.parametrize("sex", [None, "Female", "Male"])
-def test_german_sex_labels_are_normalized_before_filtering(tmp_path: Path, sex: str | None) -> None:
+@pytest.mark.parametrize(
+    ("locale", "labels"),
+    [
+        ("de_DE", ["Weiblich", "Männlich"]),
+        ("es_SV", ["Femenino", "Masculino"]),
+        ("ja_JP", ["女", "男"]),
+        ("pt_BR", ["Feminino", "Masculino"]),
+        ("vi_VN", ["Nữ", "Nam"]),
+        ("en_IN", ["Female", "Male"]),
+        ("ja_JP", ["Female", "Male"]),
+    ],
+)
+@pytest.mark.parametrize(
+    ("sex", "expected"),
+    [(None, {("Female", 30), ("Male", 40)}), ("Female", {("Female", 30)}), ("Male", {("Male", 40)})],
+)
+@pytest.mark.parametrize("columns", [None, ["sex", "age"], ["age"]], ids=["all", "projected", "sex-omitted"])
+def test_managed_sex_labels_are_normalized_before_filtering(
+    tmp_path: Path,
+    locale: str,
+    labels: list[str],
+    sex: str | None,
+    expected: set[tuple[str, int]],
+    columns: list[str] | None,
+) -> None:
     dataset_dir = tmp_path / "datasets"
     dataset_dir.mkdir()
-    lazy.pd.DataFrame({"sex": ["Weiblich", "Männlich"], "age": [30, 40]}).to_parquet(dataset_dir / "de_DE.parquet")
-    generator = load_person_data_sampler(LocalPersonReader(tmp_path), "de_DE")
+    lazy.pd.DataFrame({"sex": labels, "age": [30, 40]}).to_parquet(dataset_dir / f"{locale}.parquet")
+    generator = load_person_data_sampler(LocalPersonReader(tmp_path), locale)
 
-    result = generator.generate_samples(size=2, evidence={"sex": sex} if sex else None)
+    result = generator.generate_samples(size=2, evidence={"sex": sex} if sex else None, columns=columns)
 
-    assert set(result["sex"]) == ({sex} if sex else {"Female", "Male"})
-    assert set(result["age"]) == ({30} if sex == "Female" else {40} if sex == "Male" else {30, 40})
+    assert list(result.columns) == (columns if columns is not None else ["sex", "age"])
+    if "sex" in result:
+        assert set(result[["sex", "age"]].itertuples(index=False, name=None)) == expected
+    else:
+        assert set(result["age"]) == {age for _, age in expected}
+
+
+def test_project_available_columns_and_filter_on_omitted_column(tmp_path: Path) -> None:
+    dataset_dir = tmp_path / "datasets"
+    dataset_dir.mkdir()
+    lazy.pd.DataFrame({"AGE": [30, 40], "İD": [1, 2], "persona": ["A", "B"]}).to_parquet(dataset_dir / "en_US.parquet")
+    generator = ManagedDatasetGenerator(LocalPersonReader(tmp_path), "en_US")
+
+    result = generator.generate_samples(size=2, evidence={"persona": "A"}, columns=["age", "İD", "middle_name"])
+
+    assert result.to_dict(orient="list") == {"AGE": [30], "İD": [1]}

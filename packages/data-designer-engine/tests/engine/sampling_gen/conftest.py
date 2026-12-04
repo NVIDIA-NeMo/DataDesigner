@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import random
 from collections import defaultdict
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from faker import Faker
@@ -15,6 +16,9 @@ from data_designer.engine.sampling_gen.data_sources.base import DataSource
 from data_designer.engine.sampling_gen.data_sources.sources import SamplerRegistry
 from data_designer.engine.sampling_gen.people_gen import PeopleGenFaker, PeopleGenFromDataset
 from data_designer.engine.sampling_gen.schema_builder import SchemaBuilder
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 def create_person_args():
@@ -166,14 +170,13 @@ def mock_person_generator_loader(locale: str = "en_US", with_synthetic_personas:
     """Mock the person generator loader function that is passed to the DatasetGenerator in SamplingGen."""
 
     class MockPersonGenerator:
-        def generate_samples(self, size: int = 1, **kwargs):
+        def generate_samples(self, size: int = 1, evidence: dict[str, Any] | None = None) -> pd.DataFrame:
             person_fields = list(create_person_args().keys())
             if locale == "en_US":  # we only have en_US mocks for synthetic personas
                 records = person_with_personas_mock_records
             if not with_synthetic_personas:
                 records = [{k: v for k, v in record.items() if k in person_fields} for record in records]
-            if "evidence" in kwargs:
-                evidence = kwargs["evidence"]
+            if evidence is not None:
                 for record in records:
                     for k, v in evidence.items():
                         assert k in record, f"Invalid Person argument: {k}."

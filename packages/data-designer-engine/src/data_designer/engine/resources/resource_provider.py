@@ -5,6 +5,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from pydantic import PrivateAttr
+
 from data_designer.config.base import ConfigBase
 from data_designer.config.dataset_metadata import DatasetMetadata
 from data_designer.config.mcp import MCPProviderT, ToolConfig
@@ -22,6 +24,7 @@ from data_designer.engine.models.clients.adapters.http_model_client import Clien
 from data_designer.engine.models.factory import create_model_registry
 from data_designer.engine.models.registry import ModelRegistry
 from data_designer.engine.observability import RequestAdmissionEventSink, SchedulerAdmissionEventSink
+from data_designer.engine.processing.utils import CoercedColumnWarnings
 from data_designer.engine.resources.person_reader import PersonReader
 from data_designer.engine.resources.seed_reader import SeedReader, SeedReaderRegistry
 from data_designer.engine.secret_resolver import SecretResolver
@@ -45,6 +48,12 @@ class ResourceProvider(ConfigBase):
     run_config: RunConfig = RunConfig()
     seed_reader: SeedReader | None = None
     scheduler_event_sink: SchedulerAdmissionEventSink | None = None
+    _template_coercion_warnings: CoercedColumnWarnings = PrivateAttr(default_factory=CoercedColumnWarnings)
+
+    @property
+    def template_coercion_warnings(self) -> CoercedColumnWarnings:
+        """Columns already reported as converted before template rendering in this run."""
+        return self._template_coercion_warnings
 
     def get_dataset_metadata(self) -> DatasetMetadata:
         """Get metadata about the dataset being generated.

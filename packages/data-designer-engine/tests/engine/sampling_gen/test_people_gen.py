@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from faker import Faker
@@ -17,6 +17,9 @@ from data_designer.engine.resources.person_reader import LocalPersonReader
 from data_designer.engine.sampling_gen.data_sources.sources import PersonSampler
 from data_designer.engine.sampling_gen.entities.person import load_person_data_sampler
 from data_designer.engine.sampling_gen.people_gen import PeopleGenFaker, PeopleGenFromDataset
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 NUM_PEOPLE = 100
 FAKER_LOCALE = "en_GB"
@@ -124,7 +127,16 @@ def test_managed_uk_germany_sampling(
     geography_field = "district"
     other_record = {**record, geography_field: "Elsewhere"}
     lazy.pd.DataFrame([record, other_record]).to_parquet(dataset_dir / f"{locale}.parquet")
-    engine = load_person_data_sampler(LocalPersonReader(tmp_path), locale)
+
+    class CheckingPersonReader(LocalPersonReader):
+        def execute(self, query: str, parameters: list[Any]) -> pd.DataFrame:
+            frame = super().execute(query, parameters)
+            if query.lstrip().lower().startswith("select "):
+                assert "internal_metadata" not in frame
+                assert ("persona" in frame) == with_synthetic_personas
+            return frame
+
+    engine = load_person_data_sampler(CheckingPersonReader(tmp_path), locale)
     generator = PeopleGenFromDataset(engine, locale)
 
     params = PersonSamplerParams(
