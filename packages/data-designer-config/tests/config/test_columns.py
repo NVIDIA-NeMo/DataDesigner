@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Literal
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from data_designer.config.base import SkipConfig
 from data_designer.config.column_configs import (
@@ -43,6 +44,7 @@ from data_designer.config.sampler_params import (
 from data_designer.config.utils.code_lang import CodeLang
 from data_designer.config.utils.errors import UserJinjaTemplateSyntaxError
 from data_designer.config.utils.trace_type import TraceType
+from data_designer.config.utils.type_helpers import DECIMAL_SCHEMA_KEY
 from data_designer.config.validator_params import CodeValidatorParams
 
 stub_prompt = "test_prompt {{some_column}}"
@@ -801,3 +803,57 @@ def test_expression_column_skip_value_incompatible_raises() -> None:
             dtype="int",
             skip=SkipConfig(when="{{ flag }}", value="not-a-number"),
         )
+
+
+def test_llm_structured_column_config_tags_decimal_fields() -> None:
+    """Decimal fields carry their decimal places in the serializable schema, on every pydantic version."""
+
+    class Item(BaseModel):
+        price: Decimal = Field(max_digits=3, decimal_places=2)
+
+    class Order(BaseModel):
+        total: Decimal = Field(decimal_places=1)
+        tip: Decimal | None = None
+        item: Item
+
+    config = LLMStructuredColumnConfig(
+        name="order", prompt=stub_prompt, output_format=Order, model_alias=stub_model_alias
+    )
+
+    properties = config.output_format["properties"]
+    plain = {"max_digits": None, "allow_inf_nan": False}
+    assert properties["total"][DECIMAL_SCHEMA_KEY] == {"decimal_places": 1, **plain}
+    assert properties["tip"]["anyOf"][0][DECIMAL_SCHEMA_KEY] == {"decimal_places": None, **plain}
+    assert config.output_format["$defs"]["Item"]["properties"]["price"][DECIMAL_SCHEMA_KEY] == {
+        "decimal_places": 2,
+        "max_digits": 3,
+        "allow_inf_nan": False,
+    }
+    # Strings are checked by the engine's bounded parser, so no regex is left in the schema.
+    assert "pattern" not in properties["total"]["anyOf"][1]
+
+
+@pytest.mark.parametrize("places", [-1, 29, 1_000_000, 1.5, True])
+def test_llm_structured_column_config_rejects_unsupported_decimal_places(places: object) -> None:
+    output_format = {
+        "type": "object",
+        "properties": {
+            "x": {"anyOf": [{"type": "number"}, {"type": "string"}], DECIMAL_SCHEMA_KEY: {"decimal_places": places}}
+        },
+    }
+
+    with pytest.raises(ValueError, match="decimal_places for the Decimal field at #/properties/x"):
+        LLMStructuredColumnConfig(
+            name="x", prompt=stub_prompt, output_format=output_format, model_alias=stub_model_alias
+        )
+
+
+def test_llm_structured_column_config_leaves_decimal_tags_in_literals_alone() -> None:
+    """A tag inside `const` is literal data the user wants back, not a Decimal declaration."""
+    output_format = {"const": {DECIMAL_SCHEMA_KEY: {"decimal_places": "two"}}}
+
+    config = LLMStructuredColumnConfig(
+        name="x", prompt=stub_prompt, output_format=output_format, model_alias=stub_model_alias
+    )
+
+    assert config.output_format == output_format
