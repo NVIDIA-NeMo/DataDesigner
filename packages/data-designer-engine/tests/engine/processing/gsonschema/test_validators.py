@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from pathlib import Path
 from typing import Annotated
 
 import pytest
@@ -562,7 +563,7 @@ def test_normalize_decimal_fields_picks_the_matching_list_type() -> None:
     assert charges == {"items": [{"price": 1.26}]}
 
 
-def test_nested_decimals_write_to_one_parquet_batch(tmp_path) -> None:
+def test_nested_decimals_write_to_one_parquet_batch(tmp_path: Path) -> None:
     """A batch mixing string and numeric nested Decimal values ends up with one column type, so Parquet can write it."""
     schema = model_json_schema(_Order)
     records = [
@@ -682,7 +683,7 @@ def test_constraints_check_the_value_before_rounding(all_of_first: bool) -> None
     assert validate({"price": 1.265}, schema) == {"price": 1.27}
 
 
-def test_normalize_decimal_map_values_and_tuples(tmp_path) -> None:
+def test_normalize_decimal_map_values_and_tuples(tmp_path: Path) -> None:
     """Decimal dict values (`additionalProperties`) and fixed tuples (`prefixItems`) are rounded too."""
 
     class Row(BaseModel):
@@ -902,7 +903,7 @@ def test_string_that_fits_the_str_branch_stays_a_string(pruning: bool) -> None:
     assert validate({"name": "pen", "price": "0012"}, model_json_schema(_LineItem), pruning=pruning)["price"] == 12.0
 
 
-def test_decimals_under_unevaluated_properties_write_to_one_parquet_batch(tmp_path) -> None:
+def test_decimals_under_unevaluated_properties_write_to_one_parquet_batch(tmp_path: Path) -> None:
     """Values validated by `unevaluatedProperties` are normalized; only the evaluated-key probes record nothing."""
     price = model_json_schema(_LineItem)["properties"]["price"]
     schema = {
