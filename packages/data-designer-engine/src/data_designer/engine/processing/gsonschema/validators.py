@@ -257,6 +257,7 @@ def extend_jsonschema_validator_with_pruning(validator):
 
 
 _NOT_DECIMAL = object()
+_LEGACY_DECIMAL_PREFIX = r"^(?!^[-+.]*$)[+-]?0*"
 # Linear-time syntax check for Decimal strings: sign, digits with an optional point, optional exponent.
 _DECIMAL_STRING = re.compile(r"([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE][+-]?[0-9]+)?")
 _NON_FINITE = re.compile(r"[+-]?(?:inf(?:inity)?|s?nan[0-9]*)", re.IGNORECASE)
@@ -270,11 +271,37 @@ def _legacy_decimal_places(schema: dict) -> int | None | object:
     ):
         return _NOT_DECIMAL
     for item in any_of:
-        if isinstance(item, dict) and item.get("type") == "string" and "pattern" in item:
-            # The decimal places follow the decimal point; with max_digits the pattern starts with the integer places.
-            match = re.search(r"\\\.\??\\d\{0,(\d+)\}", item["pattern"])
-            return int(match.group(1)) if match else None
+        if isinstance(item, dict) and item.get("type") == "string":
+            pattern = item.get("pattern")
+            if isinstance(pattern, str) and pattern.startswith(_LEGACY_DECIMAL_PREFIX):
+                places = _match_legacy_decimal_suffix(pattern[len(_LEGACY_DECIMAL_PREFIX) :])
+                if places is not _NOT_DECIMAL:
+                    return places
     return _NOT_DECIMAL
+
+
+def _match_legacy_decimal_suffix(suffix: str) -> int | None | object:
+    """Match the four regex templates emitted by Pydantic 2.12 and 2.13."""
+    if suffix == r"\d*\.?\d*$":
+        return None
+
+    # Only the upper bounds vary between instances of each template.
+    try:
+        bounds = [int(bound) for bound in re.findall(r"\{[01],([0-9]+)\}", suffix)]
+    except ValueError:
+        return _NOT_DECIMAL
+
+    match bounds:
+        case [places]:
+            expected = rf"\d*\.?\d{{0,{places}}}0*$"
+        case [digits, width] if width == digits + 1:
+            expected = rf"(?:\d{{0,{digits}}}|(?=[\d.]{{1,{width}}}0*$)\d*\.\d*0*$)"
+            return None if suffix == expected else _NOT_DECIMAL
+        case [whole, width, _, places] if width >= 1 and whole == max(0, width - 1 - places):
+            expected = rf"(?:\d{{0,{whole}}}|(?=[\d.]{{1,{width}}}0*$)\d{{0,{whole}}}\.\d{{0,{places}}}0*$)"
+        case _:
+            return _NOT_DECIMAL
+    return places if suffix == expected else _NOT_DECIMAL
 
 
 def _decimal_tag(schema: Any) -> dict[str, Any] | object:
