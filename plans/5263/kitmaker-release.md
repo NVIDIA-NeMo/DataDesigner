@@ -70,9 +70,12 @@ Maintain/Admin role. Reruns also check the rerunning user's role. Source builds
 and installation tests receive read-only permissions. Publication, retries and
 recovery use trusted main code and the environment secret.
 
-Kitmaker validates the exact public URLs, then publishes config, engine, base,
-and Slurm in that order. Stable Slurm validation requires the matching base
-version to exist. Verify every filename and checksum on PyPI.org and NVIDIA's
+Kitmaker first runs static checks on the artifacts at the public URLs for all
+four packages. Once those dry runs pass, the workflow publishes config, engine,
+base, and Slurm in order, waiting for each publication to finish. Kitmaker
+resolves public dependencies during stable publication, so the matching base
+version must be available when Slurm is published.
+Verify every filename and checksum on PyPI.org and NVIDIA's
 index, then clean-install `data-designer[slurm]`. Only then remove the pending
 notice, add a verification marker, clear GitHub prerelease status for stable package
 versions, promote eligible releases to Latest, and dispatch follow-up automation.
