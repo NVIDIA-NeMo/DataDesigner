@@ -17,10 +17,47 @@ on:
 
 permissions: {}
 
+env:
+  ZIP_FILE_NAME: data_designer_tutorial.zip
+  TUTORIAL_ASSET_FILTER: '.[] | select(.name == $name and .state == "uploaded") | .id'
+
 jobs:
-  build-notebooks:
+  check-release:
     if: >-
       github.event_name != 'release' || !contains(github.event.release.body, '<!-- data-designer-publisher: kitmaker -->')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      release_id: ${{ steps.check.outputs.release_id }}
+      has_tutorials: ${{ steps.check.outputs.has_tutorials }}
+    steps:
+      - name: Check for a published tutorial ZIP
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+        run: |
+          tags=()
+          if [[ -n "$INPUT_RELEASE_TAG" ]]; then tags+=("$INPUT_RELEASE_TAG"); fi
+          release=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName,databaseId -- "${tags[@]}")
+          tag=$(jq -er '.tagName' <<< "$release")
+          release_id=$(jq -er '.databaseId' <<< "$release")
+          asset_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" |
+            jq -r --arg name "$ZIP_FILE_NAME" "$TUTORIAL_ASSET_FILTER")
+
+          has_tutorials=false
+          if [[ -n "$asset_id" ]]; then
+            has_tutorials=true
+            echo "Release $tag already has $ZIP_FILE_NAME. Skipping the notebook build and upload."
+          fi
+          printf 'tag=%s\nrelease_id=%s\nhas_tutorials=%s\n' "$tag" "$release_id" "$has_tutorials" >> "$GITHUB_OUTPUT"
+
+  build-notebooks:
+    needs: check-release
+    if: needs.check-release.outputs.has_tutorials == 'false'
     uses: ./.github/workflows/build-notebooks.yml
     with:
       checkout_ref: ${{ inputs.source_sha || (inputs.release_tag && format('refs/tags/{0}', inputs.release_tag)) || github.ref }}
@@ -29,7 +66,7 @@ jobs:
       contents: write
     secrets: inherit
   zip-and-upload:
-    needs: build-notebooks
+    needs: [check-release, build-notebooks]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -45,7 +82,6 @@ jobs:
         id: env_setup
         run: |
           echo "SOURCE_FOLDER_PATH=data_designer_tutorial" >> $GITHUB_ENV
-          echo "ZIP_FILE_NAME=data_designer_tutorial.zip" >> $GITHUB_ENV
 
       - name: Check if source folder exists
         run: |
@@ -59,36 +95,24 @@ jobs:
           zip -r ${{ env.ZIP_FILE_NAME }} ${{ env.SOURCE_FOLDER_PATH }}
           echo "Successfully created ${{ env.ZIP_FILE_NAME }}"
 
-      - name: Find the latest existing release tag
-        id: get_release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
-        run: |
-          if [ -n "$INPUT_RELEASE_TAG" ]; then
-            LATEST_TAG="$INPUT_RELEASE_TAG"
-          else
-            echo "::notice::Running manually via workflow_dispatch. Fetching latest release tag..."
-
-            gh auth status || echo "GitHub CLI is not authenticated, relying on GITHUB_TOKEN."
-
-            # We use tr -d '\n' to remove the trailing newline for a clean tag string
-            LATEST_TAG=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName 2>/dev/null)
-
-            if [ -z "$LATEST_TAG" ]; then
-              echo "::error::Could not find the latest published release tag. Ensure a release exists."
-              exit 1
-            fi
-          fi
-
-          echo "Latest release tag found: $LATEST_TAG"
-          echo "tag=$LATEST_TAG" >> $GITHUB_OUTPUT
-
       - name: Upload zip file as release asset
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.get_release.outputs.tag }}
-        run: gh release upload "$RELEASE_TAG" "$ZIP_FILE_NAME" --repo "$GITHUB_REPOSITORY"
+          RELEASE_TAG: ${{ needs.check-release.outputs.tag }}
+          RELEASE_ID: ${{ needs.check-release.outputs.release_id }}
+        run: |
+          if gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" "$ZIP_FILE_NAME"; then
+            exit 0
+          else
+            upload_status=$?
+          fi
+
+          # Another run may have attached the ZIP, or the upload response may have been lost.
+          asset_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100" |
+            jq -r --arg name "$ZIP_FILE_NAME" "$TUTORIAL_ASSET_FILTER")
+          if [[ -z "$asset_id" ]]; then exit "$upload_status"; fi
+          echo "Confirmed $ZIP_FILE_NAME is attached to release $RELEASE_TAG."
 
       - name: Cleanup
         if: always()
