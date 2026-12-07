@@ -858,6 +858,32 @@ def test_union_prefers_the_branch_that_keeps_every_field() -> None:
     assert result == {"item": {"price": 1.26, "currency": "USD"}}
 
 
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.parametrize("keyword", ["anyOf", "oneOf"])
+def test_bounded_decimal_union_preserves_matching_text(keyword: str, pruning: bool) -> None:
+    class Charge(BaseModel):
+        amount: Decimal = Field(le=10, decimal_places=2)
+
+    class Note(BaseModel):
+        amount: str
+
+    class Row(BaseModel):
+        entry: Charge | Note
+
+    schema = model_json_schema(Row)
+    if keyword == "oneOf":
+        entry = schema["properties"]["entry"]
+        entry["oneOf"] = entry.pop("anyOf")
+
+    for text in ("12.25", "19.50", "1e400"):
+        row = {"entry": {"amount": text}}
+        assert validate(row, schema, pruning=pruning) == row
+    assert validate({"entry": {"amount": 9.125}}, schema, pruning=pruning) == {"entry": {"amount": 9.13}}
+    if keyword == "oneOf":
+        with pytest.raises(JSONSchemaValidationError, match="more than one"):
+            validate({"entry": {"amount": "9.12"}}, schema, pruning=pruning)
+
+
 def test_one_of_without_pruning_keeps_exactly_one_match() -> None:
     """Without pruning, a Decimal field anywhere in the schema doesn't switch oneOf to the discriminator shortcut."""
     price = model_json_schema(_LineItem)["properties"]["price"]

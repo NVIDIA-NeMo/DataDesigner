@@ -7,7 +7,7 @@ import functools
 import logging
 import math
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from contextvars import ContextVar
 from copy import deepcopy
 from decimal import ROUND_HALF_UP, Context, Decimal, DecimalException
@@ -28,8 +28,8 @@ def _get_default_validator() -> type:
 
 logger = logging.getLogger(__name__)
 
-# Each union candidate collects its own conversions. Only selected fields are converted after pruning.
-_DecimalConversions = list[tuple[tuple[Any, ...], Callable[[Any], float]]]
+# Each union candidate records its normalized values. Only the selected candidate's values are written.
+_DecimalConversions = list[tuple[tuple[Any, ...], float]]
 _pending_decimals: ContextVar[_DecimalConversions | None] = ContextVar("_pending_decimals", default=None)
 
 
@@ -126,6 +126,7 @@ def _validate_alternatives(
     keyword: Literal["anyOf", "oneOf"],
     *,
     pruning: bool = True,
+    strict_type: type | None = None,
 ) -> Iterator[Any]:
     """Keep conversions from the same candidate that wins ordinary validation and pruning."""
     errors = []
@@ -160,11 +161,19 @@ def _validate_alternatives(
 
     selected, records = matches[0]
     if pruning and keyword == "oneOf":
-        # Keep the base validator's strict exclusivity check on the pruned result.
-        strict_validator = validator.evolve(
-            schema={"$schema": _get_default_validator().META_SCHEMA["$id"], "oneOf": alternatives}
+        # Recheck the pruned result without pruning or recording a second set of conversions.
+        strict = (strict_type or _get_default_validator())(
+            {"oneOf": alternatives},
+            _resolver=validator._resolver,
+            resolver=validator._ref_resolver,
+            format_checker=validator.format_checker,
+            registry=validator._registry,
         )
-        final_errors = list(strict_validator.iter_errors(selected))
+        token = _pending_decimals.set(None)
+        try:
+            final_errors = list(strict.iter_errors(selected))
+        finally:
+            _pending_decimals.reset(token)
         if final_errors:
             yield from final_errors
             return
@@ -185,7 +194,12 @@ def _validate_any_of_with_pruning(
 
 
 def _validate_one_of_with_discriminator(
-    validator: Any, one_of: list[JSONSchemaT], instance: DataObjectT, schema: JSONSchemaT
+    validator: Any,
+    one_of: list[JSONSchemaT],
+    instance: DataObjectT,
+    schema: JSONSchemaT,
+    *,
+    strict_type: type | None = None,
 ) -> Iterator[Any]:
     """Validate a oneOf using the discriminator to select the correct variant.
 
@@ -198,13 +212,13 @@ def _validate_one_of_with_discriminator(
     """
     discriminator = schema.get("discriminator")
     if not discriminator or not isinstance(discriminator, dict) or not isinstance(instance, dict):
-        yield from _validate_alternatives(validator, one_of, instance, "oneOf")
+        yield from _validate_alternatives(validator, one_of, instance, "oneOf", strict_type=strict_type)
         return
 
     prop_name = discriminator.get("propertyName")
     mapping = discriminator.get("mapping", {})
     if not prop_name or prop_name not in instance or not mapping:
-        yield from _validate_alternatives(validator, one_of, instance, "oneOf")
+        yield from _validate_alternatives(validator, one_of, instance, "oneOf", strict_type=strict_type)
         return
 
     matched_ref = mapping.get(str(instance[prop_name]))
@@ -380,7 +394,7 @@ class _ChildPaths:
             _pending_decimals.reset(token)
         if not failures:
             prefix = () if path is None else (path,)
-            self.pending.extend((prefix + child, convert) for child, convert in children)
+            self.pending.extend((prefix + child, number) for child, number in children)
         yield from failures
 
 
@@ -484,7 +498,12 @@ def _any_of_with_decimals(alternatives: Any) -> Any:
         if errors:
             yield from errors
             return
-        _keep_decimals([((), functools.partial(_decimal_number, validator, schema, tag))])
+        try:
+            number = _decimal_number(validator, schema, tag, instance)
+        except (DecimalException, ValueError, OverflowError) as exc:
+            yield lazy.jsonschema.ValidationError(f"Invalid Decimal: {exc}", cause=exc)
+            return
+        _keep_decimals([((), number)])
 
     return keyword
 
@@ -505,7 +524,11 @@ def _extend_with_decimals(validator: type, pruning: bool) -> type:
         {
             "anyOf": _any_of_with_decimals(alternatives),
             # With pruning, a discriminator picks the oneOf branch; without it, oneOf keeps its exactly-one rule.
-            "oneOf": _validate_one_of_with_discriminator if pruning else _one_of(alternatives),
+            "oneOf": functools.partial(
+                _validate_one_of_with_discriminator, strict_type=_extend_with_decimals(_get_default_validator(), False)
+            )
+            if pruning
+            else _one_of(alternatives),
             **{
                 name: _with_child_paths(name, keywords[name])
                 for name in (
@@ -528,22 +551,19 @@ def _extend_with_decimals(validator: type, pruning: bool) -> type:
 
 def _apply_decimals(obj: Any, records: _DecimalConversions) -> Any:
     """Apply conversions after every constraint has seen the original data."""
-    for path, convert in dict(records).items():
+    for path, number in records:
+        if not path:
+            obj = number
+            continue
         parent = obj
         try:
             for key in path[:-1]:
                 parent = parent[key]
-            value = parent[path[-1]] if path else obj
+            if isinstance(parent, dict) and path[-1] not in parent:
+                continue
+            parent[path[-1]] = number
         except (KeyError, IndexError, TypeError):
             continue  # A selected pruning branch removed this field.
-        try:
-            number = convert(value)
-        except (DecimalException, ValueError, OverflowError) as exc:
-            raise JSONSchemaValidationError(f"Invalid Decimal at {list(path)}: {exc}", path=path) from exc
-        if path:
-            parent[path[-1]] = number
-        else:
-            obj = number
     return obj
 
 
@@ -625,8 +645,4 @@ def validate(
     finally:
         _pending_decimals.reset(token)
 
-    # Decimals are rounded only after every constraint has checked the original values, and only for the branches
-    # validation selected. Paths that pruning removed are skipped.
-    final_object = _apply_decimals(final_object, pending)
-
-    return final_object
+    return _apply_decimals(final_object, pending)
