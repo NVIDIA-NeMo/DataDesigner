@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from decimal import ROUND_HALF_UP, Context, Decimal, DecimalException
 from fractions import Fraction
-from typing import Any, Literal, overload
+from typing import Any, Literal, TypeGuard, overload
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.utils.type_helpers import DECIMAL_SCHEMA_KEY, MAX_DECIMAL_PLACES, iter_subschemas
@@ -91,9 +91,32 @@ def _keep_decimals(records: _DecimalConversions) -> None:
         pending.extend(records)
 
 
-def _converts_string(instance: Any, records: _DecimalConversions) -> bool:
+def _converts_string(instance: Any, records: _DecimalConversions) -> TypeGuard[str]:
     """Whether a branch would turn this string into a number: a Decimal field accepted the string itself."""
     return isinstance(instance, str) and any(not path for path, _ in records)
+
+
+def _no_retrieval(uri: str) -> Any:
+    raise lazy.referencing_exceptions.NoSuchResource(ref=uri)
+
+
+def _matches_string_alternative(validator: Any, instance: str, alternatives: list[JSONSchemaT]) -> bool:
+    """Prefer a string-preserving match only if it can be decided from resources already in scope."""
+    if not alternatives:
+        return False
+    # Keep the current resource and dynamic scope, changing only how missing resources are retrieved.
+    evolve = lazy.attrs.evolve
+    resolver = validator._resolver
+    registry = evolve(resolver._registry, retrieve=_no_retrieval)
+    local = evolve(validator, resolver=None, registry=registry, _resolver=evolve(resolver, registry=registry))
+    for index, subschema in enumerate(alternatives):
+        try:
+            errors, records = _descend_isolated(local, instance, subschema, index)
+        except lazy.referencing_exceptions.Unresolvable:
+            continue
+        if not errors and not _converts_string(instance, records):
+            return True
+    return False
 
 
 def _validate_alternatives(
@@ -114,10 +137,14 @@ def _validate_alternatives(
         if candidate_errors:
             errors.extend(candidate_errors)
         elif not pruning or candidate == instance:
-            unchanged.append((candidate, records))
-            if keyword == "anyOf" and not _converts_string(instance, records):
+            if keyword == "anyOf":
+                if _converts_string(instance, records) and _matches_string_alternative(
+                    validator, instance, alternatives[index + 1 :]
+                ):
+                    return
                 _keep_decimals(records)
                 return
+            unchanged.append((candidate, records))
         else:
             pruned.append((candidate, records))
 
@@ -284,7 +311,7 @@ def _decimal_tag(schema: Any) -> dict[str, Any] | object:
         tag = schema[DECIMAL_SCHEMA_KEY]
         return tag if isinstance(tag, dict) else {}
     places = _legacy_decimal_places(schema)
-    return _NOT_DECIMAL if places is _NOT_DECIMAL else {"decimal_places": places, "legacy": True}
+    return _NOT_DECIMAL if places is _NOT_DECIMAL else {"decimal_places": places}
 
 
 def _supported_places(places: Any) -> int | None:

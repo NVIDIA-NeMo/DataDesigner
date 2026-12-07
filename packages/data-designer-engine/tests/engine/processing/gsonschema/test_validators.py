@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 from typing import Annotated
+from urllib.request import Request
 
 import pytest
 from pydantic import BaseModel, Field
@@ -784,6 +786,54 @@ def test_decimal_branch_that_already_matches_stops_the_any_of() -> None:
 
     assert validate({"price": 1.257}, schema) == {"price": 1.26}
     assert validate({"price": 1.257}, schema, pruning=True) == {"price": 1.26}
+
+
+@pytest.fixture
+def fetched_refs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    requests: list[str] = []
+
+    def fetch(request: Request) -> BytesIO:
+        requests.append(request.full_url)
+        return BytesIO(b'{"type":"string"}')
+
+    monkeypatch.setattr("urllib.request.urlopen", fetch)
+    return requests
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.parametrize("include_local_text", [False, True])
+def test_optional_decimal_branch_search_never_fetches_remote_refs(
+    pruning: bool, include_local_text: bool, fetched_refs: list[str]
+) -> None:
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    branches = [price, {"$ref": "#/$defs/External"}, {"$ref": "#/$defs/Missing"}]
+    if include_local_text:
+        branches.append({"$ref": "#/$defs/Identifier"})
+    schema = {
+        "properties": {
+            "value": {
+                "$id": "https://example.invalid/field",
+                "$defs": {"External": {"allOf": [{"$ref": "remote"}]}, "Identifier": {"pattern": "^00"}},
+                "anyOf": branches,
+            }
+        }
+    }
+
+    result = validate({"value": "0012"}, schema, pruning=pruning)
+
+    assert fetched_refs == []
+    assert result == {"value": "0012" if include_local_text else 12.0}
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.filterwarnings("ignore:Automatically retrieving remote references:DeprecationWarning")
+def test_required_decimal_union_branch_uses_normal_resolution(pruning: bool, fetched_refs: list[str]) -> None:
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    remote = "https://example.invalid/identifier"
+    schema = {"items": {"anyOf": [price, {"$ref": remote}]}}
+
+    assert validate(["0012", "SKU"], schema, pruning=pruning) == [12.0, "SKU"]
+    assert fetched_refs == [remote]
 
 
 class _Short(BaseModel):

@@ -170,15 +170,19 @@ def iter_subschemas(schema: Any) -> Iterator[tuple[str, Any]]:
                 yield (key if index is None else f"{key}/{index}"), child
 
 
-def check_decimal_places(schema: Any, path: str = "#") -> None:
-    """Raise a ValueError if a tagged Decimal field in a JSON schema asks for an unsupported precision.
-
-    Only schema nodes are checked, so a tag inside literal data such as `const` or `enum` is left alone.
-    """
+def check_decimal_tags(schema: Any, path: str = "#") -> None:
+    """Check Decimal constraints on schema nodes, excluding literal data such as const and enum."""
     if not isinstance(schema, dict):
         return
-    tag = schema.get(DECIMAL_SCHEMA_KEY)
-    if isinstance(tag, dict):
+    if DECIMAL_SCHEMA_KEY in schema:
+        tag = schema[DECIMAL_SCHEMA_KEY]
+        if not isinstance(tag, dict):
+            raise ValueError(f"{DECIMAL_SCHEMA_KEY} at {path} must be an object.")
+        digits = tag.get("max_digits")
+        if digits is not None and (not isinstance(digits, int) or isinstance(digits, bool) or digits < 0):
+            raise ValueError(f"max_digits for the Decimal field at {path} must be a nonnegative integer or null.")
+        if "allow_inf_nan" in tag and not isinstance(tag["allow_inf_nan"], bool):
+            raise ValueError(f"allow_inf_nan for the Decimal field at {path} must be a boolean.")
         places = tag.get("decimal_places")
         if places is not None and (
             isinstance(places, bool) or not isinstance(places, int) or not 0 <= places <= MAX_DECIMAL_PLACES
@@ -188,7 +192,7 @@ def check_decimal_places(schema: Any, path: str = "#") -> None:
                 f"got {places!r}."
             )
     for pointer, child in iter_subschemas(schema):
-        check_decimal_places(child, f"{path}/{pointer}")
+        check_decimal_tags(child, f"{path}/{pointer}")
 
 
 def model_json_schema(model: type[BaseModel]) -> dict[str, Any]:

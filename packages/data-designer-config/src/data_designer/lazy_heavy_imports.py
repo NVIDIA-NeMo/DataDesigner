@@ -39,6 +39,8 @@ _LAZY_IMPORTS = {
     "nx": "networkx",
     "scipy": "scipy",
     "jsonschema": "jsonschema",
+    "attrs": "attrs",
+    "referencing_exceptions": "referencing.exceptions",
     "PIL": "PIL",
     "Image": "PIL.Image",
     "tiktoken": "tiktoken",

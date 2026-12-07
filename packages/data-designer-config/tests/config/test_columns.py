@@ -848,6 +848,36 @@ def test_llm_structured_column_config_rejects_unsupported_decimal_places(places:
         )
 
 
+@pytest.mark.parametrize(
+    ("tag", "field"),
+    [
+        (None, DECIMAL_SCHEMA_KEY),
+        ([], DECIMAL_SCHEMA_KEY),
+        ("decimal", DECIMAL_SCHEMA_KEY),
+        ({"max_digits": -1}, "max_digits"),
+        ({"max_digits": True}, "max_digits"),
+        ({"max_digits": 2.5}, "max_digits"),
+        ({"max_digits": "3"}, "max_digits"),
+        ({"allow_inf_nan": "false"}, "allow_inf_nan"),
+        ({"allow_inf_nan": 0}, "allow_inf_nan"),
+        ({"allow_inf_nan": None}, "allow_inf_nan"),
+    ],
+)
+def test_llm_structured_column_config_rejects_malformed_decimal_tags(tag: object, field: str) -> None:
+    schema = {"properties": {"lines": {"items": {DECIMAL_SCHEMA_KEY: tag}}}}
+    with pytest.raises(ValueError, match=rf"{field} .*#/properties/lines/items"):
+        LLMStructuredColumnConfig(name="x", prompt=stub_prompt, output_format=schema, model_alias=stub_model_alias)
+
+
+@pytest.mark.parametrize(
+    "tag", [{}, {"max_digits": 0}, {"max_digits": None, "decimal_places": None, "allow_inf_nan": False}]
+)
+def test_llm_structured_column_config_accepts_decimal_tag_defaults(tag: dict) -> None:
+    schema = {"anyOf": [{"type": "number"}, {"type": "string"}], DECIMAL_SCHEMA_KEY: tag}
+    config = LLMStructuredColumnConfig(name="x", prompt=stub_prompt, output_format=schema, model_alias=stub_model_alias)
+    assert config.output_format == schema
+
+
 def test_llm_structured_column_config_leaves_decimal_tags_in_literals_alone() -> None:
     """A tag inside `const` is literal data the user wants back, not a Decimal declaration."""
     output_format = {"const": {DECIMAL_SCHEMA_KEY: {"decimal_places": "two"}}}
