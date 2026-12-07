@@ -1,0 +1,95 @@
+{
+  "seed": {
+    "row_id": "ties_keep_last-02",
+    "family": "ties_keep_last",
+    "defect": "select the newest date, but on tied dates keep the last record",
+    "style": "mapping-based loop"
+  },
+  "qualification": {
+    "status": "qualified",
+    "public_result": "PUBLIC_MISMATCH: expected [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'pending'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}], got [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'shipped'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}]"
+  },
+  "files": {
+    "orders.csv": "order_id,updated_at,status\nZ02,2026-10-03,pending\nA02,2026-10-02,packed\nZ02,2026-10-03,shipped\n",
+    "clean.py": "def dedupe(rows):\n    selected = {}\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in selected:\n            selected[order_id] = row\n        elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:\n            selected[order_id] = row\n    return list(selected.values())\n",
+    "public_test.py": "import csv\nfrom copy import deepcopy\nfrom pathlib import Path\n\nfrom clean import dedupe\n\nwith Path(__file__).with_name(\"orders.csv\").open() as data:\n    rows = list(csv.DictReader(data))\nexpected = deepcopy([rows[0], rows[1]])\nactual = dedupe(rows)\nif actual != expected:\n    print(f\"PUBLIC_MISMATCH: expected {expected!r}, got {actual!r}\")\n    raise SystemExit(1)\nprint('public example passed')\n"
+  },
+  "repair": {
+    "model": "Nemotron 3.5 Lightning",
+    "tool_calls": [
+      {
+        "tool": "read",
+        "arguments": {
+          "path": "/workspace/clean.py"
+        },
+        "output": "def dedupe(rows):\n    selected = {}\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in selected:\n            selected[order_id] = row\n        elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:\n            selected[order_id] = row\n    return list(selected.values())\n"
+      },
+      {
+        "tool": "read",
+        "arguments": {
+          "path": "/workspace/public_test.py"
+        },
+        "output": "import csv\nfrom copy import deepcopy\nfrom pathlib import Path\n\nfrom clean import dedupe\n\nwith Path(__file__).with_name(\"orders.csv\").open() as data:\n    rows = list(csv.DictReader(data))\nexpected = deepcopy([rows[0], rows[1]])\nactual = dedupe(rows)\nif actual != expected:\n    print(f\"PUBLIC_MISMATCH: expected {expected!r}, got {actual!r}\")\n    raise SystemExit(1)\nprint('public example passed')\n"
+      },
+      {
+        "tool": "bash",
+        "arguments": {
+          "command": "head -20 /workspace/orders.csv"
+        },
+        "output": "order_id,updated_at,status\nZ02,2026-10-03,pending\nA02,2026-10-02,packed\nZ02,2026-10-03,shipped\n"
+      },
+      {
+        "tool": "bash",
+        "arguments": {
+          "command": "python public_test.py"
+        },
+        "output": "PUBLIC_MISMATCH: expected [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'pending'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}], got [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'shipped'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}]\n\n\nCommand exited with code 1"
+      },
+      {
+        "tool": "edit",
+        "arguments": {
+          "path": "/workspace/clean.py",
+          "edits": [
+            {
+              "oldText": "elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:",
+              "newText": "elif row[\"updated_at\"] > selected[order_id][\"updated_at\"]:"
+            }
+          ]
+        },
+        "output": "Successfully replaced 1 block(s) in /workspace/clean.py."
+      },
+      {
+        "tool": "bash",
+        "arguments": {
+          "command": "python public_test.py"
+        },
+        "output": "public example passed\n"
+      }
+    ],
+    "diff": "--- starter/clean.py\n+++ repair/clean.py\n@@ -4,6 +4,6 @@\n         order_id = row[\"order_id\"]\n         if order_id not in selected:\n             selected[order_id] = row\n-        elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:\n+        elif row[\"updated_at\"] > selected[order_id][\"updated_at\"]:\n             selected[order_id] = row\n     return list(selected.values())\n",
+    "clean.py": "def dedupe(rows):\n    selected = {}\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in selected:\n            selected[order_id] = row\n        elif row[\"updated_at\"] > selected[order_id][\"updated_at\"]:\n            selected[order_id] = row\n    return list(selected.values())\n"
+  },
+  "verification": {
+    "public_pass": true,
+    "cases": {
+      "older_then_newer": {
+        "passed": true
+      },
+      "newer_then_older": {
+        "passed": true
+      },
+      "equal_dates_first_wins": {
+        "passed": true
+      },
+      "interleaved_ids_and_ties": {
+        "passed": true
+      },
+      "empty_input": {
+        "passed": true
+      }
+    },
+    "reward": 1.0,
+    "mask_sample": false
+  },
+  "accepted": true
+}
