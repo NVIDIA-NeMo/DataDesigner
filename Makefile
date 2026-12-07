@@ -124,6 +124,13 @@ help:
 	@echo "  publish VERSION=X.Y.Z ALLOW_BRANCH=1         - Publish from non-main branch"
 	@echo "  publish VERSION=X.Y.Z FORCE_TAG=1            - Overwrite existing git tag"
 	@echo ""
+	@echo "  kitmaker-release VERSION=X.Y.Z [SOURCE_REF=branch] [TEST_PYPI=1] - Opt in: prepare a Kitmaker draft"
+	@echo "  kitmaker-retry VERSION=X.Y.Z [DRY_RUN=1]     - Resume Kitmaker publication or validate only"
+	@echo "  kitmaker-recover VERSION=X.Y.Z RECEIPT=file - Recover an interrupted Kitmaker submission"
+	@echo "  kitmaker-prepare VERSION=X.Y.Z              - Prepare local Kitmaker artifacts"
+	@echo "  kitmaker-portal VERSION=X.Y.Z [DRY_RUN=1]    - Advanced local Portal submission"
+	@echo "  kitmaker-status RELEASE_UUID=<uuid>         - Inspect a Portal request"
+	@echo ""
 	@echo "📦 Per-Package Commands (use suffix: -config, -engine, -slurm, -interface):"
 	@echo "  test-<pkg>                - Run tests for a specific package"
 	@echo "  lint-<pkg>                - Lint a specific package"
@@ -805,6 +812,66 @@ endif
 endif
 	$(REPO_PATH)/scripts/publish.sh $(VERSION) $(PUBLISH_FLAGS)
 
+# Kitmaker is an additional, explicitly selected publishing path.
+KITMAKER_FLAGS :=
+ifdef DRY_RUN
+KITMAKER_FLAGS += --dry-run
+endif
+ifdef ALLOW_BRANCH
+KITMAKER_FLAGS += --allow-branch
+endif
+ifdef PACKAGE
+KITMAKER_FLAGS += --package "$(PACKAGE)"
+endif
+ifdef ARTIFACT
+KITMAKER_FLAGS += --artifact "$(ARTIFACT)"
+endif
+ifdef KITMAKER_CONFIG
+KITMAKER_FLAGS += --config "$(KITMAKER_CONFIG)"
+endif
+ifdef KITMAKER_ARTIFACT_BASE_URL
+KITMAKER_FLAGS += --artifact-base-url "$(KITMAKER_ARTIFACT_BASE_URL)"
+endif
+
+kitmaker-portal kitmaker-prepare:
+ifndef VERSION
+	$(error VERSION is required. Use make kitmaker-prepare VERSION=X.Y.Z or make kitmaker-portal VERSION=X.Y.Z)
+endif
+ifdef TEST_PYPI
+	$(error Portal does not publish to TestPyPI. Use make kitmaker-release TEST_PYPI=1)
+endif
+ifdef FORCE_TAG
+	$(error Kitmaker release tags must not be moved)
+endif
+	@uv run --script "$(REPO_PATH)/scripts/kitmaker_release.py" "$(VERSION)" $(if $(filter kitmaker-prepare,$@),--prepare) $(KITMAKER_FLAGS)
+
+kitmaker-status:
+ifndef RELEASE_UUID
+	$(error RELEASE_UUID is required. Usage: make kitmaker-status RELEASE_UUID=<uuid>)
+endif
+	@uv run --script "$(REPO_PATH)/scripts/kitmaker_release.py" --status "$(RELEASE_UUID)"
+
+kitmaker-release:
+ifndef VERSION
+	$(error VERSION is required. Usage: make kitmaker-release VERSION=X.Y.Z [SOURCE_REF=branch])
+endif
+	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode=prepare -f test_pypi="$(if $(filter 1,$(TEST_PYPI)),true,false)" $(if $(SOURCE_REF),-f source_ref="$(SOURCE_REF)")
+
+kitmaker-retry:
+ifndef VERSION
+	$(error VERSION is required. Usage: make kitmaker-retry VERSION=X.Y.Z [DRY_RUN=1] [ARTIFACT=filename])
+endif
+	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode="$(if $(filter 1,$(DRY_RUN)),validate,publish)" -f validation_attempt="$(or $(VALIDATION_ATTEMPT),1)" -f publication_attempt="$(or $(PUBLICATION_ATTEMPT),1)" $(if $(ARTIFACT),-f artifact="$(ARTIFACT)")
+
+kitmaker-recover:
+ifndef VERSION
+	$(error VERSION is required. Usage: make kitmaker-recover VERSION=X.Y.Z RECEIPT=project-publish.json)
+endif
+ifndef RECEIPT
+	$(error RECEIPT is required: the interrupted receipt basename)
+endif
+	@gh workflow run release.yml --repo NVIDIA-NeMo/DataDesigner --ref main -f tag="v$(VERSION)" -f mode=record-uuid -f receipt="$(RECEIPT)" -f validation_attempt="$(or $(VALIDATION_ATTEMPT),1)" -f publication_attempt="$(or $(PUBLICATION_ATTEMPT),1)" $(if $(ARTIFACT),-f artifact="$(ARTIFACT)")
+
 # ==============================================================================
 # CLEANUP
 # ==============================================================================
@@ -853,7 +920,7 @@ clean-test-coverage:
         generate-colab-notebooks generate-fern-notebooks generate-fern-notebooks-with-outputs help \
         install install-dev install-dev-notebooks install-dev-recipes install-docs-deps install-graphify \
         lint lint-config lint-engine lint-fix lint-fix-config lint-fix-engine lint-fix-interface lint-fix-slurm lint-interface lint-slurm lock-graphify \
-        perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
+        perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish kitmaker-portal kitmaker-prepare kitmaker-status kitmaker-release kitmaker-retry kitmaker-recover serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
         health-checks \
         test test-config test-config-isolated test-e2e test-engine test-engine-isolated \
         test-graphify test-interface test-interface-isolated test-isolated test-slurm test-slurm-wheel-install \

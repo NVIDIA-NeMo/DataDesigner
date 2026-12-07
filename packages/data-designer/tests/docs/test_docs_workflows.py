@@ -37,10 +37,10 @@ def test_fern_publish_excludes_cancelled_notebook_builds() -> None:
     assert "if: needs.build-notebooks.result == 'failure'" in workflow
 
 
-def test_fern_release_resolution_sets_repository() -> None:
+def test_fern_release_resolution_uses_repository_latest_pointer() -> None:
     workflow = (WORKFLOWS_DIR / "build-fern-docs.yml").read_text()
 
-    assert 'gh release list --repo "$GITHUB_REPOSITORY"' in workflow
+    assert 'gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName' in workflow
 
 
 def test_fern_publish_persists_and_restores_notebook_snapshots() -> None:

@@ -1,15 +1,29 @@
 name: Pack tutorials
 
 on:
-  workflow_dispatch:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Verified release tag to attach tutorials to; defaults to latest"
+        required: false
+        type: string
+
+      source_sha:
+        description: "Verified source commit SHA; defaults to the explicit release tag or workflow ref"
+        required: false
+        type: string
 
 permissions: {}
 
 jobs:
   build-notebooks:
+    if: >-
+      github.event_name != 'release' || !contains(github.event.release.body, '<!-- data-designer-publisher: kitmaker -->')
     uses: ./.github/workflows/build-notebooks.yml
+    with:
+      checkout_ref: ${{ inputs.source_sha || (inputs.release_tag && format('refs/tags/{0}', inputs.release_tag)) || github.ref }}
     permissions:
       actions: read
       contents: write
@@ -47,9 +61,12 @@ jobs:
 
       - name: Find the latest existing release tag
         id: get_release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
         run: |
-          if [ "${{ github.event_name }}" == "release" ]; then
-            LATEST_TAG="${{ github.event.release.tag_name }}"
+          if [ -n "$INPUT_RELEASE_TAG" ]; then
+            LATEST_TAG="$INPUT_RELEASE_TAG"
           else
             echo "::notice::Running manually via workflow_dispatch. Fetching latest release tag..."
 
@@ -66,13 +83,12 @@ jobs:
 
           echo "Latest release tag found: $LATEST_TAG"
           echo "tag=$LATEST_TAG" >> $GITHUB_OUTPUT
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload zip file as release asset
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ steps.get_release.outputs.tag }}" "${{ env.ZIP_FILE_NAME }}" --repo "$GITHUB_REPOSITORY"
+          RELEASE_TAG: ${{ steps.get_release.outputs.tag }}
+        run: gh release upload "$RELEASE_TAG" "$ZIP_FILE_NAME" --repo "$GITHUB_REPOSITORY"
 
       - name: Cleanup
         if: always()
