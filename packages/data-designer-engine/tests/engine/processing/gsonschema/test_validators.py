@@ -994,6 +994,36 @@ def test_decimals_under_unevaluated_properties_write_to_one_parquet_batch(tmp_pa
     assert [row["price"] for row in written["item"]] == [1.25, 1.26]
 
 
+@pytest.mark.parametrize("pruning", [False, True])
+def test_decimals_under_unevaluated_items_write_to_one_parquet_batch(tmp_path: Path, pruning: bool) -> None:
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    item = {"type": "object", "properties": {"price": price}}
+    schema = {"properties": {"items": {"type": "array", "unevaluatedItems": item}}}
+    rows = [{"items": [{"price": value}]} for value in ("1.25", 1.257)]
+
+    batch = [validate(row, schema, pruning=pruning) for row in rows]
+
+    assert batch == [{"items": [{"price": 1.25}]}, {"items": [{"price": 1.26}]}]
+    path = tmp_path / "batch.parquet"
+    lazy.pd.DataFrame(batch).to_parquet(path, index=False)
+    assert [items[0]["price"] for items in lazy.pd.read_parquet(path)["items"]] == [1.25, 1.26]
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+def test_unevaluated_items_skips_indexes_covered_by_other_keywords(pruning: bool) -> None:
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    schema = {
+        "prefixItems": [{}],
+        "contains": {"const": "002"},
+        "$defs": {"Price": price},
+        "unevaluatedItems": {"$ref": "#/$defs/Price"},
+    }
+
+    assert validate(["001", "1.25", "002", 1.257], schema, pruning=pruning) == ["001", 1.25, "002", 1.26]
+    with pytest.raises(JSONSchemaValidationError, match="Unevaluated items"):
+        validate(["001", "002", "invalid"], schema, pruning=pruning)
+
+
 @pytest.mark.parametrize("inline", [False, True])
 def test_inline_decimal_in_a_conditional_branch_is_normalized(inline: bool) -> None:
     """Moving the Decimal declaration from `$defs` into `then` leaves the output unchanged."""

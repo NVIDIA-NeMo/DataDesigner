@@ -384,6 +384,25 @@ class _ChildPaths:
         yield from failures
 
 
+def _unevaluated_items_with_paths(
+    validator: _ChildPaths, item_schema: JSONSchemaT, instance: DataObjectT, schema: JSONSchemaT
+) -> Iterator[Any]:
+    if not validator.is_type(instance, "array"):
+        return
+    # The stock keyword probes each item without its index. Keep those probes for sibling keywords
+    # and descend at the actual index when applying this keyword's schema.
+    siblings = {key: value for key, value in schema.items() if key != "unevaluatedItems"}
+    evaluated = set(lazy.jsonschema._utils.find_evaluated_item_indexes_by_schema(validator, instance, siblings))
+    invalid = []
+    for index, item in enumerate(instance):
+        if index not in evaluated and any(validator.descend(item, item_schema, path=index)):
+            invalid.append(item)
+    if invalid:
+        yield lazy.jsonschema.ValidationError(
+            "Unevaluated items are not allowed (%s %s unexpected)" % lazy.jsonschema._utils.extras_msg(invalid)
+        )
+
+
 def _with_child_paths(name: str, base: Any) -> Any:
     def keyword(validator: Any, value: Any, instance: Any, schema: Any) -> Iterator[Any]:
         pending = _pending_decimals.get()
@@ -396,7 +415,8 @@ def _with_child_paths(name: str, base: Any) -> Any:
             schema = {k: v for k, v in schema.items() if k != name}
         token = _pending_decimals.set(None)
         try:
-            errors = list(base(_ChildPaths(validator, pending), value, instance, schema))
+            handler = _unevaluated_items_with_paths if name == "unevaluatedItems" and isinstance(value, dict) else base
+            errors = list(handler(_ChildPaths(validator, pending), value, instance, schema))
         finally:
             _pending_decimals.reset(token)
         yield from errors
