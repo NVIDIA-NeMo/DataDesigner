@@ -47,6 +47,11 @@ on:
       manifest_sha256:
         type: string
         default: ""
+    secrets:
+      KITMAKER_API_TOKEN:
+        required: true
+      KITMAKER_STATE_SECRET:
+        required: false
 
 permissions: {}
 

@@ -109,6 +109,10 @@ jobs:
     if: needs.resolve.outputs.mode != 'record-uuid'
     needs: resolve
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    # Forward the names so the called job can use the kitmaker environment values.
+    secrets: &kitmaker-secrets
+      KITMAKER_API_TOKEN: ${{ secrets.KITMAKER_API_TOKEN }}
+      KITMAKER_STATE_SECRET: ${{ secrets.KITMAKER_STATE_SECRET }}
     permissions:
       actions: read
       contents: write
@@ -125,6 +129,7 @@ jobs:
     if: needs.resolve.outputs.mode == 'record-uuid'
     needs: resolve
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    secrets: *kitmaker-secrets
     permissions:
       actions: read
       contents: write
@@ -292,6 +297,7 @@ jobs:
   build-seal:
     needs: [resolve, build, github-assets]
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    secrets: *kitmaker-secrets
     permissions:
       actions: read
       contents: write
@@ -310,6 +316,7 @@ jobs:
     needs: [resolve, build, github-assets, build-seal]
     # Privileged automation always comes from protected main, including for RCs.
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    secrets: *kitmaker-secrets
     permissions:
       actions: read
       contents: write
@@ -327,6 +334,7 @@ jobs:
     if: needs.resolve.outputs.mode == 'publish'
     needs: [resolve, build, validate]
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    secrets: *kitmaker-secrets
     permissions:
       actions: read
       contents: write
