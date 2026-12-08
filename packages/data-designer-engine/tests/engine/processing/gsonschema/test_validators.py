@@ -15,7 +15,11 @@ from pydantic import BaseModel, Field
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.utils.type_helpers import model_json_schema
-from data_designer.engine.processing.gsonschema.validators import JSONSchemaValidationError, validate
+from data_designer.engine.processing.gsonschema.validators import (
+    JSONSchemaValidationError,
+    normalize_decimal_fields,
+    validate,
+)
 
 
 @pytest.mark.parametrize("no_extra_properties", [False, True])
@@ -459,6 +463,27 @@ def test_normalize_decimal_anyof_fields() -> None:
     result3 = validate({"name": "Gizmo", "price": "249.99"}, schema)
     assert result3["price"] == 249.99
     assert isinstance(result3["price"], float)
+
+
+@pytest.mark.parametrize(
+    "price_schema",
+    [
+        {"anyOf": [{"type": "number"}, {"type": "string", "pattern": r"^\d+\.\d{0,2}$"}]},
+        {"anyOf": [{"type": "number"}, {"type": "string"}], "x-data-designer-decimal": {"decimal_places": 2}},
+    ],
+)
+def test_standalone_decimal_normalization_preserves_its_calling_convention(price_schema: dict) -> None:
+    schema = {
+        "$defs": {"Price": price_schema},
+        "properties": {"price": {"$ref": "#/$defs/Price"}},
+        "required": ["name"],
+    }
+    row = {"price": "1.255", "code": "0012"}
+    assert normalize_decimal_fields(obj=row, schema=schema) is row
+    assert row == {"price": 1.26, "code": "0012"}
+    rows = [row]
+    assert normalize_decimal_fields(rows, schema) is rows
+    assert normalize_decimal_fields("1.255", price_schema) == "1.255"
 
 
 class _LineItem(BaseModel):
