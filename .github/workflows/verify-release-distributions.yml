@@ -15,7 +15,7 @@ on:
         required: true
         type: string
       upload_distributions:
-        description: Upload the archives as artifacts downloadable by repository readers
+        description: Upload the archives as publicly downloadable artifacts
         type: boolean
         default: false
 
@@ -24,6 +24,7 @@ permissions:
 
 jobs:
   verify:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Require a full commit SHA
@@ -49,22 +50,27 @@ jobs:
         with:
           version: "0.13.4"
           python-version: "3.11"
+          enable-cache: false
       - name: Build and verify the release distributions
         env:
           VERSION: ${{ inputs.version }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
           uv sync --locked --all-packages --group dev
           export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
           distributions="$RUNNER_TEMP/release-distributions"
           .venv/bin/python scripts/kitmaker_release.py "$VERSION" --prepare --allow-branch --output-dir "$distributions"
+          uv pip install --python .venv/bin/python -r scripts/github_release.py
           .venv/bin/python scripts/github_release.py check-artifacts "$VERSION" --output-dir "$distributions"
           {
             printf 'Source commit %s\n\n' "$(git rev-parse HEAD)"
+            printf 'Workflow %s at %s\n\n' "$WORKFLOW_REF" "$WORKFLOW_SHA"
             jq -r '.artifacts[] | "    \(.sha256)  \(.filename)"' "$distributions/manifest.json"
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.upload_distributions
         with:
-          name: release-distributions
+          name: verification-distributions-${{ inputs.source_sha }}
           path: ${{ runner.temp }}/release-distributions/
           if-no-files-found: error

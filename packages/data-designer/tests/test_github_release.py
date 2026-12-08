@@ -1064,10 +1064,14 @@ def test_release_verification_runs_without_portal_or_default_archive_upload() ->
     assert workflow["permissions"] == {"contents": "read"}
     assert tuple(workflow["jobs"]) == ("verify",)
     job = workflow["jobs"]["verify"]
+    assert job["if"] == "github.ref == 'refs/heads/main'"
     assert job["runs-on"] == "ubuntu-latest"
     assert {"environment", "needs", "permissions", "secrets", "uses"}.isdisjoint(job)
+    setup_uv = next(step for step in job["steps"] if step.get("uses", "").startswith("astral-sh/setup-uv@"))
+    assert setup_uv["with"]["enable-cache"] == "false"
     upload = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
     assert upload["if"] == "inputs.upload_distributions"
+    assert upload["with"]["name"].startswith("verification-distributions-")
 
 
 def test_release_make_command_defaults_to_draft_preparation() -> None:
