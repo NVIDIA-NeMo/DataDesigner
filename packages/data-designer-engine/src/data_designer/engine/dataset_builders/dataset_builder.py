@@ -82,6 +82,7 @@ logger = logging.getLogger(__name__)
 
 _CLIENT_VERSION: str = get_library_version()
 PRESERVE_DROPPED_COLUMNS_METADATA_KEY = "preserve_dropped_columns"
+KEEP_TEMPLATE_SCALAR_STRINGS_METADATA_KEY = "keep_template_scalar_strings"
 
 
 def _is_async_trace_enabled(settings: RunConfig) -> bool:
@@ -330,8 +331,8 @@ class DatasetBuilder:
             compat = self._check_resume_config_compatibility()
             if resume == ResumeMode.ALWAYS and compat == _ConfigCompatibility.INCOMPATIBLE:
                 raise DatasetGenerationError(
-                    "🛑 Cannot resume: the current config or dropped-column artifact policy does not match the "
-                    "config used in the interrupted run. "
+                    "🛑 Cannot resume: the current config, dropped-column artifact policy or "
+                    "keep_template_scalar_strings setting does not match the config used in the interrupted run. "
                     "Use resume=ResumeMode.IF_POSSIBLE to start fresh automatically, or "
                     "resume=ResumeMode.NEVER to force a new run."
                 )
@@ -414,6 +415,9 @@ class DatasetBuilder:
             {
                 **self._data_designer_config.fingerprint(),
                 PRESERVE_DROPPED_COLUMNS_METADATA_KEY: self._resource_provider.run_config.preserve_dropped_columns,
+                KEEP_TEMPLATE_SCALAR_STRINGS_METADATA_KEY: (
+                    self._resource_provider.run_config.keep_template_scalar_strings
+                ),
             }
         )
 
@@ -559,6 +563,14 @@ class DatasetBuilder:
                 f"{self._resource_provider.run_config.preserve_dropped_columns} does not match the original "
                 "run's dropped-column artifact policy. Start a fresh run with resume=ResumeMode.NEVER, or "
                 "use resume=ResumeMode.IF_POSSIBLE to start fresh automatically when the policy differs."
+            )
+        if not self._template_scalar_strings_setting_matches(metadata):
+            raise DatasetGenerationError(
+                "🛑 Cannot resume: keep_template_scalar_strings="
+                f"{self._resource_provider.run_config.keep_template_scalar_strings} does not match the original "
+                "run, so templates would render the same values differently across the dataset. Start a fresh run "
+                "with resume=ResumeMode.NEVER, or use resume=ResumeMode.IF_POSSIBLE to start fresh automatically "
+                "when the setting differs."
             )
 
         return _ResumeState(
@@ -710,6 +722,8 @@ class DatasetBuilder:
 
             if not self._dropped_column_artifact_policy_matches(metadata):
                 return _ConfigCompatibility.INCOMPATIBLE
+            if not self._template_scalar_strings_setting_matches(metadata):
+                return _ConfigCompatibility.INCOMPATIBLE
             if not self._json_storage_policy_matches(metadata):
                 return _ConfigCompatibility.INCOMPATIBLE
 
@@ -774,6 +788,24 @@ class DatasetBuilder:
             logger.warning(
                 "⚠️ preserve_dropped_columns changed from %s to %s; treating the existing dataset as "
                 "incompatible for resume because dropped-column parquet artifacts would be inconsistent.",
+                stored,
+                current,
+            )
+            return False
+        return True
+
+    def _template_scalar_strings_setting_matches(self, metadata: dict[str, Any]) -> bool:
+        """Return whether the stored ``keep_template_scalar_strings`` setting matches this run.
+
+        Metadata written before this RunConfig option existed implicitly used the historical
+        behavior, which converted scalar strings before rendering.
+        """
+        stored = metadata.get(KEEP_TEMPLATE_SCALAR_STRINGS_METADATA_KEY, False)
+        current = self._resource_provider.run_config.keep_template_scalar_strings
+        if stored != current:
+            logger.warning(
+                "⚠️ keep_template_scalar_strings changed from %s to %s; treating the existing dataset as "
+                "incompatible for resume because templates would render the same values differently.",
                 stored,
                 current,
             )
@@ -1050,6 +1082,8 @@ class DatasetBuilder:
             ),
             request_pressure_provider=self._resource_provider.model_registry.request_admission,
             request_pressure_advisory=True,
+            keep_template_scalar_strings=self._resource_provider.run_config.keep_template_scalar_strings,
+            template_coercion_warnings=self._resource_provider.template_coercion_warnings,
         )
         return scheduler, buffer_manager
 

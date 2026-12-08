@@ -13,6 +13,7 @@ from data_designer.engine.dataset_builders.utils.skip_evaluator import (
     should_skip_column_for_record,
 )
 from data_designer.engine.dataset_builders.utils.skip_tracker import SKIPPED_COLUMNS_RECORD_KEY
+from data_designer.engine.processing.utils import TemplateContextPreparer
 
 
 def test_native_sandboxed_environment_returns_native_types() -> None:
@@ -36,6 +37,32 @@ def test_native_sandboxed_environment_returns_native_types() -> None:
 )
 def test_evaluate_skip_when(expression: str, record: dict, expected: bool) -> None:
     assert evaluate_skip_when(expression, record) is expected
+
+
+@pytest.mark.parametrize(
+    ("expression", "record", "keep_scalar_strings", "expected"),
+    [
+        pytest.param("{{ x }}", {"x": "false"}, False, False, id="default-text-false-is-false"),
+        pytest.param("{{ x }}", {"x": "false"}, True, True, id="kept-text-false-is-truthy"),
+        pytest.param("{{ x == 'true' }}", {"x": "true"}, True, True, id="kept-explicit-compare"),
+        pytest.param("{{ x | int > 5 }}", {"x": "7"}, True, True, id="kept-numeric-string-with-cast"),
+        pytest.param('{{ x.key == "val" }}', {"x": '{"key": "val"}'}, True, True, id="kept-deserializes-json"),
+    ],
+)
+def test_evaluate_skip_when_with_template_context(
+    expression: str, record: dict, keep_scalar_strings: bool, expected: bool
+) -> None:
+    template_context = TemplateContextPreparer(keep_scalar_strings=keep_scalar_strings)
+    assert evaluate_skip_when(expression, record, template_context) is expected
+
+
+def test_should_skip_column_for_record_passes_template_context() -> None:
+    template_context = TemplateContextPreparer(keep_scalar_strings=True)
+    record = {"flag": "false"}
+    kwargs = {"propagate_skip": False, "required_columns": [], "skip_config_when": "{{ flag }}"}
+
+    assert should_skip_column_for_record(record, **kwargs) is False
+    assert should_skip_column_for_record(record, **kwargs, template_context=template_context) is True
 
 
 def test_evaluate_skip_when_strict_undefined_returns_true() -> None:

@@ -20,6 +20,8 @@ from data_designer.engine.processing.utils import deserialize_json_values
 if TYPE_CHECKING:
     from jinja2 import Template
 
+    from data_designer.engine.processing.utils import TemplateContextPreparer
+
 logger = logging.getLogger(__name__)
 
 
@@ -35,11 +37,12 @@ class NativeSandboxedEnvironment(SandboxedEnvironment, NativeEnvironment):
 _env = NativeSandboxedEnvironment(undefined=StrictUndefined)
 
 
-def evaluate_skip_when(expression: str, record: dict) -> bool:
+def evaluate_skip_when(expression: str, record: dict, template_context: TemplateContextPreparer | None = None) -> bool:
     """Render *expression* against *record*; return ``True`` if result is truthy.
 
     The caller is responsible for passing a raw record dict. Deserialization
-    of JSON string values is handled here. On expected evaluation failures (``UndefinedError``,
+    of JSON string values is handled here, by *template_context* when given and
+    by ``deserialize_json_values`` otherwise. On expected evaluation failures (``UndefinedError``,
     ``SecurityError``, ``TemplateSyntaxError``, ``TypeError``, ``ValueError``)
     a warning is logged and ``True`` is returned (fail-safe: skip the row
     rather than making an expensive LLM call on a row with unknown filter
@@ -47,7 +50,10 @@ def evaluate_skip_when(expression: str, record: dict) -> bool:
     """
     try:
         template = _compile_skip_template(expression)
-        deserialized = deserialize_json_values(record)
+        if template_context is not None:
+            deserialized = template_context.prepare(record)
+        else:
+            deserialized = deserialize_json_values(record)
         result = template.render(deserialized)
         return bool(result)
     except (UndefinedError, SecurityError, TemplateSyntaxError, TypeError, ValueError):
@@ -82,6 +88,7 @@ def should_skip_column_for_record(
     propagate_skip: bool,
     required_columns: list[str],
     skip_config_when: str | None,
+    template_context: TemplateContextPreparer | None = None,
 ) -> bool:
     """Unified skip decision for a single cell/record.
 
@@ -92,12 +99,13 @@ def should_skip_column_for_record(
         propagate_skip: Whether this column auto-skips on upstream skips.
         required_columns: Config-level data dependencies for *column*.
         skip_config_when: The ``skip.when`` Jinja2 expression, or ``None``.
+        template_context: Prepares the record for the expression. ``None`` uses ``deserialize_json_values``.
     """
     skipped_cols = get_skipped_column_names(record)
     if propagate_skip and should_skip_by_propagation(required_columns, skipped_cols):
         return True
     if skip_config_when is not None:
-        return evaluate_skip_when(skip_config_when, record)
+        return evaluate_skip_when(skip_config_when, record, template_context)
     return False
 
 

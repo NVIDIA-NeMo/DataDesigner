@@ -3,17 +3,22 @@
 
 from __future__ import annotations
 
+import logging
 import math
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.engine.processing.utils import (
+    CoercedColumnWarnings,
+    TemplateContextPreparer,
     concat_datasets,
     dataframe_to_records,
     deserialize_json_values,
     parse_list_string,
+    prepare_template_context,
 )
 
 
@@ -121,6 +126,132 @@ def test_concat_datasets_logging(mock_logger, stub_sample_dataframes):
 def test_deserialize_json_values_scenarios(test_case, input_data, expected_result):
     result = deserialize_json_values(input_data)
     assert result == expected_result
+
+
+@pytest.mark.parametrize(
+    "input_data,expected_result",
+    [
+        pytest.param('{"key": 1.10}', {"key": 1.1}, id="object-string"),
+        pytest.param("[1, 2]", [1, 2], id="array-string"),
+        pytest.param("1.10", "1.10", id="number-string"),
+        pytest.param("true", "true", id="bool-string"),
+        pytest.param("null", "null", id="null-string"),
+        pytest.param('"text"', '"text"', id="quoted-string"),
+        pytest.param("not_json", "not_json", id="plain-string"),
+        pytest.param("", "", id="empty-string"),
+        pytest.param(42, 42, id="number"),
+        pytest.param(None, None, id="none"),
+        pytest.param(
+            ["true", "1.10", '["a", "b"]', {"n": "007"}, 3],
+            ["true", "1.10", ["a", "b"], {"n": "007"}, 3],
+            id="list",
+        ),
+        pytest.param(
+            {
+                "version": "1.10",
+                "flag": "true",
+                "missing": "null",
+                "big": "1e3",
+                "quoted": '"text"',
+                "obj": '{"score": 95}',
+                "arr": "[1, 2]",
+                "nested": {"inner": "false", "deep": '{"ok": true}', "items": ["null", '{"x": 1}']},
+                "number": 42,
+            },
+            {
+                "version": "1.10",
+                "flag": "true",
+                "missing": "null",
+                "big": "1e3",
+                "quoted": '"text"',
+                "obj": {"score": 95},
+                "arr": [1, 2],
+                "nested": {"inner": "false", "deep": {"ok": True}, "items": ["null", {"x": 1}]},
+                "number": 42,
+            },
+            id="dict",
+        ),
+    ],
+)
+def test_prepare_template_context(input_data: Any, expected_result: Any) -> None:
+    assert prepare_template_context(input_data) == expected_result
+
+
+def test_prepare_template_context_does_not_mutate_input() -> None:
+    record = {"obj": '{"a": 1}', "nested": {"items": ['{"b": 2}']}, "native": {"c": [1]}}
+    result = prepare_template_context(record)
+
+    result["nested"]["items"][0]["b"] = 3
+    result["native"]["c"].append(2)
+
+    assert record == {"obj": '{"a": 1}', "nested": {"items": ['{"b": 2}']}, "native": {"c": [1]}}
+
+
+TEMPLATE_RECORD = {
+    "version": "1.10",
+    "flag": "false",
+    "meta": '{"score": "95"}',
+    "name": "bob",
+    "nested": {"x": "null"},
+}
+
+
+def test_template_context_preparer_coerces_by_default_and_warns_once_per_column(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    preparer = TemplateContextPreparer(keep_scalar_strings=False)
+
+    with caplog.at_level(logging.WARNING):
+        first = preparer.prepare(TEMPLATE_RECORD)
+        preparer.prepare(TEMPLATE_RECORD)
+
+    assert first == deserialize_json_values(TEMPLATE_RECORD)
+    assert len(caplog.messages) == 3
+    for column, kind in (("version", "numbers"), ("flag", "booleans"), ("nested", "None")):
+        assert sum(f"column {column!r} as {kind}." in message for message in caplog.messages) == 1
+    assert "1.10" not in caplog.text
+    assert "keep_template_scalar_strings=True" in caplog.text
+
+
+def test_template_context_preparers_share_warned_columns(caplog: pytest.LogCaptureFixture) -> None:
+    warned_columns = CoercedColumnWarnings()
+    first = TemplateContextPreparer(keep_scalar_strings=False, columns=["version"], warned_columns=warned_columns)
+    second = TemplateContextPreparer(
+        keep_scalar_strings=False, columns=["version", "flag"], warned_columns=warned_columns
+    )
+
+    with caplog.at_level(logging.WARNING):
+        first.prepare(TEMPLATE_RECORD)
+        second.prepare(TEMPLATE_RECORD)
+
+    assert len(caplog.messages) == 2
+    assert sum("column 'version'" in message for message in caplog.messages) == 1
+    assert sum("column 'flag'" in message for message in caplog.messages) == 1
+
+
+def test_template_context_preparer_only_warns_about_referenced_columns(caplog: pytest.LogCaptureFixture) -> None:
+    preparer = TemplateContextPreparer(keep_scalar_strings=False, columns=["name", "meta"])
+
+    with caplog.at_level(logging.WARNING):
+        preparer.prepare(TEMPLATE_RECORD)
+
+    assert caplog.messages == []
+
+
+def test_template_context_preparer_keeps_scalar_strings_when_enabled(caplog: pytest.LogCaptureFixture) -> None:
+    preparer = TemplateContextPreparer(keep_scalar_strings=True)
+
+    with caplog.at_level(logging.WARNING):
+        result = preparer.prepare(TEMPLATE_RECORD)
+
+    assert result == {
+        "version": "1.10",
+        "flag": "false",
+        "meta": {"score": "95"},
+        "name": "bob",
+        "nested": {"x": "null"},
+    }
+    assert caplog.messages == []
 
 
 @pytest.mark.parametrize(

@@ -54,6 +54,7 @@ ipython_config.py
 
 # Environments
 .env
+.kitmaker-projects.json
 env/
 venv/
 ENV/

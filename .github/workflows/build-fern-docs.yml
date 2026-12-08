@@ -12,12 +12,11 @@ on:
         type: string
         required: false
       source_ref:
-        description: "Source ref for release docs. Defaults to release_tag when set, otherwise the workflow ref."
+        description: "Verified source SHA for release docs. Defaults to refs/tags/release_tag when set, otherwise the workflow ref."
         type: string
         required: false
   release:
-    types:
-      - published
+    types: [published]
 
 permissions: {}
 
@@ -30,7 +29,8 @@ env:
 
 jobs:
   resolve-release:
-    if: github.event_name != 'release' || github.event.release.prerelease != true
+    if: >-
+      github.event_name != 'release' || (github.event.release.prerelease != true && !contains(github.event.release.body, '<!-- data-designer-publisher: kitmaker -->'))
     runs-on: ubuntu-latest
     outputs:
       prepare_release_docs: ${{ steps.release.outputs.prepare_release_docs }}
@@ -51,14 +51,14 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "release" ]; then
             release_tag="$EVENT_RELEASE_TAG"
-            source_ref="${INPUT_SOURCE_REF:-$EVENT_RELEASE_TAG}"
+            source_ref="${INPUT_SOURCE_REF:-refs/tags/$EVENT_RELEASE_TAG}"
             prepare_release_docs=1
           elif [ -n "$INPUT_RELEASE_TAG" ]; then
             release_tag="$INPUT_RELEASE_TAG"
-            source_ref="${INPUT_SOURCE_REF:-$INPUT_RELEASE_TAG}"
+            source_ref="${INPUT_SOURCE_REF:-refs/tags/$INPUT_RELEASE_TAG}"
             prepare_release_docs=1
           else
-            release_tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')
+            release_tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
             if [ -z "$release_tag" ]; then
               echo "::error::Could not find the latest published release tag."
               exit 1
@@ -116,11 +116,13 @@ jobs:
 
       - name: Prepare Fern release snapshot
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve-release.outputs.release_tag }}
           SOURCE_REF: ${{ needs.resolve-release.outputs.source_ref }}
           SOURCE_REPOSITORY: ${{ github.repository }}
           PUBLISHED_BRANCH: ${{ env.FERN_PUBLISHED_BRANCH }}
         run: |
+          python3 workflow/fern/scripts/fern-release-guard.py --release-tag "$RELEASE_TAG"
           source_sha=$(git -C source rev-parse HEAD)
           python3 workflow/fern/scripts/fern-published-branch.py sync-source \
             --source-root source \
@@ -141,7 +143,7 @@ jobs:
 
       - name: Install uv
         # Keep v8.1.0 until manual workflow dispatch is verified on newer releases.
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.4"
           prune-cache: true
@@ -172,12 +174,14 @@ jobs:
 
       - name: Commit published branch
         env:
+          GH_TOKEN: ${{ github.token }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           RELEASE_TAG: ${{ needs.resolve-release.outputs.release_tag }}
           SOURCE_REF: ${{ needs.resolve-release.outputs.source_ref }}
           SOURCE_REPOSITORY: ${{ github.repository }}
         working-directory: website
         run: |
+          python3 ../workflow/fern/scripts/fern-release-guard.py --release-tag "$RELEASE_TAG"
           if [ -z "$(git status --porcelain)" ]; then
             echo "::notice::Fern published branch already has $RELEASE_TAG."
             exit 0
@@ -204,7 +208,7 @@ jobs:
       contents: write
     with:
       use_cache: ${{ github.event_name == 'release' || inputs.use_cache }}
-      checkout_ref: ${{ needs.resolve-release.outputs.prepare_release_docs == '1' && needs.resolve-release.outputs.source_ref || needs.resolve-release.outputs.release_tag }}
+      checkout_ref: ${{ needs.resolve-release.outputs.prepare_release_docs == '1' && needs.resolve-release.outputs.source_ref || format('refs/tags/{0}', needs.resolve-release.outputs.release_tag) }}
     secrets: inherit
 
   publish:
@@ -225,6 +229,12 @@ jobs:
           path: workflow
           ref: ${{ github.event_name == 'workflow_dispatch' && github.ref || github.event.repository.default_branch }}
 
+      - name: Confirm the current verified release before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.release_tag }}
+        run: python3 workflow/fern/scripts/fern-release-guard.py --release-tag "$RELEASE_TAG"
+
       - name: Checkout published branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -234,7 +244,7 @@ jobs:
 
       - name: Install uv
         # Keep v8.1.0 until manual workflow dispatch is verified on newer releases.
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.4"
           prune-cache: true
@@ -304,10 +314,12 @@ jobs:
       - name: Commit executed notebook snapshot
         if: needs.build-notebooks.result == 'success'
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve-release.outputs.release_tag }}
           SOURCE_REPOSITORY: ${{ github.repository }}
         working-directory: website
         run: |
+          python3 ../workflow/fern/scripts/fern-release-guard.py --release-tag "$RELEASE_TAG"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add fern/notebook-snapshot.json
@@ -322,6 +334,9 @@ jobs:
           git push origin HEAD:"$FERN_PUBLISHED_BRANCH"
 
       - name: Publish Fern docs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.resolve-release.outputs.release_tag }}
         working-directory: website
         run: |
           if [ -z "$FERN_TOKEN" ]; then
@@ -329,6 +344,7 @@ jobs:
             exit 1
           fi
 
+          python3 ../workflow/fern/scripts/fern-release-guard.py --release-tag "$RELEASE_TAG"
           cd fern
           fern_version=$(jq -r .version fern.config.json)
           if [[ ! "$fern_version" =~ ^[0-9]+[.][0-9]+[.][0-9]+([-.][0-9A-Za-z]+)*$ ]]; then
