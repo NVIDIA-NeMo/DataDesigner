@@ -1,0 +1,103 @@
+name: Kitmaker Ferry staging check
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  smoke:
+    if: github.repository == 'NVIDIA-NeMo/DataDesigner' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: kitmaker
+    timeout-minutes: 8
+    permissions:
+      id-token: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install tbot
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=teleport-v18.11.13-linux-amd64-bin.tar.gz
+          curl --fail --silent --show-error --max-time 180 \
+            --output "$archive" "https://cdn.teleport.dev/$archive"
+          printf '%s  %s\n' f007eec576d0bbbc60d80fb7a8d2e8f210b06cab3e98e8ede754d6ae32d55ce1 "$archive" | sha256sum --check
+          tar -xzf "$archive" teleport/tbot
+      - name: Verify staging access and denials
+        env:
+          KITMAKER_API_TOKEN: ${{ secrets.KITMAKER_API_TOKEN }}
+        run: |
+          set -u
+          : "${KITMAKER_API_TOKEN:?Missing Kitmaker environment secret}"
+
+          scratch=$(mktemp -d "$RUNNER_TEMP/kitmaker-ferry.XXXXXXXX")
+          cat > "$scratch/tbot.yaml" <<'YAML'
+          version: v2
+          proxy_server: ext-nv-stg-apps.teleport.sh:443
+          diag_addr: 127.0.0.1:57263
+          onboarding:
+            join_method: github
+            token: charon-gha-runners
+          storage:
+            type: memory
+          outputs: []
+          services:
+            - type: application-tunnel
+              app_name: charon
+              listen: tcp://127.0.0.1:8888
+          YAML
+          env -u KITMAKER_API_TOKEN "$RUNNER_TEMP/teleport/tbot" start -c "$scratch/tbot.yaml" > "$scratch/tbot.log" 2>&1 &
+          tbot_pid=$!
+          trap 'kill "$tbot_pid" 2>/dev/null || true; rm -rf "$scratch"' EXIT
+          if ! timeout 60 bash -c 'until curl -fsS --max-time 2 http://127.0.0.1:57263/readyz >/dev/null 2>&1; do sleep 1; done'; then
+            echo "::error::Staging Ferry tunnel did not become ready."
+            exit 1
+          fi
+
+          ferry_token=$(
+            printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+              curl --fail --silent --show-error --max-time 20 --header @- \
+                "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=charon.nvidia.com" |
+              jq -er '.value | strings | select(length > 0)'
+          )
+          printf '::add-mask::%s\n' "$ferry_token"
+          api=http://127.0.0.1:8888/kitmaker-portal/api/v0
+          response="$scratch/response.json"
+
+          expect_status() {
+            local method=$1 route=$2 expected=$3 actual
+            actual=$(
+              printf 'X-Charon-GHA-Token: %s\nAuthorization: Bearer %s\n' "$ferry_token" "$KITMAKER_API_TOKEN" |
+                curl --silent --show-error --max-time 20 --header @- --request "$method" \
+                  --output "$response" --write-out '%{http_code}' "$api/$route"
+            )
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::Expected HTTP $expected for $method, got $actual."
+              return 1
+            fi
+          }
+
+          expect_status GET projects 200
+          projects=$(jq -er '
+            ["data-designer-config", "data-designer-engine", "data-designer", "data-designer-slurm"] as $names
+            | (if type == "array" then . else .projects end)
+            | map(select(.name as $name | $names | index($name)))
+            | if (map(.name) | sort) == ($names | sort)
+                and (map(.id) | unique | length) == ($names | length)
+                and all(.[]; (.id | type == "number" and . > 0 and floor == .) and (.is_test_project // false) == false)
+              then .[] | [.name, .id] | @tsv
+              else error("Expected all four DataDesigner production projects with distinct IDs")
+              end
+          ' "$response")
+          while IFS=$'\t' read -r name id; do
+            echo "Checking Kitmaker project $name"
+            expect_status GET "projects/$id" 200
+            jq -e --arg name "$name" --argjson id "$id" '.name == $name and .id == $id' "$response" >/dev/null
+          done <<< "$projects"
+
+          echo "Checking denials for an ungranted method and path"
+          expect_status OPTIONS projects 403
+          expect_status GET auth/status 403
+          echo "Staging Ferry smoke check passed."
