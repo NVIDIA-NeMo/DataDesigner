@@ -986,6 +986,8 @@ def test_portal_preflight_requires_no_public_release(distributions: Path, remote
     [
         None,
         ("GET", "projects/7823/releases", 403, ""),
+        ("POST", "projects/7823/releases", 403, ""),
+        ("POST", "projects/7823/releases", 202, "{}"),
         ("GET", "status/00000000-0000-0000-0000-000000000001", 404, "{}"),
         ("OPTIONS", "projects", 204, ""),
         ("GET", "auth/status", 401, '{"detail":"Not authenticated"}'),
@@ -1001,7 +1003,9 @@ def test_ferry_probe_checks_routes_without_portal_credentials(
     requested = []
 
     def request(command: list[str], *, input: str, **kwargs: Any) -> subprocess.CompletedProcess:
+        assert command[:2] == ["curl", "--disable"]
         assert "Authorization:" not in input
+        assert "--data-binary" not in command
         assert "X-Charon-GHA-Token: ferry-identity\n" in input
         assert command[-1].startswith(RELEASE.portal.FERRY_API)
         method = command[command.index("--request") + 1] if "--request" in command else "GET"
@@ -1028,9 +1032,9 @@ def test_ferry_probe_checks_routes_without_portal_credentials(
         assert requested == [
             ("GET", "projects"),
             *(
-                ("GET", f"projects/{project_id}{suffix}")
+                (method, f"projects/{project_id}{suffix}")
                 for project_id in range(7822, 7826)
-                for suffix in ("", "/releases")
+                for method, suffix in (("GET", ""), ("GET", "/releases"), ("POST", "/releases"))
             ),
             ("GET", f"status/{UUID(int=1)}"),
             ("OPTIONS", "projects"),

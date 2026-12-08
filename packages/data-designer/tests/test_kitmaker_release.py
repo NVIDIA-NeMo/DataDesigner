@@ -9,6 +9,7 @@ import io
 import json
 import subprocess
 import tarfile
+from email.utils import formatdate
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -313,16 +314,21 @@ def test_oidc_failure_leaves_no_submission_intent(
 
 
 @pytest.mark.parametrize(
-    "failures, completed, delays",
+    "failures, outcome, timeout, delays",
     [
-        ([(22, 429), (7, 0), (22, 503)], True, [2, 4, 8]),
-        ([(22, 503)] * 4, False, [2, 4, 8]),
-        ([(22, 403)], False, []),
+        ([("oidc", 429, "60"), ("portal", 0, None), ("portal", 503, None)], "completed", 100, [60, 4, 8]),
+        ([("portal", 429, formatdate(80, usegmt=True))], "completed", 100, [80]),
+        ([("portal", 429, "invalid")], "completed", 100, [2]),
+        ([("portal", 429, None)], "completed", 100, [2]),
+        ([("portal", 429, "60")], "timed out", 5, [5]),
+        ([("portal", 503, None)] * 4, "error", 100, [2, 4, 8]),
+        ([("portal", 403, None)], "error", 100, []),
     ],
 )
 def test_release_retries_transient_ferry_polls_without_resubmitting(
-    failures: list[tuple[int, int]],
-    completed: bool,
+    failures: list[tuple[str, int, str | None]],
+    outcome: str,
+    timeout: int,
     delays: list[int],
     prepared: Path,
     project_config: dict[str, Any],
@@ -332,16 +338,24 @@ def test_release_retries_transient_ferry_polls_without_resubmitting(
     monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://issuer.example/oidc")
     monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "issuer-credential")
     monkeypatch.setattr(RELEASE, "verify_staged_artifact", Mock())
-    sleep = Mock()
+    elapsed = 0.0
+
+    def advance(delay: float) -> None:
+        nonlocal elapsed
+        elapsed += delay
+
+    sleep = Mock(side_effect=advance)
     monkeypatch.setattr(RELEASE.time, "sleep", sleep)
+    monkeypatch.setattr(RELEASE.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(RELEASE.time, "time", lambda: 0.0)
     identity = subprocess.CompletedProcess([], 0, '{"value":"ferry-identity"}', "")
-    poll_errors = [
-        subprocess.CompletedProcess([], code, "", f"\nKITMAKER_HTTP_STATUS:{status:03}\n") for code, status in failures
-    ]
     events = [identity, subprocess.CompletedProcess([], 0, f'{{"release_uuid":"{UUID(int=1)}"}}', "")]
-    for failure, error in zip(failures, poll_errors, strict=True):
-        events.extend([error] if failure[1] == 429 else [identity, error])
-    if completed:
+    for source, status, retry_after in failures:
+        if source == "portal":
+            events.append(identity)
+        stderr = f"\nKITMAKER_HTTP_STATUS:{status:03}\nKITMAKER_RETRY_AFTER:{retry_after or ''}\n"
+        events.append(subprocess.CompletedProcess([], 22 if status else 7, "", stderr))
+    if outcome == "completed":
         events.extend(
             [
                 identity,
@@ -352,10 +366,16 @@ def test_release_retries_transient_ferry_polls_without_resubmitting(
     monkeypatch.setattr(RELEASE.subprocess, "run", request)
     checkpoint = Mock()
     arguments = dict(
-        upload=False, filename=f"{RELEASE.PROJECTS[0].replace('-', '_')}-{VERSION}.tar.gz", checkpoint=checkpoint
+        upload=False,
+        filename=f"{RELEASE.PROJECTS[0].replace('-', '_')}-{VERSION}.tar.gz",
+        checkpoint=checkpoint,
+        timeout=timeout,
     )
-    if completed:
+    if outcome == "completed":
         RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, **arguments)
+    elif outcome == "timed out":
+        with pytest.raises(RELEASE.ReleaseError, match="Polling timed out"):
+            RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, **arguments)
     else:
         with pytest.raises(RELEASE.PortalHTTPError):
             RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, **arguments)

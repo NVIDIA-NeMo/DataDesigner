@@ -664,15 +664,18 @@ def probe_ferry() -> None:
         raise portal.ReleaseError("Run the probe through a Ferry tunnel.")
 
     # These exact project IDs are in the Ferry tenant grant.
-    paths = ["projects"]
+    auth_required = (401, "Authentication required")
+    portal.api_request("projects", None, expected_error=auth_required)
     for project_id in (7822, 7823, 7824, 7825):
-        paths.extend((f"projects/{project_id}", f"projects/{project_id}/releases"))
-    for path in paths:
-        portal.api_request(path, None, expected_error=(401, "Authentication required"))
+        project = f"projects/{project_id}"
+        portal.api_request(project, None, expected_error=auth_required)
+        portal.api_request(f"{project}/releases", None, expected_error=auth_required)
+        # The POST has no Portal token or release payload.
+        portal.api_request(f"{project}/releases", None, method="POST", expected_error=auth_required)
     portal.api_request(f"status/{uuid4()}", None, expected_error=(404, "Release not found"))
     portal.api_request("projects", None, method="OPTIONS", expected_error=(403, None))
     portal.api_request("auth/status", None, expected_error=(403, None))
-    print("Staging Ferry forwarded the discovery, release history, and status routes and denied ungranted requests.")
+    print("Staging Ferry forwarded discovery, release GET and POST, and status requests and denied ungranted requests.")
 
 
 def original_request_matches(original: dict[str, Any], identity: dict[str, Any]) -> bool:

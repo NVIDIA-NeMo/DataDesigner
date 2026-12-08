@@ -21,7 +21,9 @@ import sys
 import tarfile
 import time
 from collections.abc import Callable
+from datetime import UTC
 from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -34,8 +36,8 @@ API = "https://kitmaker-portal.nvidia.com/api/v0"
 FERRY_API = "http://127.0.0.1:8888/kitmaker-portal/api/v0"
 PROJECTS = ("data-designer-config", "data-designer-engine", "data-designer", "data-designer-slurm")
 REJECTED_HTTP_STATUSES = {400, 401, 403, 404, 422}
-CURL_STATUS = "%{stderr}\\nKITMAKER_HTTP_STATUS:%{http_code}\\n"
-CURL_STATUS_PATTERN = re.compile(r"\nKITMAKER_HTTP_STATUS:(\d{3})\n?$")
+CURL_STATUS = "%{stderr}\\nKITMAKER_HTTP_STATUS:%{http_code}\\nKITMAKER_RETRY_AFTER:%header{retry-after}\\n"
+CURL_STATUS_PATTERN = re.compile(r"\nKITMAKER_HTTP_STATUS:(\d{3})(?:\nKITMAKER_RETRY_AFTER:([^\n]*))?\n?$")
 
 
 class ReleaseError(Exception):
@@ -46,10 +48,12 @@ class PortalHTTPError(ReleaseError):
     """A failed Portal request with a confirmed HTTP status, if available."""
 
     http_status: int
+    retry_after: str | None
 
-    def __init__(self, message: str, http_status: int) -> None:
+    def __init__(self, message: str, http_status: int, retry_after: str | None = None) -> None:
         super().__init__(message)
         self.http_status = http_status
+        self.retry_after = retry_after
 
 
 class RequestRejected(PortalHTTPError):
@@ -199,7 +203,7 @@ def ferry_identity() -> str:
     if result.returncode:
         match = CURL_STATUS_PATTERN.search(result.stderr)
         status = int(match[1]) if match and result.returncode == 22 else 0
-        raise PortalHTTPError("Could not mint a GitHub OIDC token for Ferry.", status)
+        raise PortalHTTPError("Could not mint a GitHub OIDC token for Ferry.", status, match[2] if match else None)
     try:
         token = json.loads(result.stdout)["value"]
     except (ValueError, KeyError, TypeError):
@@ -235,6 +239,8 @@ def api_request(
         "--write-out",
         CURL_STATUS,
     ]
+    if expected_error is not None:
+        command.insert(1, "--disable")
     headers = "Content-Type: application/json\n"
     if token is not None:
         headers = f"Authorization: Bearer {token}\n{headers}"
@@ -288,7 +294,7 @@ def api_request(
         message = f"Portal request failed (HTTP {http_status or 'unknown'}): {details}"
         if payload is not None and result.returncode == 22 and http_status in REJECTED_HTTP_STATUSES:
             raise RequestRejected(message, http_status)
-        raise PortalHTTPError(message, http_status if result.returncode == 22 else 0)
+        raise PortalHTTPError(message, http_status if result.returncode == 22 else 0, match[2] if match else None)
     response = json.loads(output)
     if payload is None and isinstance(response, list):
         if path == "projects":
@@ -328,6 +334,21 @@ def verify_staged_artifact(url: str, sha256: str) -> None:
         raise ReleaseError(f"Staged file is inaccessible or its SHA-256 differs: {url}")
 
 
+def retry_delay(retry_after: str | None, backoff: float) -> float:
+    """Use the Retry-After delay or date when the server provides one."""
+    if not retry_after:
+        return backoff
+    if re.fullmatch("[0-9]+", retry_after):
+        return float(retry_after)
+    try:
+        retry_at = parsedate_to_datetime(retry_after)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        return max(0, retry_at.timestamp() - time.time())
+    except (ValueError, OverflowError):
+        return backoff
+
+
 def wait_for_release(
     uuid: str, token: str, receipt_path: Path, receipt: dict[str, Any], timeout: float, interval: float
 ) -> None:
@@ -342,8 +363,9 @@ def wait_for_release(
             if not transient or retries == 3:
                 raise
             retries += 1
+            delay = retry_delay(exc.retry_after, 2**retries) if exc.http_status == 429 else 2**retries
             print("Temporary Kitmaker status request failure. Retrying the status check.", flush=True)
-            time.sleep(min(2**retries, max(0, deadline - time.monotonic())))
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
             continue
         retries = 0
         receipt["response"] = response
