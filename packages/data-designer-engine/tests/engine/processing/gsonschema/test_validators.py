@@ -563,6 +563,19 @@ def test_decimal_strings_are_checked_against_the_field_constraints(value: str, v
             validate({"price": value}, schema)
 
 
+def test_large_decimal_amounts_survive_parquet(tmp_path: Path) -> None:
+    class Price(BaseModel):
+        price: Decimal = Field(max_digits=18, decimal_places=2)
+
+    schema = model_json_schema(Price)
+    rows = [validate({"price": price}, schema, pruning=True) for price in ("9999999999999999.99", "12.34")]
+    path = tmp_path / "prices.parquet"
+    lazy.pd.DataFrame(rows).to_parquet(path, index=False)
+    assert lazy.pd.read_parquet(path)["price"].tolist() == [1e16, 12.34]
+    with pytest.raises(JSONSchemaValidationError):
+        validate({"price": "10000000000000000.00"}, schema)
+
+
 def test_unsupported_decimal_places_skip_rounding() -> None:
     schema = {
         "type": "object",

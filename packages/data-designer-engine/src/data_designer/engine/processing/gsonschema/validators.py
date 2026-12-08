@@ -275,13 +275,17 @@ def _is_decimal_string(value: str, tag: dict[str, Any]) -> bool:
     if "e" in value or "E" in value:
         return True
     whole, fraction = whole.lstrip("0"), fraction.rstrip("0")
+    return _fits_decimal_digits(len(whole), len(fraction), tag)
+
+
+def _fits_decimal_digits(whole: int, fraction: int, tag: dict[str, Any]) -> bool:
     places, max_digits = tag.get("decimal_places"), tag.get("max_digits")
-    if places is not None and len(fraction) > places:
+    if places is not None and fraction > places:
         return False
     if max_digits is not None:
-        if len(whole) + len(fraction) > max_digits:
+        if whole + fraction > max_digits:
             return False
-        if places is not None and len(whole) > max(0, max_digits - places):
+        if places is not None and whole > max(0, max_digits - places):
             return False
     return True
 
@@ -342,13 +346,19 @@ def _decimal_number(schema: dict, tag: dict[str, Any], value: int | float | str)
         # One extra digit allows a carry. The float range and places limit bound the required precision.
         context = Context(prec=max(1, number.adjusted() + places + 2), rounding=ROUND_HALF_UP)
         number = number.quantize(Decimal((0, (1,), -places)), context=context)
+    if tag.get("max_digits") is not None and number.is_finite() and number:
+        # Count digits on the rounded Decimal without expanding scientific notation.
+        digits = number.as_tuple().digits
+        end = len(digits)
+        while digits[end - 1] == 0:
+            end -= 1
+        point = number.adjusted() + 1
+        if not _fits_decimal_digits(max(0, point), max(0, end - point), tag):
+            raise ValueError("rounded value exceeds the Decimal digit bounds")
     result = float(number)
     if number.is_finite() and not math.isfinite(result):
         raise ValueError("Decimal exceeds the finite float range")
     # The string branch cannot enforce numeric bounds, and rounding can cross an exclusive bound.
-    if tag.get("max_digits") is not None and math.isfinite(result):
-        if not _is_decimal_string(format(Decimal(str(result)), "f"), tag):
-            raise ValueError("rounded value exceeds the Decimal digit bounds")
     error = next(_validation_class(pruning=False)(schema).iter_errors(result), None)
     if error is not None:
         raise ValueError(error.message)
