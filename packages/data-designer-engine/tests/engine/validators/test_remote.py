@@ -62,3 +62,24 @@ def test_remote_endpoint_client(httpx_mock: HTTPXMock):
     )
     response = client.post_to_remote_endpoint({"sample_content": {"text": ["Sample text"]}})
     assert response["sample_text"] == ["Sample text"]
+
+
+def test_remote_endpoint_client_retries_post_on_transient_status(
+    httpx_mock: HTTPXMock, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    httpx_mock.add_response(method="POST", url="http://localhost:8080", status_code=503)
+    httpx_mock.add_response(
+        method="POST", url="http://localhost:8080", status_code=200, json={"ok": True}
+    )
+
+    client = RemoteEndpointClient(
+        config=RemoteValidatorParams(
+            endpoint_url="http://localhost:8080",
+            max_retries=2,
+            retry_backoff=1.1,
+        ),
+    )
+    response = client.post_to_remote_endpoint({"data": []})
+    assert response == {"ok": True}
+    assert len(httpx_mock.get_requests()) == 2

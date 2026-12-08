@@ -54,6 +54,7 @@ class RemoteEndpointClient:
             total=self.max_retries,
             backoff_factor=self.retry_backoff,
             status_forcelist=[429, 500, 502, 503, 504],
+            allowed_methods=Retry.RETRYABLE_METHODS | frozenset(["POST"]),
         )
         transport = RetryTransport(retry=retry)
 
