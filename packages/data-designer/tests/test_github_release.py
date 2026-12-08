@@ -1736,6 +1736,23 @@ def test_automatic_publication_checks_the_original_release_owners_role(
     assert not remote["posts"]
 
 
+def test_release_workflow_forwards_the_kitmaker_environment_secret_names() -> None:
+    workflows = ROOT / ".github/workflows"
+    called = yaml.load((workflows / "kitmaker.yml").read_text(), Loader=yaml.BaseLoader)
+    assert called["jobs"]["kitmaker"]["environment"] == "kitmaker"
+    secrets = called["on"]["workflow_call"]["secrets"]
+    assert secrets == {
+        "KITMAKER_API_TOKEN": {"required": "true"},
+        "KITMAKER_STATE_SECRET": {"required": "false"},
+    }
+
+    caller = yaml.safe_load((workflows / "release.yml").read_text())
+    calls = [job for job in caller["jobs"].values() if "/kitmaker.yml@" in job.get("uses", "")]
+    assert calls
+    for job in calls:
+        assert job["secrets"] == {name: "${{ secrets." + name + " }}" for name in secrets}
+
+
 def test_workflow_discovers_configuration_with_only_the_environment_token() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/kitmaker.yml").read_text())
     steps = workflow["jobs"]["kitmaker"]["steps"]
