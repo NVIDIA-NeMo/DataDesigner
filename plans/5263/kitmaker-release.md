@@ -41,12 +41,14 @@ make kitmaker-release VERSION=1.2.3rc1 SOURCE_REF=feature/my-release
 ```
 
 This dispatches **Kitmaker release (opt-in)** on main with `mode=prepare`.
-Preparation adopts an existing UI draft or creates one with generated notes,
-freezes its source commit, runs the Portal access preflight, tests/builds all
-four wheels and source archives, rebuilds the source archives, and installs the
-wheels together with the Slurm extra. It attaches the eight original artifacts
-and their version/commit/checksum manifest, leaving the release as a draft with **Set as a pre-release** enabled, even
-for a stable package version. GitHub must keep it provisional until verification.
+Preparation runs on standard GitHub-hosted runners. It adopts an existing UI
+draft or creates one with generated notes, freezes the source commit, and checks
+the GitHub environment and any previously sealed manifest before the build.
+It tests and builds the four wheels and source archives, rebuilds the archives,
+and installs the wheels together with the Slurm extra. It attaches the eight
+original artifacts and their manifest to the draft. A protected job seals the
+manifest digest using `KITMAKER_STATE_SECRET`. Keep **Set as a pre-release**
+enabled even for a stable package version until publication is verified.
 
 Preparation preserves human notes and adds this routing marker when it adopts
 an existing draft, alongside freezing its source, before the preflight or build.
@@ -67,8 +69,12 @@ main through `workflow_run`; ordinary releases are ignored by that pipeline.
 The main workflow authenticates the request's repository, workflow path, event,
 conclusion, tag and source SHA, and checks the initiating maintainer's current
 Maintain/Admin role. Reruns also check the rerunning user's role. Source builds
-and installation tests receive read-only permissions. Publication, retries and
-recovery use trusted main code and the environment secret.
+and installation tests receive read-only permissions and neither release secret.
+Once the draft is public, the protected workflow uses the Kitmaker runner and
+`KITMAKER_API_TOKEN` to discover the four projects and verify access. If the
+runner is unavailable, the job queues until a matching runner becomes available.
+If the access check fails, the GitHub release stays provisional. Fix access,
+then retry the same version with `make kitmaker-retry VERSION=X.Y.Z`.
 
 Kitmaker first runs static checks on the artifacts at the public URLs for all
 four packages. Once those dry runs pass, the workflow publishes config, engine,
@@ -126,31 +132,41 @@ Under repository **Settings > Environments > kitmaker**:
 2. Remove required reviewers and wait timers. Human publication of the reviewed
    draft is the approval. The workflow rejects additional gates or broader
    environment access before scheduling secret-bearing jobs.
-3. Add environment secret **KITMAKER_API_TOKEN** containing the shared Portal
-   service-account token. Store it as a secret, never as a variable.
-4. Optionally add **KITMAKER_STATE_SECRET**, a stable high-entropy secret used to
-   encrypt recovery records. If omitted, the Portal token is the wrapping key.
-   Before rotating that token, retain its original wrapping key in
-   KITMAKER_STATE_SECRET. Keep that key for authenticated build seals as well as
-   UUID records: validating or retrying any older release still requires its
-   original key, even when all publication jobs already completed.
-5. The workflow automatically discovers all four project IDs and their human
-   owner email from Portal using the stored token. No KITMAKER_CONFIG_JSON
+3. For draft preparation, set **KITMAKER_STATE_SECRET** to a dedicated,
+   high-entropy random value. If the environment already has a dedicated state
+   key, keep its current value. Protected jobs on main use it to authenticate
+   build seals and encrypt recovery records. Retain it across Portal token
+   rotations so earlier releases remain verifiable.
+4. For publication, add **KITMAKER_API_TOKEN** containing the shared Portal
+   service-account token. Keep this credential separate from the state key.
+5. After the draft is published, the workflow discovers all four project IDs and
+   their human owner email from Portal using the stored token. No KITMAKER_CONFIG_JSON
    variable or manually entered owner/project IDs are needed. Discovery requires
    exactly one accessible production project for each canonical package name,
    distinct positive IDs, matching project details and one shared human owner
    with an NVIDIA email. Missing or ambiguous projects, test projects and invalid
    ownership stop the job before a release submission. The derived configuration
    contains no token, lives only in a temporary file, and is cleaned up afterward.
-6. Set **KITMAKER_RUNNER** if needed. The default is `linux-amd64-cpu4`; the
-   authorized runner needs Python 3.11+, uv/gh/curl, NVIDIA CA trust and Portal
-   connectivity. No production OIDC permission or Vault configuration is used.
+6. Give the repository access to a runner that can reach Portal. If its label
+   differs from `linux-amd64-cpu4`, set the repository Actions variable
+   **KITMAKER_RUNNER** to that label. The runner needs Python 3.11+, uv/gh/curl,
+   NVIDIA CA trust and Portal connectivity for post-publication operations.
 
-The preparation preflight uses the same protected workflow, environment secret,
-runner and environment as publishing. Each secret-bearing job discovers and
-validates the project metadata afresh. The preflight verifies shared-token access, IDs,
-names and human ownership for all four projects using GET requests, without a
-Portal submission. Configuration and connectivity failures stop the draft run.
+**Migrating existing releases.** Older releases may have used the Portal token
+as their state key. The Kitmaker runner can still read those seals and receipts
+with the original token. Before rotating that token, or replacing an old token
+stored in `KITMAKER_STATE_SECRET`, preserve the original value as the optional
+`KITMAKER_LEGACY_STATE_SECRET` environment secret. Only post-publication jobs
+receive this historical key, solely to decrypt existing records. New
+installations need only the dedicated state key and the current Portal token.
+For a draft already sealed with an old token, review and publish the original
+draft so the Kitmaker runner verifies its seal. Hosted draft retries use the
+dedicated state key.
+
+If an older preparation run is still queued for its first Kitmaker preflight,
+cancel that run after this workflow reaches main and dispatch a fresh
+`make kitmaker-release` for the same draft. Rerunning the old attempt keeps
+its original workflow revision.
 
 ## Optional TestPyPI rehearsal
 
@@ -164,7 +180,8 @@ each of the four projects for NVIDIA-NeMo/DataDesigner, workflow `release.yml`,
 environment `test-pypi`. Restrict that environment to main without reviewers or
 wait timers. This rehearsal does not publish to production or publish the draft.
 
-The TestPyPI upload waits for staging and sealing. It checks the saved manifest
+The TestPyPI rehearsal runs entirely on GitHub-hosted runners during draft
+preparation. The upload waits for staging and sealing. It checks the saved manifest
 digest and copies only the eight distributions whose hashes match the sealed manifest.
 Verification checks every TestPyPI file/hash and installs the exact four wheel
 URLs with `[slurm]`; other dependencies resolve from production PyPI. Existing
@@ -183,8 +200,10 @@ make kitmaker-retry VERSION=1.2.3rc1 ARTIFACT=exact-missing-filename.whl PUBLICA
 make kitmaker-recover VERSION=1.2.3rc1 RECEIPT=data-designer-config-publish.json
 ```
 
-Retries reuse the original assets and accepted UUIDs. `DRY_RUN=1` verifies those
-bytes and runs Portal validation without changing release notes or Latest.
+After human publication, validation, publication retries and UUID recovery use
+the Kitmaker runner. Retries reuse the original assets and accepted UUIDs.
+`DRY_RUN=1` verifies those bytes and runs Portal validation without changing
+release notes or Latest.
 Retries of already verified releases verify the original assets without changing
 stable/prerelease status, notes or Latest, even if the retry is cancelled or fails.
 Missing or changed original files are rejected rather than repaired or replaced.

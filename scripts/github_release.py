@@ -28,7 +28,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from uuid import UUID
 
 import kitmaker_release as portal
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 MANIFEST = "kitmaker-manifest.json"
 BUILD_SEAL = "kitmaker-build-seal.json"
@@ -36,6 +36,13 @@ KITMAKER_MANAGED = "<!-- data-designer-publisher: kitmaker -->"
 VERIFIED = "<!-- kitmaker-publication-verified -->"
 PENDING = "<!-- kitmaker-publication-pending -->\nPyPI publication is pending.\n<!-- /kitmaker-publication-pending -->"
 VERSION = re.compile(r"\d+\.\d+\.\d+(?:(?:a|b|rc|\.post|\.dev)\d+)?")
+SECRET_VARIABLES = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "KITMAKER_API_TOKEN",
+    "KITMAKER_STATE_SECRET",
+    "KITMAKER_LEGACY_STATE_SECRET",
+)
 
 
 def gh(*arguments: str, missing_ok: bool = False) -> bytes | None:
@@ -45,7 +52,7 @@ def gh(*arguments: str, missing_ok: bool = False) -> bytes | None:
         error = response.stderr.decode(errors="replace")
         if missing_ok and "HTTP 404" in error:
             return None
-        for name in ("GH_TOKEN", "GITHUB_TOKEN", "KITMAKER_API_TOKEN", "KITMAKER_STATE_SECRET"):
+        for name in SECRET_VARIABLES:
             if value := os.environ.get(name):
                 error = error.replace(value, "<redacted>")
         raise portal.ReleaseError(f"GitHub request failed: {error}")
@@ -179,7 +186,9 @@ class GitHubRelease:
         (self.directory / "manifest.json").write_bytes((self.directory / MANIFEST).read_bytes())
         return manifest
 
-    def check_build_seal(self, manifest: dict[str, Any], *, create: bool = False, expected_sha256: str = "") -> None:
+    def check_build_seal(
+        self, manifest: dict[str, Any], cipher: MultiFernet, *, create: bool = False, expected_sha256: str = ""
+    ) -> None:
         """Authenticate the original build before trusting mutable release assets."""
         digest = hashlib.sha256((self.directory / MANIFEST).read_bytes()).hexdigest()
         identity = {
@@ -193,7 +202,7 @@ class GitHubRelease:
         if BUILD_SEAL in self.assets:
             try:
                 record = json.loads(self.download(BUILD_SEAL))
-                sealed = json.loads(self.cipher().decrypt(record["encrypted_manifest"].encode()))
+                sealed = json.loads(cipher.decrypt(record["encrypted_manifest"].encode()))
             except InvalidToken as exc:
                 raise portal.ReleaseError(
                     "Cannot authenticate the build seal; retain its original state encryption key."
@@ -202,9 +211,7 @@ class GitHubRelease:
                 raise portal.ReleaseError("Release assets differ from the authenticated original build.")
         elif create:
             target = self.directory / BUILD_SEAL
-            portal.save_json(
-                target, {"encrypted_manifest": self.cipher().encrypt(json.dumps(identity).encode()).decode()}
-            )
+            portal.save_json(target, {"encrypted_manifest": cipher.encrypt(json.dumps(identity).encode()).decode()})
             self.upload(target)
         else:
             raise portal.ReleaseError(
@@ -278,13 +285,26 @@ class GitHubRelease:
         portal.save_json(target, record)
         self.upload(target)
 
-    def cipher(self) -> Fernet:
-        """Keep Portal UUIDs private even when recovery records are public release assets."""
-        secret = os.environ.get("KITMAKER_STATE_SECRET") or os.environ.get("KITMAKER_API_TOKEN", "")
-        if not secret:
-            raise portal.ReleaseError("A state encryption secret or Portal token is required.")
-        key = hashlib.sha256(("kitmaker-release-state-v1:" + secret).encode()).digest()
-        return Fernet(base64.urlsafe_b64encode(key))
+    def cipher(self, *, draft: bool = False) -> MultiFernet:
+        """Seal with the current key and allow the publisher to read older release records."""
+        secrets = [os.environ.get("KITMAKER_STATE_SECRET")]
+        if draft:
+            if not secrets[0]:
+                raise portal.ReleaseError(
+                    "Set KITMAKER_STATE_SECRET in the kitmaker environment for draft preparation."
+                )
+        else:
+            # Earlier releases used the Portal token when no separate state key was configured.
+            secrets.append(os.environ.get("KITMAKER_API_TOKEN"))
+            if not any(secrets):
+                raise portal.ReleaseError("A state encryption secret or Portal token is required.")
+            secrets.append(os.environ.get("KITMAKER_LEGACY_STATE_SECRET"))
+        keys = [
+            Fernet(base64.urlsafe_b64encode(hashlib.sha256(("kitmaker-release-state-v1:" + secret).encode()).digest()))
+            for secret in secrets
+            if secret
+        ]
+        return MultiFernet(keys)
 
     def decrypt_evidence(self, name: str, field: str) -> dict[str, Any]:
         """Authenticate the private evidence and its binding to this request digest."""
@@ -301,8 +321,7 @@ class GitHubRelease:
             return decoded
         except InvalidToken as exc:
             raise portal.ReleaseError(
-                "Cannot decrypt submission evidence. KITMAKER_STATE_SECRET must retain its original value "
-                "when rotating the Portal token."
+                "Cannot decrypt submission evidence. Retain the original wrapping key for this release."
             ) from exc
 
     def decrypt_record(self, name: str) -> str:
@@ -630,7 +649,7 @@ def discover_projects() -> dict[str, Any]:
 
 
 def check_access() -> None:
-    """Prove the runner can authenticate to Portal before making a release public."""
+    """Confirm Portal access to every project before submitting a published release."""
     config = json.loads(Path(os.environ["KITMAKER_CONFIG"]).read_text())
     if not re.fullmatch(r"[^\s@]+@nvidia\.com", config.get("owner_email", "")):
         raise portal.ReleaseError("Configure the human Portal owner's NVIDIA email.")
@@ -1060,16 +1079,7 @@ def install(version: str, requirements: list[str]) -> None:
         environment = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("UV_", "PIP_"))
-            and key
-            not in {
-                "GH_TOKEN",
-                "GITHUB_TOKEN",
-                "KITMAKER_API_TOKEN",
-                "KITMAKER_STATE_SECRET",
-                "PYTHONPATH",
-                "VIRTUAL_ENV",
-            }
+            if not key.startswith(("UV_", "PIP_")) and key not in (*SECRET_VARIABLES, "PYTHONPATH", "VIRTUAL_ENV")
         }
         extras = [argument for requirement in requirements for argument in ("--with", requirement)]
         subprocess.run(
@@ -1222,13 +1232,17 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.operation == "seal-artifacts":
             release = GitHubRelease(args.version, directory)
-            manifest = release.restore_artifacts(args.version, args.manifest_sha256, allow_draft=True)
-            release.check_build_seal(manifest, create=args.create_seal, expected_sha256=args.manifest_sha256)
+            draft = args.mode == "prepare"
+            cipher = release.cipher(draft=draft)
+            manifest = release.restore_artifacts(args.version, args.manifest_sha256, allow_draft=draft)
+            release.check_build_seal(manifest, cipher, create=args.create_seal, expected_sha256=args.manifest_sha256)
         elif args.operation == "preflight":
-            check_environment("kitmaker")
             resolve(args.version, args.mode, args.source_ref, read_only=True)
-            check_access()
             release = GitHubRelease(args.version, directory)
+            draft = args.mode == "prepare"
+            cipher = release.cipher(draft=draft)
+            if not draft:
+                check_access()
             if bool(args.manifest_sha256) != (MANIFEST in release.assets):
                 raise portal.ReleaseError(
                     "Prepared manifest appeared or disappeared after resolution; restart the run."
@@ -1237,7 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
                 directory.mkdir(parents=True, exist_ok=True)
                 (directory / MANIFEST).write_bytes(release.download(MANIFEST))
                 manifest = read_manifest(directory, args.version, check_files=False)
-                release.check_build_seal(manifest, expected_sha256=args.manifest_sha256)
+                release.check_build_seal(manifest, cipher, expected_sha256=args.manifest_sha256)
         elif args.operation == "reuse":
             reuse(args.version, directory)
         elif args.operation == "discover-projects":
@@ -1266,7 +1280,7 @@ def main(argv: list[str] | None = None) -> int:
                     "Mutable releases are required for submission evidence and documentation assets."
                 )
             if args.operation in {"validate", "publish", "record-uuid"}:
-                release.check_build_seal(manifest)
+                release.check_build_seal(manifest, release.cipher())
                 config = json.loads(Path(os.environ["KITMAKER_CONFIG"]).read_text())
                 token = os.environ["KITMAKER_API_TOKEN"]
                 base = f"https://github.com/{release.repo}/releases/download/{release.tag}"
@@ -1297,7 +1311,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except (portal.ReleaseError, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         error = str(exc)
-        for name in ("KITMAKER_API_TOKEN", "KITMAKER_STATE_SECRET", "GH_TOKEN", "GITHUB_TOKEN"):
+        for name in SECRET_VARIABLES:
             if value := os.environ.get(name):
                 error = error.replace(value, "<redacted>")
         print(f"Release error: {error}", file=sys.stderr)

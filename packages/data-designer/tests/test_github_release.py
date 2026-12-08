@@ -30,6 +30,7 @@ RELEASE = sys.modules["github_release"]
 VERSION = "1.2.3"
 COMMIT = "a" * 40
 TOKEN = "kmp_service_release_test_secret"
+STATE_KEY = "test-release-build-seal-key"
 
 
 @pytest.fixture
@@ -68,7 +69,8 @@ def distributions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def remote(monkeypatch: pytest.MonkeyPatch, distributions: Path) -> dict[str, Any]:
-    monkeypatch.delenv("KITMAKER_STATE_SECRET", raising=False)
+    monkeypatch.setenv("KITMAKER_STATE_SECRET", STATE_KEY)
+    monkeypatch.delenv("KITMAKER_LEGACY_STATE_SECRET", raising=False)
     state: dict[str, Any] = {
         "info": {},
         "assets": {},
@@ -593,6 +595,37 @@ def test_recovery_uuid_cannot_be_read_with_a_different_secret(
     assert len(remote["posts"]) == 4
 
 
+@pytest.mark.parametrize("rotated_token", [False, True])
+def test_published_release_recovers_token_encrypted_evidence_after_configuring_a_state_key(
+    rotated_token: bool, distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Model a release from before draft preparation had a dedicated state key.
+    monkeypatch.delenv("KITMAKER_STATE_SECRET")
+    assert invoke("stage", distributions) == 0
+    remote["info"]["draft"] = False
+    digest = hashlib.sha256(remote["assets"][RELEASE.MANIFEST]).hexdigest()
+    assert (
+        invoke("seal-artifacts", distributions, "--mode", "publish", "--create-seal", "--manifest-sha256", digest) == 0
+    )
+    assert invoke("validate", distributions) == 0
+    remote["lost_response"] = True
+    assert invoke("publish", distributions) == 1
+    assert len(remote["posts"]) == 5
+
+    remote["lost_response"] = False
+    monkeypatch.setenv("KITMAKER_STATE_SECRET", STATE_KEY)
+    runner = distributions / "recovery-runner"
+    if rotated_token:
+        monkeypatch.setenv("KITMAKER_API_TOKEN", "test-rotated-portal-token")
+        assert invoke("preflight", runner, "--mode", "publish", "--manifest-sha256", digest) == 1
+        monkeypatch.setenv("KITMAKER_LEGACY_STATE_SECRET", TOKEN)
+    assert invoke("preflight", runner, "--mode", "publish", "--manifest-sha256", digest) == 0
+    assert invoke("record-uuid", runner, "--receipt", "data-designer-config-publish.json") == 0
+    assert len(remote["posts"]) == 5
+    assert invoke("publish", runner) == 0
+    assert len(remote["posts"]) == 8
+
+
 @pytest.mark.parametrize("lost", ["lost_response", "lost_uuid"])
 def test_interrupted_submission_blocks_blind_retries_and_can_record_original_uuid(
     lost: str, distributions: Path, remote: dict[str, Any], tmp_path: Path
@@ -982,8 +1015,9 @@ def test_portal_preflight_requires_no_public_release(distributions: Path, remote
 
 
 def test_exact_sdists_build_and_local_wheels_install_before_publication(
-    distributions: Path, remote: dict[str, Any]
+    distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("KITMAKER_LEGACY_STATE_SECRET", "legacy-recovery-only")
     assert invoke("check-artifacts", distributions) == 0
     builds = [command for command in remote["commands"] if command[:2] == ["uv", "build"]]
     assert len(builds) == 4
@@ -991,7 +1025,7 @@ def test_exact_sdists_build_and_local_wheels_install_before_publication(
     command, options = remote["install"]
     assert command.count("--with") == 4
     assert any("data-designer[slurm] @ file:" in argument for argument in command)
-    assert "KITMAKER_API_TOKEN" not in options["env"]
+    assert {"KITMAKER_API_TOKEN", "KITMAKER_STATE_SECRET", "KITMAKER_LEGACY_STATE_SECRET"}.isdisjoint(options["env"])
     assert not remote["assets"] and not remote["posts"]
 
 
@@ -1031,7 +1065,7 @@ def test_release_workflow_protects_publication_and_orders_follow_up_jobs() -> No
     assert jobs["publish"]["uses"].endswith("kitmaker.yml@main")
     assert "== 'validate'" in jobs["validate"]["if"] and "== 'publish'" in jobs["validate"]["if"]
     assert "id-token" not in reusable["jobs"]["kitmaker"]["permissions"]
-    assert reusable["jobs"]["kitmaker"]["if"] == "github.ref == 'refs/heads/main'"
+    assert "github.ref == 'refs/heads/main'" in reusable["jobs"]["authorize"]["if"]
     assert not any("vault" in step.get("uses", "") for step in reusable["jobs"]["kitmaker"]["steps"])
     token_steps = [
         step for step in reusable["jobs"]["kitmaker"]["steps"] if "KITMAKER_API_TOKEN" in step.get("env", {})
@@ -1054,6 +1088,92 @@ def test_release_workflow_protects_publication_and_orders_follow_up_jobs() -> No
         first_job = next(iter(follow_up["jobs"].values()))
         assert RELEASE.KITMAKER_MANAGED in first_job["if"]
         assert "release_tag" in follow_up["on"]["workflow_dispatch"]["inputs"]
+
+
+def test_draft_preparation_and_testpypi_use_only_hosted_runners() -> None:
+    workflows = ROOT / ".github/workflows"
+    jobs = yaml.load((workflows / "release.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    reusable = yaml.load((workflows / "kitmaker.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    for name in ("resolve", "build", "github-assets", "test-pypi", "test-pypi-verify"):
+        assert jobs[name]["runs-on"] == "ubuntu-latest"
+        assert "KITMAKER_STATE_SECRET" not in str(jobs[name])
+        assert "secrets.KITMAKER_API_TOKEN" not in str(jobs[name])
+    for name in ("preflight", "build-seal"):
+        assert jobs[name]["uses"].endswith("kitmaker.yml@main")
+        assert jobs[name]["with"]["mode"] == "${{ needs.resolve.outputs.mode }}"
+
+    authorize = reusable["authorize"]
+    prepare = reusable["prepare"]
+    portal = reusable["kitmaker"]
+    assert authorize["runs-on"] == prepare["runs-on"] == "ubuntu-latest"
+    assert prepare["needs"] == portal["needs"] == "authorize"
+    assert "inputs.mode == 'prepare'" in prepare["if"]
+    assert "inputs.mode != 'prepare'" in portal["if"]
+    assert "KITMAKER_RUNNER" in portal["runs-on"]
+    assert prepare["environment"] == "kitmaker"
+    assert "secrets." not in str(authorize)
+    assert "secrets.KITMAKER_STATE_SECRET" in str(prepare)
+    for job in (prepare, portal):
+        assert job["env"]["SOURCE_REF"] == "${{ needs.authorize.outputs.commit }}"
+        steps = job["steps"]
+        approval = next(i for i, step in enumerate(steps) if step.get("id") == "approved")
+        assert all("secrets." not in str(step) for step in steps[: approval + 1])
+        assert any("secrets." in str(step) for step in steps[approval + 1 :])
+        assert any(
+            step.get("env", {}).get("RELEASE_SOURCE_SHA") == "${{ steps.approved.outputs.commit }}" for step in steps
+        )
+    for name in ("KITMAKER_API_TOKEN", "KITMAKER_LEGACY_STATE_SECRET", "KITMAKER_CONFIG", "discover-projects"):
+        assert name not in str(prepare)
+    assert "build-seal" in jobs["test-pypi"]["needs"]
+
+
+@pytest.mark.parametrize(
+    "mode,operation,expected_command",
+    [
+        ("prepare", "preflight", "resolve"),
+        ("prepare", "seal-artifacts", "authorize-seal"),
+        ("prepare", "publish", None),
+        ("prepare", "record-uuid", None),
+        ("publish", "preflight", "resolve"),
+        ("publish", "seal-artifacts", "resolve"),
+        ("", "publish", "resolve"),
+        ("", "validate", "resolve"),
+        ("", "record-uuid", "resolve"),
+        ("validate", "publish", None),
+        ("unexpected", "preflight", None),
+    ],
+)
+def test_reusable_workflow_authorizes_the_release_before_scheduling_a_runner(
+    mode: str, operation: str, expected_command: str | None, tmp_path: Path
+) -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/kitmaker.yml").read_text())
+    step = next(step for step in workflow["jobs"]["authorize"]["steps"] if step.get("id") == "approved")
+    uv = tmp_path / "uv"
+    uv.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    uv.chmod(0o755)
+    result = subprocess.run(
+        ["/bin/bash", "-e", "-c", step["run"]],
+        env={
+            "PATH": str(tmp_path),
+            "VERSION": VERSION,
+            "RELEASE_TAG": f"v{VERSION}",
+            "RELEASE_MODE": mode,
+            "OPERATION": operation,
+            "SOURCE_REF": COMMIT,
+        },
+        capture_output=True,
+        text=True,
+    )
+    if expected_command is None:
+        assert result.returncode != 0
+        assert "scripts/github_release.py" not in result.stdout
+    else:
+        assert result.returncode == 0, result.stderr
+        args = result.stdout.splitlines()
+        assert args[:5] == ["run", "--script", "scripts/github_release.py", expected_command, VERSION]
+        assert args[args.index("--source-ref") + 1] == COMMIT
+        if expected_command == "resolve":
+            assert args[args.index("--mode") + 1] == (mode or operation) and "--read-only" in args
 
 
 def test_release_make_command_defaults_to_draft_preparation() -> None:
@@ -1204,27 +1324,28 @@ def test_rejection_bytes_cannot_be_replayed_under_another_attempt(
 
 
 @pytest.mark.parametrize("problem", ["owner_email", "name", "id", "access"])
-def test_prepare_preflight_checks_all_configured_projects_before_building(
+def test_published_preflight_checks_all_configured_projects(
     problem: str, distributions: Path, remote: dict[str, Any]
 ) -> None:
+    publish_draft(distributions, remote)
+    digest = hashlib.sha256(remote["assets"][RELEASE.MANIFEST]).hexdigest()
     if problem == "access":
         remote["inaccessible_projects"].add(4)
     else:
         remote["project_overrides"][4] = {problem: 999 if problem == "id" else "different"}
-    assert invoke("preflight", distributions, "--mode", "prepare") == 1
-    assert not remote["posts"] and not remote["assets"]
-    jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())["jobs"]
-    assert "preflight" in jobs["build"]["needs"]
-    assert jobs["preflight"]["uses"].endswith("kitmaker.yml@main")
-    assert jobs["preflight"]["with"]["operation"] == "preflight"
+    assert invoke("preflight", distributions, "--mode", "publish", "--manifest-sha256", digest) == 1
+    assert any(command[-1] == f"{RELEASE.portal.API}/projects" for command in remote["commands"])
+    assert not remote["posts"]
 
 
 @pytest.mark.parametrize(
-    "change,expected", [("none", 0), ("different_saved_manifest", 1), ("removed", 1), ("appeared", 1)]
+    "change,expected", [("none", 0), ("different_saved_manifest", 1), ("removed", 1), ("appeared", 1), ("wrong_key", 1)]
 )
 def test_preflight_binds_the_saved_prepared_manifest_to_its_build_seal(
-    change: str, expected: int, distributions: Path, remote: dict[str, Any]
+    change: str, expected: int, distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.delenv("KITMAKER_CONFIG")
+    monkeypatch.delenv("KITMAKER_API_TOKEN")
     assert invoke("stage", distributions) == 0
     seal_build(distributions)
     sealed = remote["assets"][RELEASE.MANIFEST]
@@ -1243,8 +1364,58 @@ def test_preflight_binds_the_saved_prepared_manifest_to_its_build_seal(
         remote["assets"].update(assets)
     preflight = distributions / "preflight-runner"
     digest = outputs.get("manifest_sha256", "")
+    if change == "wrong_key":
+        monkeypatch.setenv("KITMAKER_STATE_SECRET", "wrong-state-key")
+        monkeypatch.setenv("KITMAKER_LEGACY_STATE_SECRET", STATE_KEY)
     assert invoke("preflight", preflight, "--mode", "prepare", "--manifest-sha256", digest) == expected
-    assert not remote["posts"]
+    assert not any(command[0] == "curl" for command in remote["commands"])
+
+
+def test_preparation_needs_only_github_until_a_maintainer_publishes_the_draft(
+    distributions: Path, remote: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with monkeypatch.context() as hosted:
+        hosted.delenv("KITMAKER_API_TOKEN")
+        hosted.delenv("KITMAKER_CONFIG")
+        assert invoke("resolve", distributions) == 0
+        assert invoke("preflight", distributions, "--mode", "prepare") == 0
+        assert invoke("check-artifacts", distributions) == 0
+        assert invoke("stage", distributions) == 0
+        assert invoke("authorize-seal", distributions, "--source-ref", COMMIT) == 0
+        seal_build(distributions)
+        assert remote["info"]["draft"] and RELEASE.BUILD_SEAL in remote["assets"]
+        assert not any(command[0] == "curl" for command in remote["commands"])
+
+    remote["info"]["draft"] = False
+    runner = distributions / "publication-runner"
+    assert invoke("reuse", runner) == 0
+    digest = hashlib.sha256((runner / RELEASE.MANIFEST).read_bytes()).hexdigest()
+    assert invoke("discover-projects", runner) == 0
+    assert invoke("preflight", runner, "--mode", "publish", "--manifest-sha256", digest) == 0
+    assert invoke("publish", runner, "--manifest-sha256", digest) == 0
+    assert [post["payload"][0]["upload"] for post in remote["posts"]] == [False] * 4 + [True] * 4
+
+
+@pytest.mark.parametrize("operation", ["preflight", "seal-artifacts"])
+def test_fresh_prepare_refuses_to_fall_back_to_publication_secrets(
+    operation: str,
+    distributions: Path,
+    remote: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("KITMAKER_STATE_SECRET")
+    monkeypatch.setenv("KITMAKER_LEGACY_STATE_SECRET", "old-key-for-recovery-only")
+    monkeypatch.delenv("KITMAKER_CONFIG")
+    args = ["--mode", "prepare"]
+    if operation == "seal-artifacts":
+        assert invoke("stage", distributions) == 0
+        digest = hashlib.sha256(remote["assets"][RELEASE.MANIFEST]).hexdigest()
+        args.extend(["--create-seal", "--manifest-sha256", digest])
+    assert invoke(operation, distributions, *args) == 1
+    assert "KITMAKER_STATE_SECRET" in capsys.readouterr().err
+    assert not any(command[0] == "curl" for command in remote["commands"])
+    assert RELEASE.BUILD_SEAL not in remote["assets"]
 
 
 def test_prepare_preflight_is_read_only_and_supports_a_new_draft_tag(
@@ -1673,9 +1844,9 @@ def test_workflow_discovers_configuration_with_only_the_environment_token() -> N
     assert 'discover-projects "$VERSION"' in discovery["run"]
     assert '"$GITHUB_ENV"' in discovery["run"]
     assert "KITMAKER_CONFIG_JSON" not in (ROOT / ".github/workflows/kitmaker.yml").read_text()
-    authorization = next(step for step in steps if step.get("id") == "approved")
+    assert workflow["jobs"]["kitmaker"]["needs"] == "authorize"
     operation = next(step for step in steps if step.get("name", "").startswith("Check access, recover"))
-    assert steps.index(authorization) < steps.index(discovery) < steps.index(operation)
+    assert steps.index(discovery) < steps.index(operation)
     assert steps[-1]["if"] == "always()" and "kitmaker-projects.json" in steps[-1]["run"]
 
 

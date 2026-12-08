@@ -105,6 +105,7 @@ jobs:
           path: ${{ runner.temp }}/release-distributions/
           if-no-files-found: error
 
+  # Draft preflight checks GitHub and the build seal. Portal access is checked after publication.
   preflight:
     if: needs.resolve.outputs.mode != 'record-uuid'
     needs: resolve
@@ -131,6 +132,7 @@ jobs:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
       operation: record-uuid
+      mode: record-uuid
       artifact: ${{ inputs.artifact || '' }}
       receipt: ${{ inputs.receipt || '' }}
       validation_attempt: ${{ inputs.validation_attempt || '1' }}
@@ -315,6 +317,7 @@ jobs:
       version: ${{ needs.resolve.outputs.version }}
       artifact: ${{ inputs.artifact || '' }}
       operation: validate
+      mode: validate
       validation_attempt: ${{ inputs.validation_attempt || '1' }}
       publication_attempt: ${{ inputs.publication_attempt || '1' }}
       manifest_sha256: ${{ needs.build.outputs.manifest_sha256 }}
@@ -331,6 +334,7 @@ jobs:
       version: ${{ needs.resolve.outputs.version }}
       artifact: ${{ inputs.artifact || '' }}
       operation: publish
+      mode: publish
       validation_attempt: ${{ inputs.validation_attempt || '1' }}
       publication_attempt: ${{ inputs.publication_attempt || '1' }}
       manifest_sha256: ${{ needs.build.outputs.manifest_sha256 }}

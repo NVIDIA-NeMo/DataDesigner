@@ -1,8 +1,8 @@
 name: Kitmaker publication
 
 # Store KITMAKER_API_TOKEN as an environment secret in kitmaker.
-# Optional KITMAKER_STATE_SECRET authenticates build seals and encrypts recovery UUIDs.
-# Retain its original value across token rotation for all older release validation/retries.
+# Store a separate, stable KITMAKER_STATE_SECRET in the same environment for build seals and recovery UUIDs.
+# KITMAKER_LEGACY_STATE_SECRET can preserve older records on the publication runner during key migration.
 # Configure environment kitmaker for the main branch ONLY, without reviewers/timers.
 # The release request workflow hands publication to protected-main automation.
 # Project IDs and the human owner email are discovered from Portal using the token.
@@ -26,7 +26,6 @@ on:
         type: string
       mode:
         type: string
-        default: validate
       source_ref:
         type: string
         default: ""
@@ -49,25 +48,30 @@ on:
 permissions: {}
 
 jobs:
-  kitmaker:
+  authorize:
     if: github.ref == 'refs/heads/main'
-    runs-on: ${{ vars.KITMAKER_RUNNER || 'linux-amd64-cpu4' }}
-    environment: kitmaker
-    timeout-minutes: 600
+    runs-on: ubuntu-latest
+    env:
+      SOURCE_REF: ${{ inputs.source_ref }}
+    outputs:
+      commit: ${{ steps.approved.outputs.commit }}
     permissions:
       actions: read
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout-main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - &setup-uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.4"
           python-version: "3.11"
-      - name: Authorize the maintainer and release using trusted automation
+      - &authorize-release
+        name: Authorize the maintainer and release using trusted automation
         id: approved
         env:
           GH_TOKEN: ${{ github.token }}
@@ -75,17 +79,67 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
           OPERATION: ${{ inputs.operation }}
           RELEASE_MODE: ${{ inputs.mode }}
-          SOURCE_REF: ${{ inputs.source_ref }}
         run: |
           if [ "$RELEASE_TAG" != "v$VERSION" ]; then echo "::error::Release tag/version mismatch"; exit 1; fi
-          case "$OPERATION" in preflight|validate|publish|record-uuid|seal-artifacts) ;; *) echo "::error::Invalid operation"; exit 1 ;; esac
-          mode=validate
-          if [ "$OPERATION" = preflight ]; then mode="$RELEASE_MODE"; fi
-          if [ "$OPERATION" = seal-artifacts ]; then
-            uv run --script scripts/github_release.py authorize-seal "$VERSION" --source-ref "$SOURCE_REF"
-          else
-            uv run --script scripts/github_release.py resolve "$VERSION" --mode "$mode" --source-ref "$SOURCE_REF" --read-only
-          fi
+          case "$RELEASE_MODE:$OPERATION" in
+            prepare:seal-artifacts)
+              # The maintainer can publish the draft between staging and sealing.
+              exec uv run --script scripts/github_release.py authorize-seal "$VERSION" --source-ref "$SOURCE_REF"
+              ;;
+            prepare:preflight) ;;
+            publish:preflight|publish:seal-artifacts|publish:publish) ;;
+            validate:preflight|validate:seal-artifacts|validate:validate) ;;
+            record-uuid:record-uuid) ;;
+            # Earlier release workflows omit the mode on publication, validation and recovery.
+            :publish|:validate|:record-uuid) RELEASE_MODE="$OPERATION" ;;
+            :preflight|:seal-artifacts) RELEASE_MODE=validate ;;
+            *) echo "::error::Unsupported release mode and operation"; exit 1 ;;
+          esac
+          uv run --script scripts/github_release.py resolve "$VERSION" --mode "$RELEASE_MODE" --source-ref "$SOURCE_REF" --read-only
+
+  prepare:
+    needs: authorize
+    if: github.ref == 'refs/heads/main' && inputs.mode == 'prepare'
+    runs-on: ubuntu-latest
+    environment: kitmaker
+    env:
+      SOURCE_REF: ${{ needs.authorize.outputs.commit }}
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - *checkout-main
+      - *setup-uv
+      - *authorize-release
+      - name: Authenticate the draft build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KITMAKER_STATE_SECRET: ${{ secrets.KITMAKER_STATE_SECRET }}
+          VERSION: ${{ inputs.version }}
+          OPERATION: ${{ inputs.operation }}
+          RELEASE_SOURCE_SHA: ${{ steps.approved.outputs.commit }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+          CREATE_SEAL: ${{ inputs.create_seal }}
+        run: |
+          args=(--mode prepare --source-ref "$RELEASE_SOURCE_SHA" --manifest-sha256 "$MANIFEST_SHA256")
+          if [ "$CREATE_SEAL" = true ]; then args+=(--create-seal); fi
+          uv run --script scripts/github_release.py "$OPERATION" "$VERSION" "${args[@]}"
+
+  kitmaker:
+    needs: authorize
+    if: github.ref == 'refs/heads/main' && inputs.mode != 'prepare'
+    runs-on: ${{ vars.KITMAKER_RUNNER || 'linux-amd64-cpu4' }}
+    environment: kitmaker
+    timeout-minutes: 600
+    env:
+      SOURCE_REF: ${{ needs.authorize.outputs.commit }}
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - *checkout-main
+      - *setup-uv
+      - *authorize-release
       - name: Discover Portal projects and owner using the stored token
         env:
           KITMAKER_API_TOKEN: ${{ secrets.KITMAKER_API_TOKEN }}
@@ -99,10 +153,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KITMAKER_API_TOKEN: ${{ secrets.KITMAKER_API_TOKEN }}
           KITMAKER_STATE_SECRET: ${{ secrets.KITMAKER_STATE_SECRET }}
+          KITMAKER_LEGACY_STATE_SECRET: ${{ secrets.KITMAKER_LEGACY_STATE_SECRET }}
           VERSION: ${{ inputs.version }}
           OPERATION: ${{ inputs.operation }}
-          RELEASE_MODE: ${{ inputs.mode }}
-          SOURCE_REF: ${{ inputs.source_ref }}
+          RELEASE_MODE: ${{ steps.approved.outputs.mode }}
           RECEIPT: ${{ inputs.receipt }}
           PUBLICATION_ATTEMPT: ${{ inputs.publication_attempt }}
           ARTIFACT: ${{ inputs.artifact }}
