@@ -259,8 +259,57 @@ def test_only_confirmed_post_rejections_allow_another_attempt(
     with pytest.raises(RELEASE.ReleaseError) as exc:
         RELEASE.api_request("projects/1/releases" if is_post else "status/uuid", TOKEN, {} if is_post else None)
     assert isinstance(exc.value, RELEASE.RequestRejected) is rejected
+    assert exc.value.http_status == (http_status if exit_code == 22 else 0)
     assert TOKEN not in str(exc.value)
     assert "--write-out" in request.call_args.args[0]
+
+
+def test_ferry_renews_identity_for_submission_and_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    issuer = "https://issuer.example/oidc?api-version=2.0"
+    monkeypatch.setenv("KITMAKER_FERRY", "true")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", issuer)
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "issuer-credential")
+    request = Mock(
+        side_effect=[
+            subprocess.CompletedProcess([], 0, '{"value":"first-identity"}', ""),
+            subprocess.CompletedProcess([], 0, '{"release_uuid":"test-id"}', ""),
+            subprocess.CompletedProcess([], 0, '{"value":"second-identity"}', ""),
+            subprocess.CompletedProcess([], 0, '{"status":"completed"}', ""),
+        ]
+    )
+    monkeypatch.setattr(RELEASE.subprocess, "run", request)
+
+    assert RELEASE.api_request("projects/1/releases", TOKEN, {"payload": []}) == {"release_uuid": "test-id"}
+    assert RELEASE.api_request("status/test-id", TOKEN) == {"status": "completed"}
+
+    mint, submit, refresh, poll = request.call_args_list
+    for call in (mint, refresh):
+        assert call.args[0][-1] == f"{issuer}&audience=charon.nvidia.com"
+        assert call.kwargs["input"] == "Authorization: Bearer issuer-credential\n"
+        assert "issuer-credential" not in call.args[0]
+    for call, path, identity in (
+        (submit, "projects/1/releases", "first-identity"),
+        (poll, "status/test-id", "second-identity"),
+    ):
+        assert call.args[0][-1] == f"{RELEASE.FERRY_API}/{path}"
+        assert TOKEN not in " ".join(call.args[0]) and identity not in " ".join(call.args[0])
+        assert f"Authorization: Bearer {TOKEN}\n" in call.kwargs["input"]
+        assert f"X-Charon-GHA-Token: {identity}\n" in call.kwargs["input"]
+
+
+def test_oidc_failure_leaves_no_submission_intent(
+    prepared: Path, project_config: dict[str, Any], curl: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KITMAKER_FERRY", "true")
+    monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", raising=False)
+    checkpoint = Mock()
+
+    with pytest.raises(RELEASE.ReleaseError, match="id-token: write"):
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False, checkpoint=checkpoint)
+
+    checkpoint.assert_not_called()
+    assert not curl["posts"]
+    assert not list(prepared.glob("*-dry-run.json"))
 
 
 @pytest.mark.parametrize("token", ["", "invalid\ntoken", 'invalid"token', "invalid\\token"])

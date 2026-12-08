@@ -112,6 +112,7 @@ jobs:
     permissions:
       actions: read
       contents: write
+      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -127,6 +128,7 @@ jobs:
     permissions:
       actions: read
       contents: write
+      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -293,6 +295,7 @@ jobs:
     permissions:
       actions: read
       contents: write
+      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -310,6 +313,7 @@ jobs:
     permissions:
       actions: read
       contents: write
+      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -326,6 +330,7 @@ jobs:
     permissions:
       actions: read
       contents: write
+      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}

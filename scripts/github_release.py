@@ -658,6 +658,23 @@ def check_access() -> None:
     print("Runner authenticated to Kitmaker Portal successfully.")
 
 
+def probe_ferry() -> None:
+    """Verify the Ferry grant without creating release records."""
+    if os.environ.get("KITMAKER_FERRY") != "true":
+        raise portal.ReleaseError("Run the probe through a Ferry tunnel.")
+    discover_projects()
+    token = os.environ["KITMAKER_API_TOKEN"]
+    for method, path in (("OPTIONS", "projects"), ("GET", "auth/status")):
+        try:
+            portal.api_request(path, token, method=method)
+        except portal.PortalHTTPError as exc:
+            if exc.http_status == 403:
+                continue
+            raise
+        raise portal.ReleaseError(f"Ferry allowed an ungranted request: {method} /{path}")
+    print("Ferry verified access to all four Kitmaker projects and denied the ungranted method and path.")
+
+
 def original_request_matches(original: dict[str, Any], identity: dict[str, Any]) -> bool:
     """Match the authenticated original payload, including the publication phase."""
     payload = original.get("payload")
@@ -1172,6 +1189,7 @@ def main(argv: list[str] | None = None) -> int:
             "reuse",
             "check-access",
             "discover-projects",
+            "probe-ferry",
             "preflight",
             "check-artifacts",
             "verify-testpypi",
@@ -1184,7 +1202,7 @@ def main(argv: list[str] | None = None) -> int:
             "record-uuid",
         ],
     )
-    parser.add_argument("version")
+    parser.add_argument("version", nargs="?")
     parser.add_argument("--artifact", help="Recovery: only this exact missing filename")
     parser.add_argument("--receipt", help="Recovery: local receipt path relative to the release directory")
     parser.add_argument("--uuid", help="Recovery: original UUID confirmed in Portal, never a new request")
@@ -1203,8 +1221,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
+        if args.operation == "probe-ferry":
+            probe_ferry()
+            return 0
         if (
-            not VERSION.fullmatch(args.version)
+            not VERSION.fullmatch(args.version or "")
             or not 0 < args.timeout < float("inf")
             or args.validation_attempt < 1
             or args.publication_attempt < 1
