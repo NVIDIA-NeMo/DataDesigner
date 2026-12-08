@@ -981,6 +981,67 @@ def test_portal_preflight_requires_no_public_release(distributions: Path, remote
     assert not remote["info"] and not remote["assets"] and not remote["posts"]
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        ("GET", "projects/7823/releases", 403, ""),
+        ("POST", "projects/7823/releases", 403, ""),
+        ("POST", "projects/7823/releases", 202, "{}"),
+        ("GET", "status/00000000-0000-0000-0000-000000000001", 404, "{}"),
+        ("OPTIONS", "projects", 204, ""),
+        ("GET", "auth/status", 401, '{"detail":"Not authenticated"}'),
+    ],
+)
+def test_ferry_probe_checks_routes_without_portal_credentials(
+    failure: tuple[str, str, int, str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KITMAKER_FERRY", "true")
+    monkeypatch.setenv("KITMAKER_API_TOKEN", TOKEN)
+    monkeypatch.setattr(RELEASE, "uuid4", lambda: UUID(int=1))
+    monkeypatch.setattr(RELEASE.portal, "ferry_identity", lambda: "ferry-identity")
+    requested = []
+
+    def request(command: list[str], *, input: str, **kwargs: Any) -> subprocess.CompletedProcess:
+        assert command[:2] == ["curl", "--disable"]
+        assert "Authorization:" not in input
+        assert "--data-binary" not in command
+        assert "X-Charon-GHA-Token: ferry-identity\n" in input
+        assert command[-1].startswith(RELEASE.portal.FERRY_API)
+        method = command[command.index("--request") + 1] if "--request" in command else "GET"
+        path = command[-1].removeprefix(f"{RELEASE.portal.FERRY_API}/")
+        requested.append((method, path))
+        if failure and (method, path) == failure[:2]:
+            status, body = failure[2:]
+        elif path.startswith("status/"):
+            status, body = 404, '{"detail":"Release not found"}'
+        elif method == "OPTIONS" or path == "auth/status":
+            status, body = 403, ""
+        else:
+            status, body = 401, '{"detail":"Authentication required"}'
+        return subprocess.CompletedProcess(
+            command, 22 if status >= 400 else 0, body, f"\nKITMAKER_HTTP_STATUS:{status}\n"
+        )
+
+    monkeypatch.setattr(RELEASE.portal.subprocess, "run", request)
+
+    assert RELEASE.main(["probe-ferry"]) == (1 if failure else 0)
+    if failure:
+        assert requested[-1] == failure[:2]
+    else:
+        assert requested == [
+            ("GET", "projects"),
+            *(
+                (method, f"projects/{project_id}{suffix}")
+                for project_id in range(7822, 7826)
+                for method, suffix in (("GET", ""), ("GET", "/releases"), ("POST", "/releases"))
+            ),
+            ("GET", f"status/{UUID(int=1)}"),
+            ("OPTIONS", "projects"),
+            ("GET", "auth/status"),
+        ]
+
+
 def test_exact_sdists_build_and_local_wheels_install_before_publication(
     distributions: Path, remote: dict[str, Any]
 ) -> None:
@@ -1030,8 +1091,21 @@ def test_release_workflow_protects_publication_and_orders_follow_up_jobs() -> No
     assert reusable["jobs"]["kitmaker"]["environment"] == "kitmaker"
     assert jobs["publish"]["uses"].endswith("kitmaker.yml@main")
     assert "== 'validate'" in jobs["validate"]["if"] and "== 'publish'" in jobs["validate"]["if"]
-    assert "id-token" not in reusable["jobs"]["kitmaker"]["permissions"]
-    assert reusable["jobs"]["kitmaker"]["if"] == "github.ref == 'refs/heads/main'"
+    for name in ("preflight", "recover", "build-seal", "validate", "publish"):
+        assert jobs[name]["permissions"]["id-token"] == "write"
+    kitmaker, probe = (reusable["jobs"][name] for name in ("kitmaker", "probe"))
+    assert "workflow_dispatch" in reusable["on"]
+    assert "inputs.operation != ''" in kitmaker["if"]
+    assert "inputs.operation == ''" in probe["if"]
+    for job in (kitmaker, probe):
+        assert "github.ref == 'refs/heads/main'" in job["if"]
+        assert "github.repository == 'NVIDIA-NeMo/DataDesigner'" in job["if"]
+    assert kitmaker["permissions"]["id-token"] == "write"
+    assert probe["permissions"] == {"contents": "read", "id-token": "write"}
+    assert kitmaker["env"]["FERRY_PROXY"] == "ext-nv-prd-apps.teleport.sh:443"
+    assert probe["env"]["FERRY_PROXY"] == "ext-nv-stg-apps.teleport.sh:443"
+    assert "KITMAKER_FERRY_ENABLED" in kitmaker["runs-on"]
+    assert next(step for step in probe["steps"] if step.get("name") == "Start Ferry tunnel") in kitmaker["steps"]
     assert not any("vault" in step.get("uses", "") for step in reusable["jobs"]["kitmaker"]["steps"])
     token_steps = [
         step for step in reusable["jobs"]["kitmaker"]["steps"] if "KITMAKER_API_TOKEN" in step.get("env", {})
@@ -1427,13 +1501,13 @@ def test_stable_slurm_waits_for_the_exact_base_version_to_be_available(
     original = RELEASE.portal.api_request
     base_available = False
 
-    def request(path: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    def request(path: str, token: str, payload: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]:
         nonlocal base_available
         if payload and payload["project_name"] == "data-designer-slurm" and payload["payload"][0]["upload"]:
             if not base_available:
                 raise RELEASE.portal.RequestRejected(400)
             assert all(f"data_designer_slurm-{VERSION}" in item["url"] for item in payload["payload"])
-        response = original(path, token, payload)
+        response = original(path, token, payload, **kwargs)
         if path.startswith("status/") and RELEASE.portal.is_terminal(response):
             submission = remote["posts"][UUID(path.split("/")[-1]).int - 1]
             if submission["project_name"] == "data-designer" and submission["payload"][0]["upload"]:

@@ -25,7 +25,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import kitmaker_release as portal
 from cryptography.fernet import Fernet, InvalidToken
@@ -658,6 +658,26 @@ def check_access() -> None:
     print("Runner authenticated to Kitmaker Portal successfully.")
 
 
+def probe_ferry() -> None:
+    """Verify Ferry routing without a Portal credential."""
+    if os.environ.get("KITMAKER_FERRY") != "true":
+        raise portal.ReleaseError("Run the probe through a Ferry tunnel.")
+
+    # These exact project IDs are in the Ferry tenant grant.
+    auth_required = (401, "Authentication required")
+    portal.api_request("projects", None, expected_error=auth_required)
+    for project_id in (7822, 7823, 7824, 7825):
+        project = f"projects/{project_id}"
+        portal.api_request(project, None, expected_error=auth_required)
+        portal.api_request(f"{project}/releases", None, expected_error=auth_required)
+        # The POST has no Portal token or release payload.
+        portal.api_request(f"{project}/releases", None, method="POST", expected_error=auth_required)
+    portal.api_request(f"status/{uuid4()}", None, expected_error=(404, "Release not found"))
+    portal.api_request("projects", None, method="OPTIONS", expected_error=(403, None))
+    portal.api_request("auth/status", None, expected_error=(403, None))
+    print("Staging Ferry forwarded discovery, release GET and POST, and status requests and denied ungranted requests.")
+
+
 def original_request_matches(original: dict[str, Any], identity: dict[str, Any]) -> bool:
     """Match the authenticated original payload, including the publication phase."""
     payload = original.get("payload")
@@ -1172,6 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
             "reuse",
             "check-access",
             "discover-projects",
+            "probe-ferry",
             "preflight",
             "check-artifacts",
             "verify-testpypi",
@@ -1184,7 +1205,7 @@ def main(argv: list[str] | None = None) -> int:
             "record-uuid",
         ],
     )
-    parser.add_argument("version")
+    parser.add_argument("version", nargs="?")
     parser.add_argument("--artifact", help="Recovery: only this exact missing filename")
     parser.add_argument("--receipt", help="Recovery: local receipt path relative to the release directory")
     parser.add_argument("--uuid", help="Recovery: original UUID confirmed in Portal, never a new request")
@@ -1203,8 +1224,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
+        if args.operation == "probe-ferry":
+            probe_ferry()
+            return 0
         if (
-            not VERSION.fullmatch(args.version)
+            not VERSION.fullmatch(args.version or "")
             or not 0 < args.timeout < float("inf")
             or args.validation_attempt < 1
             or args.publication_attempt < 1

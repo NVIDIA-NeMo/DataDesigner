@@ -1,4 +1,5 @@
-name: Kitmaker publication
+name: Kitmaker Portal
+run-name: ${{ inputs.operation || 'Probe Kitmaker through staging Ferry' }}
 
 # Store KITMAKER_API_TOKEN as an environment secret in kitmaker.
 # Optional KITMAKER_STATE_SECRET authenticates build seals and encrypts recovery UUIDs.
@@ -6,10 +7,11 @@ name: Kitmaker publication
 # Configure environment kitmaker for the main branch ONLY, without reviewers/timers.
 # The release request workflow hands publication to protected-main automation.
 # Project IDs and the human owner email are discovered from Portal using the token.
-# KITMAKER_RUNNER: authorized NVIDIA runner label (default linux-amd64-cpu4).
-# The runner needs Python 3.11+, gh, curl, NVIDIA CA trust and access to Portal.
+# KITMAKER_FERRY_ENABLED: set true after the production Ferry grant is deployed.
+# KITMAKER_RUNNER: direct-access runner label (default linux-amd64-cpu4) before cutover.
 
 on:
+  workflow_dispatch:
   workflow_call:
     inputs:
       tag:
@@ -50,20 +52,26 @@ permissions: {}
 
 jobs:
   kitmaker:
-    if: github.ref == 'refs/heads/main'
-    runs-on: ${{ vars.KITMAKER_RUNNER || 'linux-amd64-cpu4' }}
+    if: github.repository == 'NVIDIA-NeMo/DataDesigner' && github.ref == 'refs/heads/main' && inputs.operation != ''
+    runs-on: ${{ vars.KITMAKER_FERRY_ENABLED == 'true' && 'ubuntu-latest' || vars.KITMAKER_RUNNER || 'linux-amd64-cpu4' }}
     environment: kitmaker
-    timeout-minutes: 600
+    timeout-minutes: ${{ vars.KITMAKER_FERRY_ENABLED == 'true' && 360 || 600 }}
+    env:
+      KITMAKER_FERRY: ${{ vars.KITMAKER_FERRY_ENABLED == 'true' && 'true' || 'false' }}
+      FERRY_PROXY: ext-nv-prd-apps.teleport.sh:443
     permissions:
       actions: read
       contents: write
+      id-token: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout-main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - &setup-uv
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: "0.13.4"
           python-version: "3.11"
@@ -85,6 +93,37 @@ jobs:
             uv run --script scripts/github_release.py authorize-seal "$VERSION" --source-ref "$SOURCE_REF"
           else
             uv run --script scripts/github_release.py resolve "$VERSION" --mode "$mode" --source-ref "$SOURCE_REF" --read-only
+          fi
+      - &start-ferry
+        name: Start Ferry tunnel
+        if: env.KITMAKER_FERRY == 'true'
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=teleport-v18.11.13-linux-amd64-bin.tar.gz
+          curl --fail --silent --show-error --max-time 180 \
+            --output "$archive" "https://cdn.teleport.dev/$archive"
+          printf '%s  %s\n' f007eec576d0bbbc60d80fb7a8d2e8f210b06cab3e98e8ede754d6ae32d55ce1 "$archive" | sha256sum --check
+          tar -xzf "$archive" teleport/tbot
+          cat > kitmaker-ferry.yaml <<YAML
+          version: v2
+          proxy_server: $FERRY_PROXY
+          diag_addr: 127.0.0.1:57263
+          onboarding:
+            join_method: github
+            token: charon-gha-runners
+          storage:
+            type: memory
+          outputs: []
+          services:
+            - type: application-tunnel
+              app_name: charon
+              listen: tcp://127.0.0.1:8888
+          YAML
+          ./teleport/tbot start -c kitmaker-ferry.yaml </dev/null > kitmaker-ferry.log 2>&1 &
+          if ! timeout 60 bash -c 'until curl -fsS --max-time 2 http://127.0.0.1:57263/readyz >/dev/null 2>&1; do sleep 1; done'; then
+            echo "::error::Ferry tunnel did not become ready."
+            exit 1
           fi
       - name: Discover Portal projects and owner using the stored token
         env:
@@ -120,3 +159,22 @@ jobs:
       - name: Remove temporary Portal configuration
         if: always()
         run: rm -f "$RUNNER_TEMP/kitmaker-projects.json"
+
+  probe:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.operation == '' &&
+      github.repository == 'NVIDIA-NeMo/DataDesigner' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      KITMAKER_FERRY: 'true'
+      FERRY_PROXY: ext-nv-stg-apps.teleport.sh:443
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *checkout-main
+      - *setup-uv
+      - *start-ferry
+      - name: Probe Kitmaker through staging Ferry
+        run: uv run --script scripts/github_release.py probe-ferry

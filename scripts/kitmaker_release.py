@@ -21,7 +21,10 @@ import sys
 import tarfile
 import time
 from collections.abc import Callable
+from datetime import UTC
 from email.parser import BytesParser
+from email.utils import parsedate_to_datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -30,22 +33,31 @@ from zipfile import BadZipFile, ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 API = "https://kitmaker-portal.nvidia.com/api/v0"
+FERRY_API = "http://127.0.0.1:8888/kitmaker-portal/api/v0"
 PROJECTS = ("data-designer-config", "data-designer-engine", "data-designer", "data-designer-slurm")
 REJECTED_HTTP_STATUSES = {400, 401, 403, 404, 422}
+CURL_STATUS = "%{stderr}\\nKITMAKER_HTTP_STATUS:%{http_code}\\nKITMAKER_RETRY_AFTER:%header{retry-after}\\n"
+CURL_STATUS_PATTERN = re.compile(r"\nKITMAKER_HTTP_STATUS:(\d{3})(?:\nKITMAKER_RETRY_AFTER:([^\n]*))?\n?$")
 
 
 class ReleaseError(Exception):
     """An actionable preparation, validation, or Portal error."""
 
 
-class RequestRejected(ReleaseError):
-    """A documented client error confirming that Portal did not accept a POST."""
+class PortalHTTPError(ReleaseError):
+    """A failed Portal request with a confirmed HTTP status, if available."""
 
     http_status: int
+    retry_after: str | None
 
-    def __init__(self, message: str, http_status: int) -> None:
+    def __init__(self, message: str, http_status: int, retry_after: str | None = None) -> None:
         super().__init__(message)
         self.http_status = http_status
+        self.retry_after = retry_after
+
+
+class RequestRejected(PortalHTTPError):
+    """A documented client error confirming that Portal did not accept a POST."""
 
 
 def validate_token(token: str) -> None:
@@ -163,9 +175,56 @@ def staged_url(base_url: str, filename: str) -> str:
     return url
 
 
-def api_request(path: str, token: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+def ferry_identity() -> str:
+    """Mint a fresh token so long-running Portal operations can keep polling."""
+    endpoint = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
+    credential = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
+    if not endpoint.startswith("https://") or not credential or "\r" in credential or "\n" in credential:
+        raise ReleaseError("Ferry requires a GitHub Actions job with id-token: write.")
+    separator = "&" if "?" in endpoint else "?"
+    result = subprocess.run(
+        [
+            "curl",
+            "--fail",
+            "--silent",
+            "--max-time",
+            "20",
+            "--header",
+            "@-",
+            "--write-out",
+            CURL_STATUS,
+            f"{endpoint}{separator}audience=charon.nvidia.com",
+        ],
+        input=f"Authorization: Bearer {credential}\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        match = CURL_STATUS_PATTERN.search(result.stderr)
+        status = int(match[1]) if match and result.returncode == 22 else 0
+        raise PortalHTTPError("Could not mint a GitHub OIDC token for Ferry.", status, match[2] if match else None)
+    try:
+        token = json.loads(result.stdout)["value"]
+    except (ValueError, KeyError, TypeError):
+        raise ReleaseError("GitHub returned an invalid OIDC token for Ferry.") from None
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", token):
+        raise ReleaseError("GitHub returned an invalid OIDC token for Ferry.")
+    return token
+
+
+def api_request(
+    path: str,
+    token: str | None,
+    payload: dict[str, Any] | None = None,
+    *,
+    method: str | None = None,
+    before_send: Callable[[], None] | None = None,
+    expected_error: tuple[int, str | None] | None = None,
+) -> dict[str, Any]:
     """Call Portal without exposing credentials in process arguments or release records."""
-    validate_token(token)
+    if token is not None:
+        validate_token(token)
     if path.startswith("status/") and os.environ.get("GITHUB_ACTIONS") == "true":
         print(f"::add-mask::{path.rsplit('/', 1)[-1]}", flush=True)
     command = [
@@ -178,27 +237,64 @@ def api_request(path: str, token: str, payload: dict[str, Any] | None = None) ->
         "--header",
         "@-",
         "--write-out",
-        "%{stderr}\\nKITMAKER_HTTP_STATUS:%{http_code}\\n",
+        CURL_STATUS,
     ]
+    if expected_error is not None:
+        command.insert(1, "--disable")
+    headers = "Content-Type: application/json\n"
+    if token is not None:
+        headers = f"Authorization: Bearer {token}\n{headers}"
+    base_url = API
+    oidc = ""
+    if os.environ.get("KITMAKER_FERRY") == "true":
+        oidc = ferry_identity()
+        headers += f"X-Charon-GHA-Token: {oidc}\n"
+        base_url = FERRY_API
+        command += ["--noproxy", "127.0.0.1"]
     if payload is not None:
         command += ["--request", "POST", "--data-binary", json.dumps(payload)]
+    elif method is not None:
+        command += ["--request", method]
+    if before_send is not None:
+        before_send()
     result = subprocess.run(
-        [*command, f"{API}/{path}"],
-        input=f"Authorization: Bearer {token}\nContent-Type: application/json\n",
+        [*command, f"{base_url}/{path}"],
+        input=headers,
         capture_output=True,
         text=True,
         check=False,
     )
-    output = result.stdout.replace(token, "<redacted>")
+    output = result.stdout.replace(token, "<redacted>") if token else result.stdout
+    if oidc:
+        output = output.replace(oidc, "<redacted>")
+    match = CURL_STATUS_PATTERN.search(result.stderr)
+    http_status = int(match[1]) if match else 0
+    if expected_error is not None:
+        expected_status, expected_detail = expected_error
+        if result.returncode != 22 or http_status != expected_status:
+            raise ReleaseError(
+                f"Ferry probe expected HTTP {expected_status} for {method or 'GET'} /{path}. "
+                f"Received HTTP {http_status or 'unknown'} (curl exit {result.returncode})."
+            )
+        if expected_detail is not None:
+            try:
+                response = json.loads(output)
+            except ValueError:
+                response = None
+            if response != {"detail": expected_detail}:
+                raise ReleaseError(f"Ferry probe received an unexpected HTTP {http_status} response for /{path}.")
+        return {}
     if result.returncode:
-        match = re.search(r"\nKITMAKER_HTTP_STATUS:(\d{3})\n?$", result.stderr)
-        http_status = int(match[1]) if match else 0
         stderr = result.stderr[: match.start()] if match else result.stderr
         details = stderr if os.environ.get("GITHUB_ACTIONS") == "true" else stderr + output
-        message = f"Portal request failed (HTTP {http_status or 'unknown'}): {details.replace(token, '<redacted>')}"
+        if token:
+            details = details.replace(token, "<redacted>")
+        if oidc:
+            details = details.replace(oidc, "<redacted>")
+        message = f"Portal request failed (HTTP {http_status or 'unknown'}): {details}"
         if payload is not None and result.returncode == 22 and http_status in REJECTED_HTTP_STATUSES:
             raise RequestRejected(message, http_status)
-        raise ReleaseError(message)
+        raise PortalHTTPError(message, http_status if result.returncode == 22 else 0, match[2] if match else None)
     response = json.loads(output)
     if payload is None and isinstance(response, list):
         if path == "projects":
@@ -238,13 +334,40 @@ def verify_staged_artifact(url: str, sha256: str) -> None:
         raise ReleaseError(f"Staged file is inaccessible or its SHA-256 differs: {url}")
 
 
+def retry_delay(retry_after: str | None, backoff: float) -> float:
+    """Use the Retry-After delay or date when the server provides one."""
+    if not retry_after:
+        return backoff
+    if re.fullmatch("[0-9]+", retry_after):
+        return float(retry_after)
+    try:
+        retry_at = parsedate_to_datetime(retry_after)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=UTC)
+        return max(0, retry_at.timestamp() - time.time())
+    except (ValueError, OverflowError):
+        return backoff
+
+
 def wait_for_release(
     uuid: str, token: str, receipt_path: Path, receipt: dict[str, Any], timeout: float, interval: float
 ) -> None:
     """Poll a saved UUID without resubmitting, including across unknown intermediate states."""
     deadline = time.monotonic() + timeout
+    retries = 0
     while time.monotonic() < deadline:
-        response = api_request(f"status/{uuid}", token)
+        try:
+            response = api_request(f"status/{uuid}", token)
+        except PortalHTTPError as exc:
+            transient = exc.http_status in {0, 408, 429} or 500 <= exc.http_status < 600
+            if not transient or retries == 3:
+                raise
+            retries += 1
+            delay = retry_delay(exc.retry_after, 2**retries) if exc.http_status == 429 else 2**retries
+            print("Temporary Kitmaker status request failure. Retrying the status check.", flush=True)
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+            continue
+        retries = 0
         receipt["response"] = response
         portal_status = response.get("status", "unknown")
         jobs = response.get("jobs", [])
@@ -390,6 +513,14 @@ def release(
             if dry.get("status") != "completed" or dry.get("identity") != dry_identity:
                 raise ReleaseError(f"Run --dry-run for these exact files, URLs and config first: {name}")
         requests.append((project_id, identity, publish_path if upload else dry_path))
+
+    def record_intent(path: Path, receipt: dict[str, Any]) -> None:
+        # An exclusive record prevents an interrupted POST from being blindly replayed.
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(receipt, stream, indent=2)
+        if checkpoint is not None:
+            checkpoint(path, receipt)
+
     for project_id, identity, path in requests:
         if restore is not None:
             restored = restore(path, identity)
@@ -432,13 +563,13 @@ def release(
             if upload:
                 guard_local_publication(directory, path, identity, token)
             receipt = {"identity": identity, "status": "submitting"}
-            # An exclusive record prevents an interrupted POST from being blindly replayed.
-            with path.open("x", encoding="utf-8") as stream:
-                json.dump(receipt, stream, indent=2)
-            if checkpoint is not None:
-                checkpoint(path, receipt)
             try:
-                response = api_request(f"projects/{project_id}/releases", token, identity["payload"])
+                response = api_request(
+                    f"projects/{project_id}/releases",
+                    token,
+                    identity["payload"],
+                    before_send=partial(record_intent, path, receipt),
+                )
             except RequestRejected as exc:
                 receipt.update(status="rejected", http_status=exc.http_status)
                 save_json(path, receipt)
