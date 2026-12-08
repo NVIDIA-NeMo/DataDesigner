@@ -34,6 +34,8 @@ API = "https://kitmaker-portal.nvidia.com/api/v0"
 FERRY_API = "http://127.0.0.1:8888/kitmaker-portal/api/v0"
 PROJECTS = ("data-designer-config", "data-designer-engine", "data-designer", "data-designer-slurm")
 REJECTED_HTTP_STATUSES = {400, 401, 403, 404, 422}
+CURL_STATUS = "%{stderr}\\nKITMAKER_HTTP_STATUS:%{http_code}\\n"
+CURL_STATUS_PATTERN = re.compile(r"\nKITMAKER_HTTP_STATUS:(\d{3})\n?$")
 
 
 class ReleaseError(Exception):
@@ -185,6 +187,8 @@ def ferry_identity() -> str:
             "20",
             "--header",
             "@-",
+            "--write-out",
+            CURL_STATUS,
             f"{endpoint}{separator}audience=charon.nvidia.com",
         ],
         input=f"Authorization: Bearer {credential}\n",
@@ -193,7 +197,9 @@ def ferry_identity() -> str:
         check=False,
     )
     if result.returncode:
-        raise ReleaseError("Could not mint a GitHub OIDC token for Ferry.")
+        match = CURL_STATUS_PATTERN.search(result.stderr)
+        status = int(match[1]) if match and result.returncode == 22 else 0
+        raise PortalHTTPError("Could not mint a GitHub OIDC token for Ferry.", status)
     try:
         token = json.loads(result.stdout)["value"]
     except (ValueError, KeyError, TypeError):
@@ -205,14 +211,16 @@ def ferry_identity() -> str:
 
 def api_request(
     path: str,
-    token: str,
+    token: str | None,
     payload: dict[str, Any] | None = None,
     *,
     method: str | None = None,
     before_send: Callable[[], None] | None = None,
+    expected_error: tuple[int, str | None] | None = None,
 ) -> dict[str, Any]:
     """Call Portal without exposing credentials in process arguments or release records."""
-    validate_token(token)
+    if token is not None:
+        validate_token(token)
     if path.startswith("status/") and os.environ.get("GITHUB_ACTIONS") == "true":
         print(f"::add-mask::{path.rsplit('/', 1)[-1]}", flush=True)
     command = [
@@ -225,9 +233,11 @@ def api_request(
         "--header",
         "@-",
         "--write-out",
-        "%{stderr}\\nKITMAKER_HTTP_STATUS:%{http_code}\\n",
+        CURL_STATUS,
     ]
-    headers = f"Authorization: Bearer {token}\nContent-Type: application/json\n"
+    headers = "Content-Type: application/json\n"
+    if token is not None:
+        headers = f"Authorization: Bearer {token}\n{headers}"
     base_url = API
     oidc = ""
     if os.environ.get("KITMAKER_FERRY") == "true":
@@ -248,15 +258,31 @@ def api_request(
         text=True,
         check=False,
     )
-    output = result.stdout.replace(token, "<redacted>")
+    output = result.stdout.replace(token, "<redacted>") if token else result.stdout
     if oidc:
         output = output.replace(oidc, "<redacted>")
+    match = CURL_STATUS_PATTERN.search(result.stderr)
+    http_status = int(match[1]) if match else 0
+    if expected_error is not None:
+        expected_status, expected_detail = expected_error
+        if result.returncode != 22 or http_status != expected_status:
+            raise ReleaseError(
+                f"Ferry probe expected HTTP {expected_status} for {method or 'GET'} /{path}. "
+                f"Received HTTP {http_status or 'unknown'} (curl exit {result.returncode})."
+            )
+        if expected_detail is not None:
+            try:
+                response = json.loads(output)
+            except ValueError:
+                response = None
+            if response != {"detail": expected_detail}:
+                raise ReleaseError(f"Ferry probe received an unexpected HTTP {http_status} response for /{path}.")
+        return {}
     if result.returncode:
-        match = re.search(r"\nKITMAKER_HTTP_STATUS:(\d{3})\n?$", result.stderr)
-        http_status = int(match[1]) if match else 0
         stderr = result.stderr[: match.start()] if match else result.stderr
         details = stderr if os.environ.get("GITHUB_ACTIONS") == "true" else stderr + output
-        details = details.replace(token, "<redacted>")
+        if token:
+            details = details.replace(token, "<redacted>")
         if oidc:
             details = details.replace(oidc, "<redacted>")
         message = f"Portal request failed (HTTP {http_status or 'unknown'}): {details}"
@@ -307,8 +333,19 @@ def wait_for_release(
 ) -> None:
     """Poll a saved UUID without resubmitting, including across unknown intermediate states."""
     deadline = time.monotonic() + timeout
+    retries = 0
     while time.monotonic() < deadline:
-        response = api_request(f"status/{uuid}", token)
+        try:
+            response = api_request(f"status/{uuid}", token)
+        except PortalHTTPError as exc:
+            transient = exc.http_status in {0, 408, 429} or 500 <= exc.http_status < 600
+            if not transient or retries == 3:
+                raise
+            retries += 1
+            print("Temporary Kitmaker status request failure. Retrying the status check.", flush=True)
+            time.sleep(min(2**retries, max(0, deadline - time.monotonic())))
+            continue
+        retries = 0
         receipt["response"] = response
         portal_status = response.get("status", "unknown")
         jobs = response.get("jobs", [])

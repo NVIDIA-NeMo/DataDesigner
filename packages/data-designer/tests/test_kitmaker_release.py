@@ -312,6 +312,60 @@ def test_oidc_failure_leaves_no_submission_intent(
     assert not list(prepared.glob("*-dry-run.json"))
 
 
+@pytest.mark.parametrize(
+    "failures, completed, delays",
+    [
+        ([(22, 429), (7, 0), (22, 503)], True, [2, 4, 8]),
+        ([(22, 503)] * 4, False, [2, 4, 8]),
+        ([(22, 403)], False, []),
+    ],
+)
+def test_release_retries_transient_ferry_polls_without_resubmitting(
+    failures: list[tuple[int, int]],
+    completed: bool,
+    delays: list[int],
+    prepared: Path,
+    project_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KITMAKER_FERRY", "true")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://issuer.example/oidc")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "issuer-credential")
+    monkeypatch.setattr(RELEASE, "verify_staged_artifact", Mock())
+    sleep = Mock()
+    monkeypatch.setattr(RELEASE.time, "sleep", sleep)
+    identity = subprocess.CompletedProcess([], 0, '{"value":"ferry-identity"}', "")
+    poll_errors = [
+        subprocess.CompletedProcess([], code, "", f"\nKITMAKER_HTTP_STATUS:{status:03}\n") for code, status in failures
+    ]
+    events = [identity, subprocess.CompletedProcess([], 0, f'{{"release_uuid":"{UUID(int=1)}"}}', "")]
+    for failure, error in zip(failures, poll_errors, strict=True):
+        events.extend([error] if failure[1] == 429 else [identity, error])
+    if completed:
+        events.extend(
+            [
+                identity,
+                subprocess.CompletedProcess([], 0, '{"status":"completed","jobs":[{"status":"success"}]}', ""),
+            ]
+        )
+    request = Mock(side_effect=events)
+    monkeypatch.setattr(RELEASE.subprocess, "run", request)
+    checkpoint = Mock()
+    arguments = dict(
+        upload=False, filename=f"{RELEASE.PROJECTS[0].replace('-', '_')}-{VERSION}.tar.gz", checkpoint=checkpoint
+    )
+    if completed:
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, **arguments)
+    else:
+        with pytest.raises(RELEASE.PortalHTTPError):
+            RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, **arguments)
+
+    assert [call.args[0] for call in sleep.call_args_list] == delays
+    assert sum("--data-binary" in call.args[0] for call in request.call_args_list) == 1
+    assert request.call_count == len(events)
+    assert checkpoint.call_count == 2
+
+
 @pytest.mark.parametrize("token", ["", "invalid\ntoken", 'invalid"token', "invalid\\token"])
 def test_invalid_credentials_do_not_create_unknown_submissions(
     token: str, prepared: Path, project_config: dict[str, Any], curl: dict[str, Any]

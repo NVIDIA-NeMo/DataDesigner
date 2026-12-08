@@ -149,15 +149,19 @@ Under repository **Settings > Environments > kitmaker**:
 ### Verify Ferry and switch release jobs to it
 
 From protected `main`, manually run **Kitmaker Portal** in GitHub Actions. The
-probe uses a GitHub-hosted runner and staging Ferry. It reads all four Portal
-projects and checks that Ferry denies an ungranted method and path.
+probe uses a GitHub-hosted runner, staging Ferry, and GitHub OIDC. It expects
+Portal's authentication response for project discovery and release history on
+all four project IDs, and Portal's not-found response for an unused status UUID.
+It also checks for Ferry denials on an ungranted method and path. The production
+release preflight checks authenticated project access with the Portal token.
 
 After verifying staging and syncing the production Ferry tenant grant, set the
 repository Actions variable **KITMAKER_FERRY_ENABLED** to `true`. Portal jobs use
 GitHub-hosted runners and the production Ferry proxy. Each request uses a fresh
-GitHub OIDC token for Ferry and the existing Portal bearer token. The direct
-runner is used while the variable is unset. If a hosted job reaches its six-hour
-limit, resume the release with its existing submission evidence.
+GitHub OIDC token for Ferry and the existing Portal bearer token. Status polling
+retries transient failures up to three times with backoff. The direct runner is
+used while the variable is unset. If a hosted job reaches its six-hour limit,
+resume the release with its existing submission evidence.
 
 The preparation preflight uses the same protected workflow, environment secret,
 runner and environment as publishing. Each secret-bearing job discovers and

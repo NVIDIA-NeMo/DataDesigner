@@ -13,7 +13,6 @@ import tarfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock, call
 from uuid import UUID
 from zipfile import ZipFile
 
@@ -982,35 +981,61 @@ def test_portal_preflight_requires_no_public_release(distributions: Path, remote
     assert not remote["info"] and not remote["assets"] and not remote["posts"]
 
 
-@pytest.mark.parametrize("method_status", [200, 401, 403])
-def test_ferry_probe_reuses_project_discovery_and_requires_denials(
-    method_status: int, distributions: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        ("GET", "projects/7823/releases", 403, ""),
+        ("GET", "status/00000000-0000-0000-0000-000000000001", 404, "{}"),
+        ("OPTIONS", "projects", 204, ""),
+        ("GET", "auth/status", 401, '{"detail":"Not authenticated"}'),
+    ],
+)
+def test_ferry_probe_checks_routes_without_portal_credentials(
+    failure: tuple[str, str, int, str] | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("KITMAKER_FERRY", "true")
-    projects = [
-        {"id": index, "name": name, "owner_email": "owner@nvidia.com"}
-        for index, name in enumerate(RELEASE.portal.PROJECTS, 1)
-    ]
-    method_response = {} if method_status == 200 else RELEASE.portal.PortalHTTPError("HTTP error", method_status)
-    request = Mock(
-        side_effect=[
-            {"projects": projects},
-            *projects,
-            method_response,
-            RELEASE.portal.PortalHTTPError("HTTP error", 403),
-        ]
-    )
-    monkeypatch.setattr(RELEASE.portal, "api_request", request)
+    monkeypatch.setenv("KITMAKER_API_TOKEN", TOKEN)
+    monkeypatch.setattr(RELEASE, "uuid4", lambda: UUID(int=1))
+    monkeypatch.setattr(RELEASE.portal, "ferry_identity", lambda: "ferry-identity")
+    requested = []
 
-    assert RELEASE.main(["probe-ferry"]) == (0 if method_status == 403 else 1)
-    expected = [
-        call("projects", TOKEN),
-        *(call(f"projects/{project['id']}", TOKEN) for project in projects),
-        call("projects", TOKEN, method="OPTIONS"),
-    ]
-    if method_status == 403:
-        expected.append(call("auth/status", TOKEN, method="GET"))
-    assert request.call_args_list == expected
+    def request(command: list[str], *, input: str, **kwargs: Any) -> subprocess.CompletedProcess:
+        assert "Authorization:" not in input
+        assert "X-Charon-GHA-Token: ferry-identity\n" in input
+        assert command[-1].startswith(RELEASE.portal.FERRY_API)
+        method = command[command.index("--request") + 1] if "--request" in command else "GET"
+        path = command[-1].removeprefix(f"{RELEASE.portal.FERRY_API}/")
+        requested.append((method, path))
+        if failure and (method, path) == failure[:2]:
+            status, body = failure[2:]
+        elif path.startswith("status/"):
+            status, body = 404, '{"detail":"Release not found"}'
+        elif method == "OPTIONS" or path == "auth/status":
+            status, body = 403, ""
+        else:
+            status, body = 401, '{"detail":"Authentication required"}'
+        return subprocess.CompletedProcess(
+            command, 22 if status >= 400 else 0, body, f"\nKITMAKER_HTTP_STATUS:{status}\n"
+        )
+
+    monkeypatch.setattr(RELEASE.portal.subprocess, "run", request)
+
+    assert RELEASE.main(["probe-ferry"]) == (1 if failure else 0)
+    if failure:
+        assert requested[-1] == failure[:2]
+    else:
+        assert requested == [
+            ("GET", "projects"),
+            *(
+                ("GET", f"projects/{project_id}{suffix}")
+                for project_id in range(7822, 7826)
+                for suffix in ("", "/releases")
+            ),
+            ("GET", f"status/{UUID(int=1)}"),
+            ("OPTIONS", "projects"),
+            ("GET", "auth/status"),
+        ]
 
 
 def test_exact_sdists_build_and_local_wheels_install_before_publication(

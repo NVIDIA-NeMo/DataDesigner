@@ -25,7 +25,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import kitmaker_release as portal
 from cryptography.fernet import Fernet, InvalidToken
@@ -659,20 +659,20 @@ def check_access() -> None:
 
 
 def probe_ferry() -> None:
-    """Verify the Ferry grant without creating release records."""
+    """Verify Ferry routing without a Portal credential."""
     if os.environ.get("KITMAKER_FERRY") != "true":
         raise portal.ReleaseError("Run the probe through a Ferry tunnel.")
-    discover_projects()
-    token = os.environ["KITMAKER_API_TOKEN"]
-    for method, path in (("OPTIONS", "projects"), ("GET", "auth/status")):
-        try:
-            portal.api_request(path, token, method=method)
-        except portal.PortalHTTPError as exc:
-            if exc.http_status == 403:
-                continue
-            raise
-        raise portal.ReleaseError(f"Ferry allowed an ungranted request: {method} /{path}")
-    print("Ferry verified access to all four Kitmaker projects and denied the ungranted method and path.")
+
+    # These exact project IDs are in the Ferry tenant grant.
+    paths = ["projects"]
+    for project_id in (7822, 7823, 7824, 7825):
+        paths.extend((f"projects/{project_id}", f"projects/{project_id}/releases"))
+    for path in paths:
+        portal.api_request(path, None, expected_error=(401, "Authentication required"))
+    portal.api_request(f"status/{uuid4()}", None, expected_error=(404, "Release not found"))
+    portal.api_request("projects", None, method="OPTIONS", expected_error=(403, None))
+    portal.api_request("auth/status", None, expected_error=(403, None))
+    print("Staging Ferry forwarded the discovery, release history, and status routes and denied ungranted requests.")
 
 
 def original_request_matches(original: dict[str, Any], identity: dict[str, Any]) -> bool:
