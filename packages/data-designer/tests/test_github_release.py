@@ -1056,6 +1056,20 @@ def test_release_workflow_protects_publication_and_orders_follow_up_jobs() -> No
         assert "release_tag" in follow_up["on"]["workflow_dispatch"]["inputs"]
 
 
+def test_release_verification_runs_without_portal_or_default_archive_upload() -> None:
+    path = ROOT / ".github" / "workflows" / "verify-release-distributions.yml"
+    workflow = yaml.load(path.read_text(), Loader=yaml.BaseLoader)
+    assert tuple(workflow["on"]) == ("workflow_dispatch",)
+    assert workflow["on"]["workflow_dispatch"]["inputs"]["upload_distributions"]["default"] == "false"
+    assert workflow["permissions"] == {"contents": "read"}
+    assert tuple(workflow["jobs"]) == ("verify",)
+    job = workflow["jobs"]["verify"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert {"environment", "needs", "permissions", "secrets", "uses"}.isdisjoint(job)
+    upload = next(step for step in job["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
+    assert upload["if"] == "inputs.upload_distributions"
+
+
 def test_release_make_command_defaults_to_draft_preparation() -> None:
     for flags in ([], ["SOURCE_REF=feature/new-api"]):
         result = subprocess.check_output(
