@@ -805,6 +805,18 @@ def test_expression_column_skip_value_incompatible_raises() -> None:
         )
 
 
+def test_llm_structured_column_config_preserves_custom_schema_override() -> None:
+    class Custom(BaseModel):
+        @classmethod
+        def model_json_schema(cls) -> dict:
+            return {"type": "object", "properties": {"amount": {"type": "string"}}}
+
+    config = LLMStructuredColumnConfig(
+        name="order", prompt=stub_prompt, output_format=Custom, model_alias=stub_model_alias
+    )
+    assert config.output_format == Custom.model_json_schema()
+
+
 def test_llm_structured_column_config_tags_decimal_fields() -> None:
     """Decimal fields carry their decimal places in the serializable schema, on every pydantic version."""
 

@@ -197,4 +197,9 @@ def check_decimal_tags(schema: Any, path: str = "#") -> None:
 
 def model_json_schema(model: type[BaseModel]) -> dict[str, Any]:
     """Return a model's JSON schema with each Decimal field tagged under `DECIMAL_SCHEMA_KEY`."""
-    return model.model_json_schema(schema_generator=_DecimalJsonSchema)
+    generate = model.model_json_schema
+    try:
+        inspect.signature(generate).bind(schema_generator=_DecimalJsonSchema)
+    except (TypeError, ValueError):
+        return generate()
+    return generate(schema_generator=_DecimalJsonSchema)
