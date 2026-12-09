@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Iterator
 from enum import Enum
 from typing import Any, Literal, get_args, get_origin
 
 from pydantic import BaseModel
+from pydantic.json_schema import GenerateJsonSchema
 
 from data_designer.config import sampler_params
 from data_designer.config.utils.errors import (
@@ -104,3 +106,100 @@ def resolve_string_enum(enum_instance: Any, enum_type: type[Enum]) -> Enum:
 
 
 SAMPLER_PARAMS = get_sampler_params()
+
+
+DECIMAL_SCHEMA_KEY = "x-data-designer-decimal"
+# Larger precisions can't be quantized in the default Decimal context, and huge ones are costly to build.
+MAX_DECIMAL_PLACES = 28
+
+
+class _DecimalJsonSchema(GenerateJsonSchema):
+    """Tag Decimal fields with their constraints so structured outputs can be checked and normalized without regexes."""
+
+    def decimal_schema(self, schema: Any) -> dict[str, Any]:
+        json_schema = super().decimal_schema(schema)
+        if self.mode == "validation":
+            # The engine checks Decimal strings with a bounded parser, so the pattern pydantic < 2.14 emits is dropped.
+            for item in json_schema.get("anyOf", []):
+                if isinstance(item, dict) and item.get("type") == "string":
+                    item.pop("pattern", None)
+            allow_inf_nan = schema.get("allow_inf_nan")
+            if allow_inf_nan is None:
+                allow_inf_nan = self._config.config_dict.get("allow_inf_nan", False)
+            json_schema[DECIMAL_SCHEMA_KEY] = {
+                "decimal_places": schema.get("decimal_places"),
+                "max_digits": schema.get("max_digits"),
+                "allow_inf_nan": bool(allow_inf_nan),
+            }
+        return json_schema
+
+
+# JSON Schema keywords whose values are subschemas: maps of subschemas, lists of subschemas, and single subschemas.
+# Other keywords (`const`, `enum`, `default`, `examples`, ...) hold literal data and are never walked.
+_SUBSCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_SUBSCHEMA_LISTS = ("anyOf", "oneOf", "allOf", "prefixItems")
+_SUBSCHEMA_VALUES = (
+    "additionalProperties",
+    "items",
+    "additionalItems",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+    "propertyNames",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+)
+
+
+def iter_subschemas(schema: Any) -> Iterator[tuple[str, Any]]:
+    """Yield `(relative JSON pointer, subschema)` for each direct subschema of a schema node."""
+    if not isinstance(schema, dict):
+        return
+    for key, value in schema.items():
+        if key in _SUBSCHEMA_MAPS and isinstance(value, dict):
+            for name, child in value.items():
+                yield f"{key}/{name}", child
+        elif key in _SUBSCHEMA_LISTS and isinstance(value, list):
+            for index, child in enumerate(value):
+                yield f"{key}/{index}", child
+        elif key in _SUBSCHEMA_VALUES:
+            # Draft 2019 and earlier allow a list under `items`.
+            for index, child in enumerate(value) if isinstance(value, list) else [(None, value)]:
+                yield (key if index is None else f"{key}/{index}"), child
+
+
+def check_decimal_tags(schema: Any, path: str = "#") -> None:
+    """Check Decimal constraints on schema nodes, excluding literal data such as const and enum."""
+    if not isinstance(schema, dict):
+        return
+    if DECIMAL_SCHEMA_KEY in schema:
+        tag = schema[DECIMAL_SCHEMA_KEY]
+        if not isinstance(tag, dict):
+            raise ValueError(f"{DECIMAL_SCHEMA_KEY} at {path} must be an object.")
+        digits = tag.get("max_digits")
+        if digits is not None and (not isinstance(digits, int) or isinstance(digits, bool) or digits < 0):
+            raise ValueError(f"max_digits for the Decimal field at {path} must be a nonnegative integer or null.")
+        if "allow_inf_nan" in tag and not isinstance(tag["allow_inf_nan"], bool):
+            raise ValueError(f"allow_inf_nan for the Decimal field at {path} must be a boolean.")
+        places = tag.get("decimal_places")
+        if places is not None and (
+            isinstance(places, bool) or not isinstance(places, int) or not 0 <= places <= MAX_DECIMAL_PLACES
+        ):
+            raise ValueError(
+                f"decimal_places for the Decimal field at {path} must be an integer from 0 to {MAX_DECIMAL_PLACES}, "
+                f"got {places!r}."
+            )
+    for pointer, child in iter_subschemas(schema):
+        check_decimal_tags(child, f"{path}/{pointer}")
+
+
+def model_json_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """Tag Decimal fields when the model accepts a schema generator, or preserve its custom schema."""
+    generate = model.model_json_schema
+    try:
+        inspect.signature(generate).bind(schema_generator=_DecimalJsonSchema)
+    except (TypeError, ValueError):
+        return generate()
+    return generate(schema_generator=_DecimalJsonSchema)
