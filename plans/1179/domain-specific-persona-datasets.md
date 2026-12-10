@@ -66,6 +66,12 @@ Reuse the common person fields. Record the finance-specific default and opt-in a
 
 Have `agent state persona-datasets` and `agent context` report the domain and installation status for each pair. Let the person-schema helper accept the same optional domain and inspect the selected file using the sampler's field groups. Keep its existing locale-only invocation. [Agent inventory](../../packages/data-designer/src/data_designer/cli/utils/agent_introspection.py#L208) · [Schema helper](../../skills/data-designer/scripts/get_person_object_schema.py#L24)
 
+### 4. Update the documentation in the implementation PR
+
+- Update the Person Sampling guide’s CLI and direct NGC instructions. Show how to download general Japanese and Japanese finance, including the direct NGC resource name and the two installed filenames. The current manual copy command matches only general resource directories. Add `domain` to the configuration table and a runnable recipe that filters on `personal_income`, reads `household_financial_assets` and shows when `financial_concerns_persona` is returned. [Person Sampling guide](../../fern/versions/latest/pages/concepts/person_sampling.mdx)
+- Add the finance download example to `data-designer download personas --help`. Document `domain` on `PersonSamplerParams`, including that omitting it selects the general dataset. [CLI command](../../packages/data-designer/src/data_designer/cli/commands/download.py) · [Sampler parameter reference](../../packages/data-designer-config/src/data_designer/config/sampler_params.py)
+- Update the dataset-building skill’s person-sampling reference with the domain-aware schema inspection command so recipe authors can see the fields available in the selected file. [Skill reference](../../skills/data-designer/references/person-sampling.md)
+
 ## Acceptance checks
 
 - Use fixture NGC bundles containing `ja_JP.parquet` (general) and `ja_JP_finance.parquet` (finance), plus a general-only auxiliary file. Test both install orders under an overridden managed-assets root. After each install, check the flat paths, contents, agent inventory and schema discovery. Refresh each pair and verify the other file is intact.
@@ -74,4 +80,4 @@ Have `agent state persona-datasets` and `agent context` report the domain and in
 - Exercise the finance selection in conditional parameters and with narrative output on and off. Cover a filter on an omitted narrative, validation before download, an unsupported pair and a missing local finance file.
 - Load a serialized locale-only recipe with an existing custom reader. Exercise a locale-only injected loader and a generator that implements the original two-argument sampling interface.
 
-Ship the first pair in one implementation PR with a runnable person-sampling example. Record the first NGC version that lists `ja_JP_finance.parquet`, install it through the CLI and sample one matching record against the documented schema. Keep the automated tests on local fixtures. Additional domains can supply their own resource and field metadata. A full schema registry for historical datasets is tracked separately. [Schema proposal #573](https://github.com/NVIDIA-NeMo/DataDesigner/issues/573)
+Record the first NGC version that lists `ja_JP_finance.parquet`. Follow the revised guide to install both datasets and run its published recipe as the release smoke test. Keep the automated tests on local fixtures. Additional domains can supply their own resource and field metadata. A full schema registry for historical datasets is tracked separately. [Schema proposal #573](https://github.com/NVIDIA-NeMo/DataDesigner/issues/573)
