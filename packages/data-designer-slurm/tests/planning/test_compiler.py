@@ -35,6 +35,7 @@ from data_designer.slurm.planning.errors import (
     SlurmPlanContractError,
 )
 from data_designer.slurm.planning.resolution import EffectiveDataDesignerSlurmConfig, resolve_slurm_config
+from data_designer.slurm.planning.validation import validate_resolved_plan
 
 GOLDEN_DIRECTORY = Path(__file__).parents[1] / "contracts" / "golden"
 
@@ -185,6 +186,29 @@ def test_compiler_preserves_explicit_compatibility_run_values(
     assert effective.invocation.effective_run_config["shutdown_error_rate"] == 0.25
     assert effective.invocation.effective_run_config["non_inference_max_parallel_workers"] == 7
     assert effective.invocation.effective_input_bindings.managed_assets_path == "/workspace/explicit-assets"
+
+
+@pytest.mark.parametrize(
+    ("run_config", "expected"),
+    [({}, None), ({"keep_template_scalar_strings": False}, None), ({"keep_template_scalar_strings": True}, True)],
+    ids=["unset", "explicit-false", "true"],
+)
+def test_compiler_leaves_out_keep_template_scalar_strings_at_its_legacy_default(
+    authored_run_single: DataDesignerSlurmConfig,
+    dependency_lock_single: ResolvedDependencyLock,
+    single_node_plan: ResolvedSlurmRunPlan,
+    run_config: dict[str, object],
+    expected: bool | None,
+) -> None:
+    payload = authored_run_single.model_dump(mode="json")
+    payload["invocation"]["run_config"] = run_config
+    authored = DataDesignerSlurmConfig.model_validate(payload)
+
+    effective = _resolve_fixture(authored, dependency_lock_single, single_node_plan)
+    plan = SlurmRunCompiler.compile(effective)
+
+    assert plan.invocation.effective_run_config.get("keep_template_scalar_strings") == expected
+    validate_resolved_plan(authored, dependency_lock_single, plan)
 
 
 @pytest.mark.parametrize(

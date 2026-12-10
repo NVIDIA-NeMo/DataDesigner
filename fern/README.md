@@ -61,7 +61,9 @@ The `docs-website` branch is an orphan-style publish branch. Published commits i
 
 The `docs-website` branch must already contain the historical Fern archive (`v0.6.0`, `v0.5.9`, `v0.5.8`, and `older`) before release publishing runs. The workflow fails if those redirect targets are missing.
 
-Manual dispatch with `release_tag` creates or refreshes that release snapshot. For the already-published `v0.6.0` release, run **Build Fern docs** with `release_tag=v0.6.0` and `source_ref=main` after this fix merges. Future release events default `source_ref` to the release tag.
+Manual dispatch with `release_tag` creates or refreshes the current verified release snapshot. Kitmaker dispatches pass the verified source commit SHA in `source_ref`; otherwise an explicit release defaults to the fully qualified `refs/tags/<release_tag>` ref. Branches named like release tags cannot redirect those checkouts.
+
+Before preparing a snapshot, pushing published-branch changes, or publishing Fern, CI checks that the requested tag is still GitHub's current stable release. Kitmaker releases must also have a verification marker and no pending-publication notice. An older delayed or rerun workflow fails before it can replace `/latest`. The shared `fern-docs-website` concurrency group serializes release and rolling-docs publishing.
 
 ## Versioning
 

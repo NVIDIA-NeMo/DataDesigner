@@ -35,6 +35,7 @@ from data_designer.slurm.planning.model_providers import (
     dump_hosted_model_providers,
 )
 from data_designer.slurm.planning.models import (
+    LEGACY_RUN_CONFIG_DEFAULTS,
     ResolvedBuilderInput,
     ResolvedClientRuntime,
     ResolvedDependencyLock,
@@ -314,7 +315,12 @@ def _materialize_run_config(authored: DataDesignerSlurmConfig) -> dict[str, Json
         if authored_early_shutdown and name in {"disable_early_shutdown", "shutdown_error_rate"}:
             continue
         values.setdefault(name, value)
-    return RunConfig.model_validate(values).model_dump(mode="json")
+    materialized = RunConfig.model_validate(values).model_dump(mode="json")
+    return {
+        name: value
+        for name, value in materialized.items()
+        if name not in LEGACY_RUN_CONFIG_DEFAULTS or value != LEGACY_RUN_CONFIG_DEFAULTS[name]
+    }
 
 
 def _validate_sharding_constraints(

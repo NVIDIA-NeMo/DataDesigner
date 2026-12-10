@@ -152,6 +152,41 @@ def test_dataset_profiler_uses_run_config_jinja_engine_for_input_token_stats(
     assert stats.input_tokens_stddev == expected_input_tokens_stddev
 
 
+@pytest.mark.parametrize(("keep_template_scalar_strings", "expected_prompt"), [(False, "v1.1"), (True, "v1.10")])
+def test_dataset_profiler_counts_input_tokens_with_run_config_template_mode(
+    tmp_path: Path,
+    keep_template_scalar_strings: bool,
+    expected_prompt: str,
+) -> None:
+    column_config = LLMTextColumnConfig(
+        name="summary",
+        prompt="v{{ version }}",
+        system_prompt="System prompt",
+        model_alias="nano",
+    )
+    dataset = lazy.pd.DataFrame({"summary": ["response"], "version": ["1.10"]})
+    profiler = DataDesignerDatasetProfiler(
+        config=DatasetProfilerConfig(column_configs=[column_config]),
+        resource_provider=ResourceProvider(
+            artifact_storage=ArtifactStorage(artifact_path=tmp_path),
+            run_config=RunConfig(keep_template_scalar_strings=keep_template_scalar_strings),
+        ),
+    )
+    counted_texts: list[str] = []
+
+    def count_text_tokens(text: str) -> int:
+        counted_texts.append(text)
+        return len(text)
+
+    with patch(
+        "data_designer.engine.analysis.utils.column_statistics_calculations.count_text_tokens",
+        side_effect=count_text_tokens,
+    ):
+        profiler.profile_dataset(target_num_records=1, dataset=dataset)
+
+    assert f"System prompt\n\n{expected_prompt}" in counted_texts
+
+
 @patch(
     "data_designer.engine.analysis.dataset_profiler.DataDesignerDatasetProfiler._validate_schema_consistency",
     autospec=True,

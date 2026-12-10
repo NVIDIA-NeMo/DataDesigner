@@ -31,6 +31,9 @@ versions:
 - display-name: "Latest"
   path: versions/latest.yml
   slug: latest
+- display-name: "v1.2.0"
+  path: versions/v1.2.0.yml
+  slug: v1.2.0
 - display-name: "v1.1.0"
   path: versions/v1.1.0.yml
   slug: v1.1.0

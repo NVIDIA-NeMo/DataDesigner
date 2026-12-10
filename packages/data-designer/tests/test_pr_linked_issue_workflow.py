@@ -21,6 +21,13 @@ def _step(name: str) -> tuple[dict[str, Any], str]:
     return step, step["run"].replace("${{ github.repository }}", "NVIDIA-NeMo/DataDesigner")
 
 
+def test_actions_write_is_scoped_to_issue_triggered_reruns() -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text())
+    assert workflow["permissions"].get("actions", "none") == "none"
+    assert workflow["jobs"]["check"].get("permissions", {}).get("actions", "none") == "none"
+    assert workflow["jobs"]["retrigger"]["permissions"]["actions"] == "write"
+
+
 def test_issue_validation_only_closes_for_definite_policy_failures() -> None:
     _, script = _step("Validate issue is open and triaged")
     with TemporaryDirectory() as directory:

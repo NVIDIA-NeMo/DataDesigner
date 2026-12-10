@@ -23,7 +23,7 @@ from data_designer.engine.column_generators.utils.prompt_renderer import (
     RecordBasedPromptRenderer,
     create_response_recipe,
 )
-from data_designer.engine.processing.utils import deserialize_json_values
+from data_designer.engine.processing.utils import deserialize_json_values, prepare_template_context
 from data_designer.engine.utils.token_counting import count_text_tokens
 
 if TYPE_CHECKING:
@@ -103,6 +103,7 @@ def calculate_input_token_stats(
     df: pd.DataFrame,
     *,
     jinja_rendering_engine: JinjaRenderingEngine = JinjaRenderingEngine.SECURE,
+    keep_template_scalar_strings: bool = False,
 ) -> dict[str, float | MissingValue]:
     try:
         num_tokens = []
@@ -112,7 +113,9 @@ def calculate_input_token_stats(
             jinja_rendering_engine=jinja_rendering_engine,
         )
         for record in df.sample(num_samples, random_state=RANDOM_SEED).to_dict(orient="records"):
-            record = deserialize_json_values(record)
+            record = (
+                prepare_template_context(record) if keep_template_scalar_strings else deserialize_json_values(record)
+            )
             system_prompt = renderer.render(
                 prompt_template=column_config.system_prompt, record=record, prompt_type=PromptType.SYSTEM_PROMPT
             )
@@ -161,9 +164,15 @@ def calculate_token_stats(
     df: pd.DataFrame,
     *,
     jinja_rendering_engine: JinjaRenderingEngine = JinjaRenderingEngine.SECURE,
+    keep_template_scalar_strings: bool = False,
 ) -> dict[str, float | MissingValue]:
     return {
-        **calculate_input_token_stats(column_config, df, jinja_rendering_engine=jinja_rendering_engine),
+        **calculate_input_token_stats(
+            column_config,
+            df,
+            jinja_rendering_engine=jinja_rendering_engine,
+            keep_template_scalar_strings=keep_template_scalar_strings,
+        ),
         **calculate_output_token_stats(column_config, df),
     }
 

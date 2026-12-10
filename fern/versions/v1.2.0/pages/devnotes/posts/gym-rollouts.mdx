@@ -1,0 +1,399 @@
+---
+title: "Collecting Agent Rollouts with NeMo Data Designer and Gym"
+description: "Use the Data Designer Gym plugin to run agents and resources from a data pipeline and keep the execution evidence with each row."
+---
+
+import { Authors } from "@/components/Authors";
+
+<Authors ids={["amanoel"]} />
+
+![The Data Designer palette mascot and a Gym robot work together at one terminal.](/assets/gym-rollouts/gym-rollout-hero-terminal.jpg)
+
+A rollout records one attempt by an agent to complete a task. It captures what the agent tried, what its tools returned, and how the task ended. For post-training, rollouts give us examples of how agents use tools and recover from errors. For evaluation, the trace gives us evidence to inspect alongside a score.
+
+[NeMo Gym](https://github.com/NVIDIA-NeMo/Gym) runs agents in environments that give them tools and define how to check their work. An environment might give an agent access to an API or a workspace in a sandbox. Gym can run the interaction and return the trajectory along with an outcome such as a verifier's reward.
+
+[NeMo Data Designer](https://github.com/NVIDIA-NeMo/DataDesigner) already supports tool-use trajectories through MCP. The [Gym plugin](https://github.com/NVIDIA-NeMo/DataDesignerPlugins/tree/main/plugins/data-designer-gym) lets Data Designer call Gym during a pipeline run and keep the execution evidence with the row that started the call.
+
+We'll start with how the plugin calls Gym and what it saves with each row. Then we'll generate Python repair tasks, collect the agent's attempts, and verify its fixes in one Data Designer run. Finally, we'll use Wordle to show how to collect several attempts at the same task and choose a trajectory using verifier feedback.
+
+{/* more */}
+
+## How the plugin works
+
+Start the Gym services for your environment, then point a `gym-resource` column at a route they expose. Data Designer reads the request inputs from each row, calls the route, and writes the result back as a new column. A route can perform a single operation or run a full episode. In a full episode, Gym runs the agent, executes its tool calls, and invokes the verifier.
+
+Suppose each row has a stable `row_id` and an `episode_request` column with the task and episode identity expected by a Gym environment server. This configuration calls `/run` on a server that returns Gym's episode response format.
+
+```python
+from data_designer_gym.config import GymResourceColumnConfig
+
+builder.add_column(
+    GymResourceColumnConfig(
+        name="episode",
+        endpoint="http://localhost:8000",
+        route="/run",
+        row_id_column="row_id",
+        request_column="episode_request",
+        response_protocol="gym-episode",
+    )
+)
+```
+
+The plugin stores the full request and response in a dataset artifact. The row gets the path to that artifact along with fields a downstream column can read. Here's an excerpt for a verifier that awards 1 on success.
+
+```json
+{
+  "row_id": "task-001",
+  "episode": {
+    "status": "completed",
+    "episode_status": "completed",
+    "reward": 1.0,
+    "mask_sample": false,
+    "artifact": "gym/<column-key>/<attempt-id>.json"
+  }
+}
+```
+
+`status` describes the call, and `episode_status` describes the episode. A completed episode can have reward 0.
+
+You can generate tasks, collect rollouts, and use the results in later columns of the same Data Designer workflow. Use the reward and mask to select trajectories, inspect the saved evidence for examples of recovery from tool errors, or use tool outputs to generate follow-up tasks.
+
+## Example 1. Collecting Python repair rollouts
+
+In this example, we deliberately generate faulty Python so we can collect rollouts of an agent diagnosing and fixing a reproducible bug. We ask Kimi K3.1 Pro to inject a specific defect into each starter. The [Pi](https://pi.dev/) coding harness uses Nemotron 3.5 Lightning to repair the starters that reproduce a public-test mismatch in a Gym-managed Docker sandbox. The resulting dataset pairs each repair task with the agent's actions, tool outputs, and test results.
+
+The recipe runs five columns in one Data Designer call. Every row records its qualification result. Qualified rows go through repair and verification, keeping the verifier result and a link to the rollout evidence.
+
+![One Data Designer run with five columns. Generate starter code, qualify it with the public test, run Pi in Gym, verify the exported file, and mark accepted rows. SkipConfig gates the rollout on qualification.](/assets/gym-rollouts/pipeline.png)
+
+### Step 1. Build a repair task with a reproducible failure
+
+We start with one function, `dedupe(rows)`. It returns one record per `order_id`, keeping the newest `updated_at`. Distinct IDs stay in the order they first appeared. When dates tie, the first record wins.
+
+Each seed row pairs a defect with an implementation style. Combining three defects with four styles gives us 12 tasks. Here are two of those seed rows and the text generation column. The builder already has a `generator` model alias for Kimi K3.1 Pro.
+
+```python
+import pandas as pd
+
+import data_designer.config as dd
+
+cases = [
+    {
+        "row_id": "keep_first-01",
+        "family": "keep_first",
+        "defect": "keep the first record for every ID, ignoring subsequent dates",
+        "style": "one-pass loop",
+    },
+    {
+        "row_id": "ties_keep_last-02",
+        "family": "ties_keep_last",
+        "defect": "select the newest date, but on tied dates keep the last record",
+        "style": "mapping-based loop",
+    },
+]
+builder.with_seed_dataset(dd.DataFrameSeedSource(df=pd.DataFrame(cases)), sampling_strategy="ordered")
+
+builder.add_column(dd.LLMTextColumnConfig(
+    name="starter_code",
+    model_alias="generator",
+    prompt="""Write a deliberately buggy Python starter for a repair exercise.
+Implement dedupe(rows), where rows is a list of dictionaries with order_id and updated_at.
+Return one original record per order_id in the order the IDs were first seen. The intended
+rule is to keep the newest ISO date, keeping the first record when dates tie.
+Introduce this bug and only this bug: {{ defect }}.
+Use this implementation style if practical: {{ style }}.
+Return Python source only, no markdown, prose, inputs/outputs or imports.""",
+))
+```
+
+Data Designer fills in `defect` and `style` for each row and stores the generated Python in `starter_code`. The CSV inputs and expected outputs come from fixtures we wrote.
+
+Here's the public input for `ties_keep_last-02`, a row generated from the mapping-based loop prompt. The row order matters.
+
+| `order_id` | `updated_at` | `status` |
+| --- | --- | --- |
+| Z02 | 2026-10-03 | pending |
+| A02 | 2026-10-02 | packed |
+| Z02 | 2026-10-03 | shipped |
+
+For `ties_keep_last-02`, the `starter_code` column contains the following condition.
+
+```python
+elif row["updated_at"] >= selected[order_id]["updated_at"]:
+    selected[order_id] = row
+```
+
+The second `Z02` record replaces the first because `>=` is true on a tie. The public test expects `Z02/pending` followed by `A02/packed`, and gets `Z02/shipped` followed by `A02/packed`.
+
+A custom column compiles each starter, writes the task files, and runs the family's public test in a network-disabled Docker container. It records `qualification.status` as `qualified` when the test reports an output mismatch. This gives the agent a failure to reproduce and lets us count how many generated tasks make it to repair.
+
+### Step 2. Collect the rollout with Gym
+
+`SkipConfig` runs the `rollout` column only for qualified rows. The column sends the row ID to the recipe's local `/repair` route. The service starts a Gym agent session, puts `clean.py`, `orders.csv`, and `public_test.py` into Pi's workspace, then activates Pi with the repair instructions. Each rollout gets its own sandbox from the same prebuilt image.
+
+Pi gets the intended behavior and the public test. It can read files, run commands, and edit the workspace. On the `Z02` row, Pi inspected the task files, reproduced the mismatch, and changed the comparison with the `edit` tool. It reran the public test and got a pass.
+
+![Six observed Pi tool calls. Pi inspects the task files, reproduces the mismatch, changes the date comparison, and reruns the public test successfully. The service exports clean.py, closes Pi's sandbox, then the verifier checks the file.](/assets/gym-rollouts/rollout.png)
+
+```diff
+-        elif row["updated_at"] >= selected[order_id]["updated_at"]:
++        elif row["updated_at"] > selected[order_id]["updated_at"]:
+```
+
+The service exports the edited file before closing the session. Gym removes the sandbox on close. The dataset row keeps the rollout status and points to saved evidence. The experiment also saves the tool calls and their outputs, the edited file, and the diff by row ID.
+
+### Step 3. Grade the exported file
+
+A second `gym-resource` column checks the exported file. It reruns the public test and executes five held-out cases in fresh, network-disabled containers. The held-out cases cover newer records in both positions, equal dates, interleaved IDs and ties, and empty input. They also check that the function preserves its input.
+
+The demo verifier runs candidate code in the same process as its checks. For reinforcement learning, keep scoring in a separate, trusted process.
+
+The recipe's `/verify` route reads the exported file by row ID. The plugin records the HTTP call outcome in `rollout.status`. The verifier request maps the repair outcome from `rollout.response_json.status`, which makes `verifier` depend on `rollout`. If qualification skips repair, Data Designer propagates the skip from `rollout` through `verifier` to `accepted`. The explicit `SkipConfig` on `accepted` sets it to `false` on those rows.
+
+Continuing from Step 1, we add the remaining columns to the same builder. The recipe's `qualify` function uses `@dd.custom_column_generator` to declare its dependencies on `row_id`, `family`, and `starter_code`. It writes the task files and adds the public-test result to the row.
+
+```python
+from data_designer_gym.config import GymResourceColumnConfig
+
+builder.add_column(dd.CustomColumnConfig(
+    name="qualification",
+    generator_function=qualify,
+))
+
+skip_unqualified = "{{ qualification.status != 'qualified' }}"
+builder.add_column(
+    GymResourceColumnConfig(
+        name="rollout",
+        endpoint=endpoint,
+        route="/repair",
+        row_id_column="row_id",
+        request_columns={"row_id": "row_id"},
+        skip=dd.SkipConfig(when=skip_unqualified),
+        timeout=245,
+    )
+)
+builder.add_column(
+    GymResourceColumnConfig(
+        name="verifier",
+        endpoint=endpoint,
+        route="/verify",
+        row_id_column="row_id",
+        request_columns={
+            "row_id": "row_id",
+            "repair_status": "rollout.response_json.status",
+        },
+        timeout=60,
+        response_protocol="gym-episode",
+    )
+)
+builder.add_column(dd.ExpressionColumnConfig(
+    name="accepted",
+    dtype="bool",
+    expr="{{ verifier.episode_status == 'completed' and verifier.reward == 1 and verifier.mask_sample != true }}",
+    skip=dd.SkipConfig(when=skip_unqualified, value=False),
+))
+
+dataset = designer.create(builder, num_records=len(cases)).load_dataset()
+```
+
+### One repair row
+
+For `ties_keep_last-02`, the recipe's `/repair` route stages `clean.py`, `orders.csv`, and `public_test.py` from `tasks/ties_keep_last-02/` and exports Pi's edited file to `episodes/ties_keep_last-02/clean.py`. The recipe's `/verify` route tests that file. It passed the public test and all five held-out cases, so Data Designer accepted the row.
+
+Here's an excerpt from the dataset row alongside its saved evidence.
+
+```json
+{
+  "row_id": "ties_keep_last-02",
+  "family": "ties_keep_last",
+  "qualification": { "status": "qualified" },
+  "rollout": { "status": "completed" },
+  "verifier": {
+    "status": "completed",
+    "episode_status": "completed",
+    "reward": 1.0,
+    "mask_sample": false
+  },
+  "accepted": true
+}
+```
+
+<details markdown>
+<summary>Worked row and saved evidence</summary>
+
+```json
+{
+  "seed": {
+    "row_id": "ties_keep_last-02",
+    "family": "ties_keep_last",
+    "defect": "select the newest date, but on tied dates keep the last record",
+    "style": "mapping-based loop"
+  },
+  "qualification": {
+    "status": "qualified",
+    "public_result": "PUBLIC_MISMATCH: expected [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'pending'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}], got [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'shipped'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}]"
+  },
+  "files": {
+    "orders.csv": "order_id,updated_at,status\nZ02,2026-10-03,pending\nA02,2026-10-02,packed\nZ02,2026-10-03,shipped\n",
+    "clean.py": "def dedupe(rows):\n    selected = {}\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in selected:\n            selected[order_id] = row\n        elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:\n            selected[order_id] = row\n    return list(selected.values())\n",
+    "public_test.py": "import csv\nfrom copy import deepcopy\nfrom pathlib import Path\n\nfrom clean import dedupe\n\nwith Path(__file__).with_name(\"orders.csv\").open() as data:\n    rows = list(csv.DictReader(data))\nexpected = deepcopy([rows[0], rows[1]])\nactual = dedupe(rows)\nif actual != expected:\n    print(f\"PUBLIC_MISMATCH: expected {expected!r}, got {actual!r}\")\n    raise SystemExit(1)\nprint('public example passed')\n"
+  },
+  "repair": {
+    "model": "Nemotron 3.5 Lightning",
+    "tool_calls": [
+      {
+        "tool": "read",
+        "arguments": {
+          "path": "/workspace/clean.py"
+        },
+        "output": "def dedupe(rows):\n    selected = {}\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in selected:\n            selected[order_id] = row\n        elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:\n            selected[order_id] = row\n    return list(selected.values())\n"
+      },
+      {
+        "tool": "read",
+        "arguments": {
+          "path": "/workspace/public_test.py"
+        },
+        "output": "import csv\nfrom copy import deepcopy\nfrom pathlib import Path\n\nfrom clean import dedupe\n\nwith Path(__file__).with_name(\"orders.csv\").open() as data:\n    rows = list(csv.DictReader(data))\nexpected = deepcopy([rows[0], rows[1]])\nactual = dedupe(rows)\nif actual != expected:\n    print(f\"PUBLIC_MISMATCH: expected {expected!r}, got {actual!r}\")\n    raise SystemExit(1)\nprint('public example passed')\n"
+      },
+      {
+        "tool": "bash",
+        "arguments": {
+          "command": "head -20 /workspace/orders.csv"
+        },
+        "output": "order_id,updated_at,status\nZ02,2026-10-03,pending\nA02,2026-10-02,packed\nZ02,2026-10-03,shipped\n"
+      },
+      {
+        "tool": "bash",
+        "arguments": {
+          "command": "python public_test.py"
+        },
+        "output": "PUBLIC_MISMATCH: expected [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'pending'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}], got [{'order_id': 'Z02', 'updated_at': '2026-10-03', 'status': 'shipped'}, {'order_id': 'A02', 'updated_at': '2026-10-02', 'status': 'packed'}]\n\n\nCommand exited with code 1"
+      },
+      {
+        "tool": "edit",
+        "arguments": {
+          "path": "/workspace/clean.py",
+          "edits": [
+            {
+              "oldText": "elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:",
+              "newText": "elif row[\"updated_at\"] > selected[order_id][\"updated_at\"]:"
+            }
+          ]
+        },
+        "output": "Successfully replaced 1 block(s) in /workspace/clean.py."
+      },
+      {
+        "tool": "bash",
+        "arguments": {
+          "command": "python public_test.py"
+        },
+        "output": "public example passed\n"
+      }
+    ],
+    "diff": "--- starter/clean.py\n+++ repair/clean.py\n@@ -4,6 +4,6 @@\n         order_id = row[\"order_id\"]\n         if order_id not in selected:\n             selected[order_id] = row\n-        elif row[\"updated_at\"] >= selected[order_id][\"updated_at\"]:\n+        elif row[\"updated_at\"] > selected[order_id][\"updated_at\"]:\n             selected[order_id] = row\n     return list(selected.values())\n",
+    "clean.py": "def dedupe(rows):\n    selected = {}\n    for row in rows:\n        order_id = row[\"order_id\"]\n        if order_id not in selected:\n            selected[order_id] = row\n        elif row[\"updated_at\"] > selected[order_id][\"updated_at\"]:\n            selected[order_id] = row\n    return list(selected.values())\n"
+  },
+  "verification": {
+    "public_pass": true,
+    "cases": {
+      "older_then_newer": {
+        "passed": true
+      },
+      "newer_then_older": {
+        "passed": true
+      },
+      "equal_dates_first_wins": {
+        "passed": true
+      },
+      "interleaved_ids_and_ties": {
+        "passed": true
+      },
+      "empty_input": {
+        "passed": true
+      }
+    },
+    "reward": 1.0,
+    "mask_sample": false
+  },
+  "accepted": true
+}
+```
+
+</details>
+
+### What happened in the run
+
+We ran all 12 seed combinations through the five-column workflow in one Data Designer run. All 12 starters reproduced their public failure. Pi completed all 12 repairs, and Data Designer accepted every row after verification. We also ran the five held-out checks on the saved starters. The starters passed 32 of 60 checks, and the repairs passed all 60.
+
+![Paired held-out results for 12 tasks. Each cell is one check on one task. The starters passed 32 of 60 checks and the repairs passed all 60.](/assets/gym-rollouts/held-out-matrix.png)
+
+The interleaved-ID case combines a later update, a newer record followed by an older one, and a tie. All 12 starters failed it and all 12 repairs passed it. Every starter already passed the empty-input case.
+
+Gym and Docker ran on an Apple Silicon machine and called hosted models. Once Gym was ready, the Data Designer run took 53.0 seconds from starter generation through verification and dataset loading, with up to three concurrent repairs and a prebuilt image. Pi took a median of 8.8 seconds per activation and made a median of 10.5 tool calls.
+
+![Pi activation time and tool-call count for each of the 12 repairs. A dashed line marks the 8.8-second median.](/assets/gym-rollouts/repair-runtime.png)
+
+<details markdown>
+<summary>Per-row measurements</summary>
+
+| Task | Pi activation (s) | Tool calls | Verification (s) |
+| --- | ---: | ---: | ---: |
+| `keep_first-01` | 9.56 | 13 | 0.78 |
+| `keep_first-02` | 8.51 | 9 | 0.56 |
+| `keep_first-03` | 9.01 | 12 | 0.57 |
+| `keep_first-04` | 9.38 | 10 | 0.50 |
+| `keep_last-01` | 8.23 | 11 | 0.87 |
+| `keep_last-02` | 6.75 | 9 | 0.51 |
+| `keep_last-03` | 10.08 | 12 | 0.40 |
+| `keep_last-04` | 9.72 | 13 | 0.61 |
+| `ties_keep_last-01` | 9.27 | 11 | 0.48 |
+| `ties_keep_last-02` | 6.68 | 6 | 0.44 |
+| `ties_keep_last-03` | 6.68 | 7 | 0.89 |
+| `ties_keep_last-04` | 6.76 | 6 | 0.52 |
+
+</details>
+
+After curation, successful trajectories can serve as supervised fine-tuning examples of debugging with tools. The saved Gym responses also record the reasoning text exposed to Pi in the `summary` field of each reasoning item. We can export that text with the corresponding tool calls and results.
+
+## Example 2. Selecting trajectories with verifier feedback
+
+We used Gym's [Wordle environment](https://github.com/NVIDIA-NeMo/Gym/tree/1bc262ada7a419fdcf60f6b31d85cb717c939682/environments/wordle) to collect several trajectories for the same task. The agent has six guesses to find a hidden word and gets letter feedback after each guess. We exported two fixed puzzles from Gym's example data with `GymTaskProcessorConfig`, collected three rollouts per puzzle with Nemotron 3.5 Lightning using Gym's `--num-repeats 3`, and joined the results back to the task rows with `data-designer-gym ingest`. Gym rewards faster solves and deducts points for guesses that ignore earlier feedback.
+
+| Rollout for `VIRUS` | Outcome | Guesses | Gym reward |
+| --- | --- | ---: | ---: |
+| 1 | Solved | 6 | 0.83 |
+| 2 | Unsolved | 6 | 0.00 |
+| 3 | Solved | 5 | 1.20 |
+
+We filtered the ingested rows to successful, unmasked games and kept the highest reward per `scenario_id`. For `VIRUS`, that was rollout 3. The selected example retains the guesses and tool feedback that led to the solution. The other puzzle, `CHUMP`, was solved in all three rollouts, and the highest-reward one solved it in three guesses.
+
+## Composing multi-step workflows
+
+A `gym-resource` column can call an individual HTTP route on a Gym service, such as `/verify` or a task-specific tool route. That lets us put Gym calls between generation steps and use the feedback to improve the next candidate.
+
+`candidate` (Data Designer) → `check` (Gym) → `revision` (Data Designer) → `recheck` (Gym)
+
+If the verifier expects a `candidate` field, set `route="/verify"` and `request_columns={"candidate": "candidate"}` on the `check` column. Give the revision prompt both the original candidate and the verifier's reply in `check.response_json`. The `recheck` column calls the same route with `request_columns={"candidate": "revision"}`.
+
+With a fixed number of passes, each step can be a column, so the candidates and check results stay together in the row. If rows need different numbers of passes, an outer loop can carry forward just the rows that need another revision.
+
+## Taking the workflow to Slurm
+
+For a larger run, [`data-designer-slurm`](/slurm/overview) can launch Data Designer workers on a cluster and provision vLLM servers for model aliases. To run this workflow across workers, give each worker disjoint seed rows, a separate artifact directory, a container runtime for the tests, and access to the Gym and recipe services. The measurements above are from local runs.
+
+## What's next
+
+- **Share model capacity within a worker.** A shared runtime could serve both Data Designer's model calls and Gym's model server through one request budget per endpoint, with common retry handling and usage accounting. A rate limit seen by either system would reduce the same budget. Sandbox slots would still have their own capacity limit.
+- **Manage services around a run.** A worker could start one compatible set of Gym services, wait for them to be ready, and drain and clean them up when the run ends. A reusable task bundle could carry the instructions, initial files, verifier inputs, and provenance. Each row would still get its own workspace, with an explicit session lifetime when a conversation spans multiple turns.
+- **Let Gym call Data Designer during an episode.** We also want to try the reverse direction. A Gym environment could own the rollout and call a bounded DD operation, such as generating a task variant or judging an intermediate artifact, through a resource server.
+
+## Try it yourself
+
+Inspect [one repair row](#one-repair-row) to see the public mismatch, tool calls, and verifier result. To run the prototype, follow the [Python repair rollout recipe](/recipes/code-generation/gym-python-repair). It includes a three-task smoke test and pins Data Designer, the Gym and plugin revisions, and Pi.
+
+The recipe uses OpenRouter for [Kimi K3.1 Pro](https://openrouter.ai/moonshotai/kimi-k3.1-pro) generation and [Nemotron 3.5 Lightning](https://openrouter.ai/nvidia/nemotron-3.5-lightning) repair. Use the default of four starters per defect family to run all 12 seed combinations from the experiment.
+
+If you already have Harbor-format tasks, Gym's [Harbor environment server](https://github.com/NVIDIA-NeMo/Gym/tree/main/environment_servers/harbor) can read the task files, run the agent and verifier, and return a scored episode in one call. Our CSV example keeps verification as its own column so you can inspect the artifact handoff and see where the reward comes from.
+
+If you're collecting replies from a tool-using support agent, for example, use a [`gym-harness` column](https://github.com/NVIDIA-NeMo/DataDesignerPlugins/tree/main/plugins/data-designer-gym#resource-and-harness-columns). It stores the agent's final reply as text and links to the run's evidence in a companion column.
