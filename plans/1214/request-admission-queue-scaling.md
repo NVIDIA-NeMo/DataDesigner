@@ -28,30 +28,8 @@ interval costs O(N²) even when nothing can be admitted.
 
 ## Measurements
 
-Python 3.12.3, AMD Ryzen 5 5600X.
-
-Queue alone, one group (enqueue calls `view()`; drain calls `waiters()`, `select_next()`, `commit()`):
-
-| N | Enqueue N | Drain N |
-|---|---|---|
-| 1,000 | 0.72 s | 0.73 s |
-| 2,000 | 2.9 s | 2.9 s |
-| 4,000 | 11.6 s | 11.6 s |
-| 8,000 | 46.2 s | 47.3 s |
-
-Real controller, `max_parallel_requests=1` with the slot held, median event loop lag:
-
-| Waiters | Current | Prototype |
-|---|---|---|
-| 64 | 0.001 s | 0.001 s |
-| 256 | 0.055 s | 0.000 s |
-| 1,024 | 1.557 s | 0.001 s |
-
-The prototype monkeypatches `view()` to skip the recount and disables the expiry scan. It shows the
-upper bound of the improvement, not the behavior of the final implementation.
-
 Through `DataDesigner.create()` with a 50 ms mock model and `max_parallel_requests=4`, an
-`async def` custom column with `model_aliases` (one run per case):
+`async def` custom column with `model_aliases` (one run per case, scripts in #1214):
 
 | Rows | Max waiters | Current | Prototype | Median loop lag, current | Median loop lag, prototype |
 |---|---|---|---|---|---|
@@ -64,6 +42,9 @@ Median loop lag is how much later than requested a 50 ms sleep on the engine eve
 A built-in LLM column peaked at 1 waiter and a synchronous custom column at 12.
 
 The `create()` runs used Python 3.13.14, Ubuntu 24.04.5, AMD Ryzen 5 5600X, DataDesigner source at f0ff3b522, pydantic 2.14.4, httpx 0.29.0, pandas 3.1.2, pyarrow 24.0.0, numpy 2.5.5. The 1,000-row async case was repeated on `main` at ea772cb50: 474.1 s current, 23.8 s prototype, 996 max waiters, 0.478 s median loop lag.
+
+The prototype monkeypatches `view()` to skip the recount and disables the expiry scan. It shows the
+upper bound of the improvement, not the behavior of the final implementation.
 
 ## Goals
 
