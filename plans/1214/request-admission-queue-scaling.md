@@ -78,6 +78,16 @@ The `create()` runs used Python 3.13.14, Ubuntu 24.04.5, AMD Ryzen 5 5600X, Data
 - Changing `_first_valid_waiter()`. `remove()`, `commit()`, and `_activate_group()` already purge the
   deque head, so it normally returns on the first element.
 
+## Affected subsystems
+
+The change stays inside request admission in `data-designer-engine`: `RequestFairQueue` (`queue.py`),
+`AdaptiveRequestAdmissionController` (`controller.py`), and their tests under
+`packages/data-designer-engine/tests/engine/models/request_admission/`. Every caller of the controller
+benefits, through `try_acquire()`, `acquire_sync()`, and `acquire_async()`, without changing how it
+calls them. There are no changes to public APIs, configuration, serialized formats, package import
+direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The queue semantics in
+`plans/645/request-admission.md` stay as described.
+
 ## Design
 
 1. **Incremental counters** in `RequestFairQueue` for group, resource, and provider/model counts.
