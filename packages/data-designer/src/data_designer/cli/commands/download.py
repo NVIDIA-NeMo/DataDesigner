@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 import typer
 
 from data_designer.cli.controllers.download_controller import DownloadController
@@ -31,6 +33,7 @@ def personas_command(
         "--list",
         help="List available persona datasets and their sizes",
     ),
+    domain: Annotated[str | None, typer.Option("--domain", help="Domain to download or list, e.g. finance.")] = None,
 ) -> None:
     """Download Nemotron-Personas datasets for synthetic data generation.
 
@@ -44,6 +47,9 @@ def personas_command(
         # Download specific locales
         data-designer download personas --locale en_US --locale ja_JP
 
+        # Download Japanese finance personas
+        data-designer download personas --locale ja_JP --domain finance
+
         # Download all available locales
         data-designer download personas --all
 
@@ -53,6 +59,8 @@ def personas_command(
     controller = DownloadController(DATA_DESIGNER_HOME)
 
     if list_available:
-        controller.list_personas()
+        success = controller.list_personas(domain=domain)
     else:
-        controller.run_personas(locales=locales, all_locales=all_locales, dry_run=dry_run)
+        success = controller.run_personas(locales=locales, all_locales=all_locales, dry_run=dry_run, domain=domain)
+    if not success:
+        raise typer.Exit(code=1)

@@ -9,6 +9,9 @@ from pathlib import Path
 
 from rich.theme import Theme
 
+from data_designer.config.persona_datasets import NEMOTRON_PERSONAS_DATASET_PREFIX as NEMOTRON_PERSONAS_DATASET_PREFIX
+from data_designer.config.persona_datasets import list_persona_datasets
+
 DEFAULT_NUM_RECORDS = 10
 DEFAULT_DISPLAY_WIDTH = 110
 DATA_DESIGNER_PACKAGE_NAME = "data-designer"
@@ -394,26 +397,11 @@ PREDEFINED_PROVIDERS_MODEL_MAP = {
     },
 }
 
-# Persona locale metadata - used by the CLI and the person sampler.
+# Locale-only views retained for callers that use the general persona datasets.
 NEMOTRON_PERSONAS_DATASET_SIZES = {
-    "en_GB": "2.03 GB",
-    "de_DE": "2.55 GB",
-    "en_US": "1.24 GB",
-    "en_IN": "2.39 GB",
-    "en_SG": "0.30 GB",
-    "es_SV": "0.74 GB",
-    "fr_FR": "3.87 GB",
-    "hi_Deva_IN": "4.14 GB",
-    "hi_Latn_IN": "2.7 GB",
-    "ja_JP": "1.69 GB",
-    "ko_KR": "2.66 GB",
-    "pt_BR": "2.33 GB",
-    "vi_VN": "2.58 GB",
+    entry.locale: entry.size for entry in list_persona_datasets() if entry.domain is None
 }
-
-LOCALES_WITH_MANAGED_DATASETS = list[str](NEMOTRON_PERSONAS_DATASET_SIZES.keys())
+LOCALES_WITH_MANAGED_DATASETS = list(NEMOTRON_PERSONAS_DATASET_SIZES)
 LOCALES_WITH_MANAGED_DATASETS_STR = ", ".join(LOCALES_WITH_MANAGED_DATASETS)
-
-NEMOTRON_PERSONAS_DATASET_PREFIX = "nemotron-personas-dataset-"
 
 HUGGINGFACE_HUB_DATASET_URL_PREFIX = "https://huggingface.co/datasets/"

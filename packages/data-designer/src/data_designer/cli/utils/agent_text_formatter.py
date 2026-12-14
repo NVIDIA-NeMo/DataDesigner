@@ -69,7 +69,7 @@ def format_model_aliases_text(state: dict[str, Any]) -> str:
 
 def format_persona_datasets_text(state: dict[str, Any]) -> str:
     """Format persona datasets as a text table."""
-    return _format_table(state.get("items", []), ["locale", "size", "installed"])
+    return _format_table(state.get("items", []), ["locale", "domain", "size", "installed"])
 
 
 def _format_family_header(info: dict[str, Any]) -> str:

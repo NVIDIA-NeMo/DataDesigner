@@ -28,16 +28,15 @@ class PersonReader(ABC):
     Implementations control connection creation (custom fsspec clients, caching, etc.)
     and URI resolution. Modeled after SeedReader.
 
-    The ``locale`` parameter passed to ``get_dataset_uri`` is a logical identifier
-    (e.g., ``"en_US"``). Each implementation decides how to map that to a physical
-    URI -- the caller does not construct paths or add file extensions.
+    Each implementation maps a logical dataset identifier to a physical URI.
     """
 
     @abstractmethod
     def create_duckdb_connection(self) -> duckdb.DuckDBPyConnection: ...
 
     @abstractmethod
-    def get_dataset_uri(self, locale: str) -> str: ...
+    def get_dataset_uri(self, locale: str) -> str:
+        """Resolve a dataset identifier, e.g. ``ja_JP`` for general or ``ja_JP_finance`` for finance."""
 
     @functools.cached_property
     def _conn(self) -> duckdb.DuckDBPyConnection:
@@ -66,8 +65,8 @@ class LocalPersonReader(PersonReader):
 
 def create_person_reader(assets_storage: str) -> PersonReader:
     path = Path(assets_storage)
-    if not path.exists():
-        raise RuntimeError(f"Local storage path {assets_storage!r} does not exist.")
+    if path.exists() and not path.is_dir():
+        raise RuntimeError(f"Local storage path {assets_storage!r} is not a directory.")
 
     logger.debug(f"Using local storage for managed datasets: {assets_storage!r}")
     return LocalPersonReader(path)

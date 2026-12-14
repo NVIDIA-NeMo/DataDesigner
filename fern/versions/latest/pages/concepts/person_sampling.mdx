@@ -119,6 +119,17 @@ Or you can use the interactive mode to select the locales you want to download:
 data-designer download personas
 ```
 
+The default selection is the general dataset for each locale. Use `--list --domain finance` to see the Japanese finance dataset and its download size.
+
+<Note>
+Japanese finance requires an NGC release containing `ja_JP_finance.parquet`. Version `1.0.0` packages its data as `ja_JP.parquet`, the same name used by the general Japanese dataset. The finance installation and recipe below require the renamed file. [NGC finance release files](https://catalog.ngc.nvidia.com/orgs/nvidia/teams/nemotron-personas/resources/nemotron-personas-finance-dataset-ja_jp/files)
+</Note>
+
+```bash
+data-designer download personas --locale ja_JP
+data-designer download personas --locale ja_JP --domain finance
+```
+
 #### Step 2 (option 2): Download Nemotron-Personas Datasets Directly
 
 Use the configured NGC CLI to download the datasets:
@@ -153,11 +164,21 @@ ngc registry resource download-version "nvidia/nemotron-personas/nemotron-person
 ngc registry resource download-version "nvidia/nemotron-personas/nemotron-personas-dataset-pt_br"
 ```
 
-Then move the downloaded dataset to the Data Designer managed assets directory:
+Move the downloaded general datasets into the configured managed-assets directory.
 ```bash
-mkdir -p ~/.data-designer/managed-assets/datasets/
-mv nemotron-personas-dataset-*/*.parquet ~/.data-designer/managed-assets/datasets/
+datasets_dir="${DATA_DESIGNER_MANAGED_ASSETS_PATH:-${DATA_DESIGNER_HOME:-$HOME/.data-designer}/managed-assets}/datasets"
+mkdir -p "$datasets_dir"
+mv nemotron-personas-dataset-*/*.parquet "$datasets_dir/"
 ```
+
+For a finance release that lists the renamed file, use the finance resource and select that file explicitly. Run this in an empty download directory with `datasets_dir` set as above.
+
+```bash
+ngc registry resource download-version "nvidia/nemotron-personas/nemotron-personas-finance-dataset-ja_jp" --file ja_JP_finance.parquet
+mv nemotron-personas-finance-dataset-ja_jp*/ja_JP_finance.parquet "$datasets_dir/"
+```
+
+The sampler resolves general Japanese to `datasets/ja_JP.parquet` and Japanese finance to `datasets/ja_JP_finance.parquet`.
 
 #### Step 3: Use PersonSampler in Your Code
 ```python
@@ -178,6 +199,36 @@ config_builder.add_column(
 ```
 
 Use `SamplerColumnConfig` with `PersonSamplerParams` when you need richer personas from curated datasets.
+
+#### Sample Japanese finance personas
+
+With the finance dataset installed, this recipe samples people whose annual personal income is under ¥500,000. The dataset stores income and asset bands as Japanese category labels. Use those labels in `select_field_values`.
+
+```python
+import data_designer.config as dd
+from data_designer.interface import DataDesigner
+
+designer = DataDesigner()
+builder = dd.DataDesignerConfigBuilder()
+builder.add_column(
+    dd.SamplerColumnConfig(
+        name="customer",
+        sampler_type=dd.SamplerType.PERSON,
+        params=dd.PersonSamplerParams(
+            locale="ja_JP",
+            domain="finance",
+            select_field_values={"personal_income": ["50万円未満"]},
+            with_synthetic_personas=True,
+        ),
+    )
+)
+
+customer = designer.preview(builder, num_records=1).dataset.iloc[0]["customer"]
+print(customer["household_financial_assets"])
+print(customer["financial_concerns_persona"])
+```
+
+The finance sampler returns structured attributes such as `household_financial_assets` and `financial_literacy` by default. Setting `with_synthetic_personas=True` also returns narratives such as `financial_concerns_persona` and `financial_plan`. You can filter on a supported narrative field even when you omit narratives from the output.
 
 ### Available Data Fields
 
@@ -335,6 +386,7 @@ The managed reader normalizes `Weiblich` / `Männlich` to `Female` / `Male`, so 
 | Parameter | Type | Description |
 |-----------|------|-------------|
 | `locale` | str | Language/region code - must be one of: "en_GB", "de_DE", "en_US", "en_IN", "en_SG", "es_SV", "fr_FR", "hi_Deva_IN", "hi_Latn_IN", "ja_JP", "ko_KR", "pt_BR", "vi_VN" |
+| `domain` | str (optional) | Omit for general personas. Use `"finance"` with `"ja_JP"` to select Japanese finance. |
 | `sex` | str (optional) | Filter by "Male" or "Female" |
 | `city` | str or list[str] (optional) | Filter by specific city or cities within locale |
 | `age_range` | list[int] (optional) | Two-element list [min_age, max_age] (default: [18, 114]) |

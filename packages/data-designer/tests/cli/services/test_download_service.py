@@ -7,10 +7,15 @@ import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from data_designer.cli.repositories.persona_repository import PersonaRepository
 from data_designer.cli.services.download_service import DownloadService, NgcConfigError
+from data_designer.cli.utils.agent_introspection import get_persona_datasets_state
+from data_designer.config.persona_datasets import get_persona_dataset
+from data_designer.config.utils.constants import MANAGED_ASSETS_PATH_ENV_VAR
 
 
 @pytest.fixture
@@ -119,7 +124,7 @@ def test_download_persona_dataset_invalid_locale(service: DownloadService) -> No
         service.download_persona_dataset("invalid_locale")
 
 
-@patch("data_designer.cli.services.download_service.glob.glob")
+@patch.object(Path, "glob", autospec=True)
 @patch("data_designer.cli.services.download_service.subprocess.run")
 @patch("data_designer.cli.services.download_service.tempfile.TemporaryDirectory")
 def test_download_persona_dataset_success(
@@ -138,13 +143,13 @@ def test_download_persona_dataset_success(
 
     # Setup mock parquet files
     mock_parquet_files = [
-        f"{temp_dir_path}/nemotron-personas-dataset-en_us_v0.0.1/file_0.parquet",
-        f"{temp_dir_path}/nemotron-personas-dataset-en_us_v0.0.1/file_1.parquet",
+        Path(temp_dir_path) / "nemotron-personas-dataset-en_us_v0.0.1/file_0.parquet",
+        Path(temp_dir_path) / "nemotron-personas-dataset-en_us_v0.0.1/file_1.parquet",
     ]
     mock_glob.return_value = mock_parquet_files
 
-    # Mock shutil.move to avoid actual file operations
-    with patch("data_designer.cli.services.download_service.shutil.move") as mock_move:
+    # Mock Path.replace to avoid actual file operations
+    with patch.object(Path, "replace", autospec=True) as mock_move:
         result = service.download_persona_dataset("en_US")
 
     # Verify subprocess was called correctly
@@ -160,14 +165,14 @@ def test_download_persona_dataset_success(
     mock_subprocess.assert_called_once_with(expected_cmd, check=True)
 
     # Verify glob pattern
-    expected_pattern = f"{temp_dir_path}/nemotron-personas-dataset-en_us*/*.parquet"
-    mock_glob.assert_called_once_with(expected_pattern)
+    expected_pattern = "nemotron-personas-dataset-en_us*/*.parquet"
+    mock_glob.assert_called_once_with(Path(temp_dir_path), expected_pattern)
 
     # Verify files were moved
     assert mock_move.call_count == 2
     expected_calls = [
-        call(mock_parquet_files[0], str(service.managed_assets_dir / "file_0.parquet")),
-        call(mock_parquet_files[1], str(service.managed_assets_dir / "file_1.parquet")),
+        call(mock_parquet_files[0], service.managed_assets_dir / "file_0.parquet"),
+        call(mock_parquet_files[1], service.managed_assets_dir / "file_1.parquet"),
     ]
     mock_move.assert_has_calls(expected_calls)
 
@@ -178,7 +183,7 @@ def test_download_persona_dataset_success(
     assert service.managed_assets_dir.exists()
 
 
-@patch("data_designer.cli.services.download_service.glob.glob")
+@patch.object(Path, "glob", autospec=True)
 @patch("data_designer.cli.services.download_service.subprocess.run")
 @patch("data_designer.cli.services.download_service.tempfile.TemporaryDirectory")
 def test_download_persona_dataset_no_parquet_files(
@@ -243,7 +248,7 @@ def test_download_persona_dataset_missing_ngc_config(
     assert not service.managed_assets_dir.exists()
 
 
-@patch("data_designer.cli.services.download_service.glob.glob")
+@patch.object(Path, "glob", autospec=True)
 @patch("data_designer.cli.services.download_service.subprocess.run")
 @patch("data_designer.cli.services.download_service.tempfile.TemporaryDirectory")
 def test_download_persona_dataset_multiple_locales(
@@ -260,13 +265,13 @@ def test_download_persona_dataset_multiple_locales(
     mock_temp_dir_instance.__exit__.return_value = None
     mock_temp_dir.return_value = mock_temp_dir_instance
 
-    with patch("data_designer.cli.services.download_service.shutil.move"):
+    with patch.object(Path, "replace", autospec=True):
         # Download en_US
-        mock_glob.return_value = [f"{temp_dir_path}/nemotron-personas-dataset-en_us_v0.0.1/file.parquet"]
+        mock_glob.return_value = [Path(temp_dir_path) / "nemotron-personas-dataset-en_us_v0.0.1/file.parquet"]
         service.download_persona_dataset("en_US")
 
         # Download ja_JP
-        mock_glob.return_value = [f"{temp_dir_path}/nemotron-personas-dataset-ja_jp_v0.0.1/file.parquet"]
+        mock_glob.return_value = [Path(temp_dir_path) / "nemotron-personas-dataset-ja_jp_v0.0.1/file.parquet"]
         service.download_persona_dataset("ja_JP")
 
     # Verify both locales were downloaded with correct resources
@@ -281,7 +286,7 @@ def test_download_persona_dataset_multiple_locales(
     assert "nvidia/nemotron-personas/nemotron-personas-dataset-ja_jp" in second_call_args
 
 
-@patch("data_designer.cli.services.download_service.glob.glob")
+@patch.object(Path, "glob", autospec=True)
 @patch("data_designer.cli.services.download_service.subprocess.run")
 @patch("data_designer.cli.services.download_service.tempfile.TemporaryDirectory")
 def test_download_persona_dataset_lowercase_handling(
@@ -298,14 +303,14 @@ def test_download_persona_dataset_lowercase_handling(
     mock_temp_dir_instance.__exit__.return_value = None
     mock_temp_dir.return_value = mock_temp_dir_instance
 
-    mock_glob.return_value = [f"{temp_dir_path}/nemotron-personas-dataset-hi_deva_in_v0.0.1/file.parquet"]
+    mock_glob.return_value = [Path(temp_dir_path) / "nemotron-personas-dataset-hi_deva_in_v0.0.1/file.parquet"]
 
-    with patch("data_designer.cli.services.download_service.shutil.move"):
+    with patch.object(Path, "replace", autospec=True):
         service.download_persona_dataset("hi_Deva_IN")
 
     # Verify glob was called with lowercase locale
-    expected_pattern = f"{temp_dir_path}/nemotron-personas-dataset-hi_deva_in*/*.parquet"
-    mock_glob.assert_called_once_with(expected_pattern)
+    expected_pattern = "nemotron-personas-dataset-hi_deva_in*/*.parquet"
+    mock_glob.assert_called_once_with(Path(temp_dir_path), expected_pattern)
 
 
 @pytest.mark.parametrize("locale", ["en_GB", "de_DE"])
@@ -317,7 +322,7 @@ def test_download_uk_germany_persona_dataset(service: DownloadService, tmp_path:
 
     with (
         patch("data_designer.cli.services.download_service.subprocess.run") as mock_run,
-        patch("data_designer.cli.services.download_service.glob.glob", return_value=[str(parquet_file)]),
+        patch.object(Path, "glob", return_value=[parquet_file]),
     ):
         result = service.download_persona_dataset(locale)
 
@@ -325,3 +330,120 @@ def test_download_uk_germany_persona_dataset(service: DownloadService, tmp_path:
     assert service.is_locale_downloaded(locale)
     assert not parquet_file.exists()
     assert mock_run.call_args.args[0][4] == f"nvidia/nemotron-personas/nemotron-personas-dataset-{locale.lower()}"
+
+
+@pytest.fixture
+def ngc_bundles(monkeypatch: pytest.MonkeyPatch) -> dict[str, dict[str, bytes]]:
+    """Populate NGC's versioned download directory from in-memory fixture bundles."""
+    bundles: dict[str, dict[str, bytes]] = {}
+
+    def download(cmd: list[str], *, check: bool) -> None:
+        assert check
+        resource = cmd[4].split("/")[-1]
+        directory = Path(cmd[-1]) / f"{resource}_v1"
+        directory.mkdir()
+        for filename, content in bundles[resource].items():
+            (directory / filename).write_bytes(content)
+
+    monkeypatch.setattr(subprocess, "run", download)
+    return bundles
+
+
+def finance_parquet(omit: str | None = None, **overrides: list[str] | list[int]) -> bytes:
+    values = {
+        "first_name": ["Haru"],
+        "last_name": ["Sato"],
+        "age": [38],
+        "personal_income": ["50万円未満"],
+        "household_financial_assets": ["100万円未満"],
+    }
+    if omit is not None:
+        del values[omit]
+    buffer = pa.BufferOutputStream()
+    pq.write_table(pa.table(values | overrides), buffer)
+    return buffer.getvalue().to_pybytes()
+
+
+@pytest.mark.parametrize("order", [(None, "finance"), ("finance", None)])
+def test_install_and_refresh_pairs_independently(
+    order: tuple[str | None, str | None],
+    tmp_path: Path,
+    ngc_config_path: Path,
+    ngc_bundles: dict[str, dict[str, bytes]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assets_root = tmp_path / "custom-assets[01]"
+    monkeypatch.setenv(MANAGED_ASSETS_PATH_ENV_VAR, str(assets_root))
+    service = DownloadService(tmp_path, PersonaRepository(), ngc_config_path)
+    storage = assets_root / "datasets"
+    general = get_persona_dataset("ja_JP")
+    finance = get_persona_dataset("ja_JP", "finance")
+    ngc_bundles[general.resource_name] = {"ja_JP.parquet": b"general", "auxiliary.parquet": b"aux"}
+    ngc_bundles[finance.resource_name] = {"ja_JP_finance.parquet": finance_parquet()}
+
+    for index, domain in enumerate(order):
+        assert service.download_persona_dataset("ja_JP", domain) == storage
+        state = get_persona_datasets_state(tmp_path)
+        assert state["managed_assets_directory"] == str(storage)
+        rows = {item["domain"]: item for item in state["items"] if item["locale"] == "ja_JP"}
+        assert {key for key, row in rows.items() if row["installed"]} == set(order[: index + 1])
+        assert rows[None]["size"] == general.size
+        assert rows["finance"]["size"] == finance.size
+
+    for domain in order:
+        dataset = get_persona_dataset("ja_JP", domain)
+        filename = f"{dataset.identifier}.parquet"
+        ngc_bundles[dataset.resource_name][filename] = finance_parquet(age=[48]) if domain else b"updated general"
+        service.download_persona_dataset("ja_JP", domain)
+        for spec in (general, finance):
+            name = f"{spec.identifier}.parquet"
+            assert (storage / name).read_bytes() == ngc_bundles[spec.resource_name][name]
+    assert (storage / "auxiliary.parquet").read_bytes() == b"aux"
+
+
+@pytest.mark.parametrize(
+    ("domain", "files", "error", "message"),
+    [
+        ("finance", {"ja_JP.parquet": b"old release"}, FileNotFoundError, "ja_JP_finance.parquet"),
+        (None, {"ja_JP.parquet": b"general", "ja_JP_finance.parquet": b"aux"}, ValueError, "another dataset"),
+    ],
+)
+def test_conflicting_bundle_leaves_installs_intact(
+    service: DownloadService,
+    ngc_bundles: dict[str, dict[str, bytes]],
+    domain: str | None,
+    files: dict[str, bytes],
+    error: type[Exception],
+    message: str,
+) -> None:
+    storage = service.get_managed_assets_directory()
+    storage.mkdir(parents=True)
+    originals = {"ja_JP.parquet": b"installed general", "ja_JP_finance.parquet": b"installed finance"}
+    for name, content in originals.items():
+        (storage / name).write_bytes(content)
+    ngc_bundles[get_persona_dataset("ja_JP", domain).resource_name] = files
+    with pytest.raises(error, match=message):
+        service.download_persona_dataset("ja_JP", domain)
+    assert {path.name: path.read_bytes() for path in storage.iterdir()} == originals
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_error"),
+    [
+        (finance_parquet(omit="personal_income"), "missing required columns"),
+        (finance_parquet(age=["forty-two"]), "integer type"),
+        (finance_parquet(personal_income=[500]), "string type"),
+    ],
+)
+def test_invalid_finance_schema_preserves_previous_file(
+    service: DownloadService, ngc_bundles: dict[str, dict[str, bytes]], payload: bytes, expected_error: str
+) -> None:
+    storage = service.get_managed_assets_directory()
+    storage.mkdir(parents=True)
+    installed = storage / "ja_JP_finance.parquet"
+    installed.write_bytes(b"previous")
+    ngc_bundles[get_persona_dataset("ja_JP", "finance").resource_name] = {installed.name: payload}
+
+    with pytest.raises(ValueError, match=expected_error):
+        service.download_persona_dataset("ja_JP", "finance")
+    assert installed.read_bytes() == b"previous"

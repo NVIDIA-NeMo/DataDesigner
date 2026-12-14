@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import data_designer.lazy_heavy_imports as lazy
@@ -19,8 +18,8 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from data_designer.engine.dataset_builders.multi_column_configs import SamplerMultiColumnConfig
-    from data_designer.engine.resources.managed_dataset_generator import ManagedDatasetGenerator
     from data_designer.engine.sampling_gen.column import ConditionalDataColumn
+    from data_designer.engine.sampling_gen.people_gen import PersonGeneratorLoader
 
 
 class DatasetGenerator:
@@ -46,7 +45,7 @@ class DatasetGenerator:
         self,
         sampler_columns: SamplerMultiColumnConfig | None,
         random_state: RadomStateT | None = None,
-        person_generator_loader: Callable[[bool], ManagedDatasetGenerator] | None = None,
+        person_generator_loader: PersonGeneratorLoader | None = None,
         *,
         schema: DataSchema | None = None,
         max_rejections_factor: int = 5,

@@ -10,10 +10,10 @@ from pydantic import Field, field_validator, model_validator
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.base import ConfigBase
+from data_designer.config.persona_datasets import get_persona_dataset
 from data_designer.config.utils.constants import (
     AVAILABLE_LOCALES,
     DEFAULT_AGE_RANGE,
-    LOCALES_WITH_MANAGED_DATASETS,
     LOCALES_WITH_MANAGED_DATASETS_STR,
     MAX_AGE,
     MIN_AGE,
@@ -456,6 +456,7 @@ class PersonSamplerParams(ConfigBase):
         locale: Locale string determining the language and geographic region for synthetic people.
             Must be a locale supported by a managed Nemotron Personas dataset. The dataset must
             be downloaded and available in the managed assets directory.
+        domain: Optional dataset domain, such as `finance` for `ja_JP`. Omit to use the general locale dataset.
         sex: If specified, filters to only sample people of the specified sex. Options: "Male" or
             "Female". If None, samples both sexes.
         city: If specified, filters to only sample people from the specified city or cities. Can be
@@ -478,6 +479,12 @@ class PersonSamplerParams(ConfigBase):
             "a managed Nemotron Personas dataset. Managed datasets exist for the following locales: "
             f"{LOCALES_WITH_MANAGED_DATASETS_STR}."
         ),
+    )
+    domain: str | None = Field(
+        default=None,
+        # Preserve serialized recipes and their resume fingerprints for default and conditional person parameters.
+        exclude_if=lambda value: value is None,
+        description="Dataset domain for this locale. Omit to select its general managed persona dataset.",
     )
     sex: SexT | None = Field(
         default=None,
@@ -516,11 +523,14 @@ class PersonSamplerParams(ConfigBase):
     @property
     def generator_kwargs(self) -> list[str]:
         """Keyword arguments to pass to the person generator."""
-        return [f for f in list(PersonSamplerParams.model_fields) if f not in ("locale", "sampler_type")]
+        return [
+            field for field in PersonSamplerParams.model_fields if field not in ("locale", "domain", "sampler_type")
+        ]
 
     @property
     def people_gen_key(self) -> str:
-        return f"{self.locale}_with_personas" if self.with_synthetic_personas else self.locale
+        identifier = get_persona_dataset(self.locale, self.domain).identifier
+        return f"{identifier}_with_personas" if self.with_synthetic_personas else identifier
 
     @field_validator("age_range")
     @classmethod
@@ -544,12 +554,8 @@ class PersonSamplerParams(ConfigBase):
         return value
 
     @model_validator(mode="after")
-    def _validate_locale_with_managed_datasets(self) -> Self:
-        if self.locale not in LOCALES_WITH_MANAGED_DATASETS:
-            raise ValueError(
-                "Person sampling from managed datasets is only supported for the following "
-                f"locales: {LOCALES_WITH_MANAGED_DATASETS_STR}."
-            )
+    def _validate_managed_dataset(self) -> Self:
+        get_persona_dataset(self.locale, self.domain)
         return self
 
 

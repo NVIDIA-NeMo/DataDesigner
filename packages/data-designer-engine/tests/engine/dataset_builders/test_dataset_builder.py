@@ -24,6 +24,7 @@ from data_designer.config.column_configs import (
 )
 from data_designer.config.config_builder import DataDesignerConfigBuilder
 from data_designer.config.custom_column import custom_column_generator
+from data_designer.config.data_designer_config import DataDesignerConfig
 from data_designer.config.processors import DropColumnsProcessorConfig
 from data_designer.config.run_config import RunConfig
 from data_designer.config.sampler_params import SamplerType, UUIDSamplerParams
@@ -40,6 +41,7 @@ from data_designer.engine.models.usage import ModelUsageStats, TokenUsageStats
 from data_designer.engine.observability import SchedulerAdmissionEvent
 from data_designer.engine.processing.processors.base import Processor
 from data_designer.engine.registry.data_designer_registry import DataDesignerRegistry
+from data_designer.engine.resources.person_reader import LocalPersonReader
 from data_designer.engine.resources.seed_reader import DataFrameSeedReader
 from data_designer.engine.storage.artifact_storage import ArtifactStorage, ResumeMode
 from data_designer.engine.testing import InMemoryAdmissionEventSink
@@ -1206,6 +1208,59 @@ def test_resumed_build_appends_scheduler_event_segment(stub_resource_provider: M
     starts = [event for event in events if event["event_kind"] == "scheduler_job_started"]
     assert len(starts) == 2
     assert starts[0]["diagnostics"]["run_id"] != starts[1]["diagnostics"]["run_id"]
+
+
+@pytest.mark.parametrize("resume", [ResumeMode.ALWAYS, ResumeMode.IF_POSSIBLE])
+def test_resume_pre_domain_person_run(stub_resource_provider: Mock, tmp_path: Path, resume: ResumeMode) -> None:
+    config = DataDesignerConfig.model_validate(
+        {
+            "columns": [
+                {
+                    "name": "population",
+                    "column_type": "sampler",
+                    "sampler_type": "category",
+                    "params": {"values": ["local", "visitor"]},
+                },
+                {
+                    "name": "person",
+                    "column_type": "sampler",
+                    "sampler_type": "person",
+                    "params": {"locale": "ja_JP"},
+                    "conditional_params": {'population == "visitor"': {"locale": "ja_JP", "sex": "Female"}},
+                },
+            ]
+        }
+    )
+    dataset_dir = tmp_path / "dataset"
+    _write_metadata(
+        dataset_dir,
+        target_num_records=2,
+        buffer_size=1,
+        num_completed_batches=1,
+        actual_num_records=1,
+        config_hash="sha256:b67eb094d6e2b7adb5638d81af3dc16fea43c009379d312fe64997443139c0cb",
+        config_hash_version=2,
+    )
+    parquet_dir = dataset_dir / "parquet-files"
+    parquet_dir.mkdir()
+    first_batch = parquet_dir / "batch_00000.parquet"
+    lazy.pd.DataFrame([{"population": "local", "person": {"first_name": "Prior"}}]).to_parquet(first_batch)
+    first_batch_bytes = first_batch.read_bytes()
+
+    assets = tmp_path / "managed-assets"
+    (assets / "datasets").mkdir(parents=True)
+    person = {"first_name": "Aiko", "last_name": "Sato", "age": 32, "sex": "女"}
+    lazy.pd.DataFrame([person]).to_parquet(assets / "datasets" / "ja_JP.parquet")
+    stub_resource_provider.artifact_storage = ArtifactStorage(
+        artifact_path=tmp_path, dataset_name="dataset", resume=resume
+    )
+    stub_resource_provider.person_reader = LocalPersonReader(assets)
+    stub_resource_provider.run_config = RunConfig(buffer_size=1)
+    builder = DatasetBuilder(data_designer_config=config, resource_provider=stub_resource_provider)
+
+    assert builder.build(num_records=2, resume=resume) == parquet_dir
+    assert first_batch.read_bytes() == first_batch_bytes
+    assert lazy.pd.read_parquet(parquet_dir / "batch_00001.parquet")["person"].iloc[0]["first_name"] == "Aiko"
 
 
 def test_build_resume_ordered_seed_dataset_continues_from_next_planned_row(stub_resource_provider, tmp_path):

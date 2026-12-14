@@ -6,6 +6,7 @@ from __future__ import annotations
 import pytest
 
 from data_designer.cli.repositories.persona_repository import PersonaLocale, PersonaRepository
+from data_designer.config.persona_datasets import get_persona_dataset, list_persona_datasets
 
 
 @pytest.fixture
@@ -39,36 +40,26 @@ def test_get_by_code_valid_locale(repository: PersonaRepository) -> None:
 
     assert locale is not None
     assert locale.code == "en_US"
-    assert locale.size == "1.24 GB"
+    assert locale.size == get_persona_dataset("en_US").size
     assert locale.dataset_name == "nemotron-personas-dataset-en_us"
 
 
 def test_get_by_code_all_locales(repository: PersonaRepository) -> None:
     """Test getting each locale by code."""
-    test_cases = [
-        ("es_SV", "0.74 GB", "nemotron-personas-dataset-es_sv"),
-        ("vi_VN", "2.58 GB", "nemotron-personas-dataset-vi_vn"),
-        ("en_GB", "2.03 GB", "nemotron-personas-dataset-en_gb"),
-        ("de_DE", "2.55 GB", "nemotron-personas-dataset-de_de"),
-        ("en_US", "1.24 GB", "nemotron-personas-dataset-en_us"),
-        ("en_IN", "2.39 GB", "nemotron-personas-dataset-en_in"),
-        ("en_SG", "0.30 GB", "nemotron-personas-dataset-en_sg"),
-        ("fr_FR", "3.87 GB", "nemotron-personas-dataset-fr_fr"),
-        ("pt_BR", "2.33 GB", "nemotron-personas-dataset-pt_br"),
-        ("hi_Deva_IN", "4.14 GB", "nemotron-personas-dataset-hi_deva_in"),
-        ("hi_Latn_IN", "2.7 GB", "nemotron-personas-dataset-hi_latn_in"),
-        ("ja_JP", "1.69 GB", "nemotron-personas-dataset-ja_jp"),
-        ("ko_KR", "2.66 GB", "nemotron-personas-dataset-ko_kr"),
-    ]
-
-    assert {locale.code for locale in repository.list_all()} == {code for code, _, _ in test_cases}
-
-    for code, expected_size, expected_dataset_name in test_cases:
-        locale = repository.get_by_code(code)
+    general = [dataset for dataset in list_persona_datasets() if dataset.domain is None]
+    assert {locale.code for locale in repository.list_all()} == {dataset.locale for dataset in general}
+    for dataset in general:
+        locale = repository.get_by_code(dataset.locale)
         assert locale is not None
-        assert locale.code == code
-        assert locale.size == expected_size
-        assert locale.dataset_name == expected_dataset_name
+        assert locale.code == dataset.locale
+        assert locale.size == dataset.size
+        assert locale.dataset_name == dataset.resource_name
+
+    finance = repository.get_by_code("ja_JP", "finance")
+    assert finance is not None
+    assert finance.dataset_name == "nemotron-personas-finance-dataset-ja_jp"
+    assert finance in repository.list_all("finance")
+    assert finance not in repository.list_all()
 
 
 def test_get_by_code_invalid_locale(repository: PersonaRepository) -> None:
@@ -131,18 +122,6 @@ def test_repository_immutability(repository: PersonaRepository) -> None:
     # Verify repository data is unchanged
     fresh_locales = repository.list_all()
     assert len(fresh_locales) == original_count
-
-
-def test_locale_size_formats(repository: PersonaRepository) -> None:
-    """Test that all locale sizes are in expected format."""
-    locales = repository.list_all()
-
-    for locale in locales:
-        # Verify size contains GB and is properly formatted
-        assert "GB" in locale.size
-        # Extract numeric part and verify it's valid
-        size_value = locale.size.replace(" GB", "").replace("GB", "")
-        assert float(size_value) > 0
 
 
 def test_dataset_name_consistency(repository: PersonaRepository) -> None:

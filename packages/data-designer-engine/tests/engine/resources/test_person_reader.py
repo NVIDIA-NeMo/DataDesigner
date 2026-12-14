@@ -38,6 +38,8 @@ def test_create_person_reader_returns_local_reader(stub_temp_dir: Path) -> None:
     assert isinstance(reader, LocalPersonReader)
 
 
-def test_create_person_reader_nonexistent_path() -> None:
-    with pytest.raises(RuntimeError, match="does not exist"):
-        create_person_reader("/nonexistent/path")
+def test_create_person_reader_rejects_file(tmp_path: Path) -> None:
+    asset_root = tmp_path / "managed-assets"
+    asset_root.touch()
+    with pytest.raises(RuntimeError, match="is not a directory"):
+        create_person_reader(str(asset_root))

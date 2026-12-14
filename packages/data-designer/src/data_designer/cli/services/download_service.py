@@ -3,13 +3,15 @@
 
 from __future__ import annotations
 
-import glob
-import shutil
+import os
 import subprocess
 import tempfile
 from pathlib import Path
 
+import data_designer.lazy_heavy_imports as lazy
 from data_designer.cli.repositories.persona_repository import PersonaRepository
+from data_designer.config.persona_datasets import PersonaDataset, get_persona_dataset, list_persona_datasets
+from data_designer.config.utils.constants import MANAGED_ASSETS_PATH_ENV_VAR
 
 
 class NgcConfigError(RuntimeError):
@@ -31,13 +33,14 @@ class DownloadService:
         ngc_config_path: Path | None = None,
     ) -> None:
         self.config_dir = config_dir
-        self.managed_assets_dir = config_dir / "managed-assets" / "datasets"
+        assets_root = Path(os.getenv(MANAGED_ASSETS_PATH_ENV_VAR, config_dir / "managed-assets"))
+        self.managed_assets_dir = assets_root / "datasets"
         self.ngc_config_path = ngc_config_path if ngc_config_path is not None else Path.home() / ".ngc" / "config"
         self.persona_repository = persona_repository
 
-    def get_available_locales(self) -> dict[str, str]:
+    def get_available_locales(self, domain: str | None = None) -> dict[str, str]:
         """Get dictionary of available persona locales (locale code -> locale code)."""
-        locales = self.persona_repository.list_all()
+        locales = self.persona_repository.list_all(domain)
         return {locale.code: locale.code for locale in locales}
 
     def ensure_ngc_config_exists(self) -> None:
@@ -51,7 +54,7 @@ class DownloadService:
             "'data-designer download personas'."
         )
 
-    def download_persona_dataset(self, locale: str) -> Path:
+    def download_persona_dataset(self, locale: str, domain: str | None = None) -> Path:
         """Download persona dataset for a specific locale using NGC CLI and move to managed assets.
 
         Args:
@@ -65,39 +68,58 @@ class DownloadService:
             NgcConfigError: If the default NGC CLI config file does not exist
             subprocess.CalledProcessError: If NGC CLI command fails
         """
-        locale_obj = self.persona_repository.get_by_code(locale)
-        if not locale_obj:
-            raise ValueError(f"Invalid locale: {locale}")
+        try:
+            dataset = get_persona_dataset(locale, domain)
+        except ValueError as exc:
+            if domain is None:
+                raise ValueError(f"Invalid locale: {locale}") from exc
+            raise
 
         self.ensure_ngc_config_exists()
         self.managed_assets_dir.mkdir(parents=True, exist_ok=True)
 
         # Use temporary directory for download
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with tempfile.TemporaryDirectory(dir=self.managed_assets_dir) as temp_dir:
             # Run NGC CLI download command (without version to get latest)
             cmd = [
                 "ngc",
                 "registry",
                 "resource",
                 "download-version",
-                f"nvidia/nemotron-personas/{locale_obj.dataset_name}",
+                f"nvidia/nemotron-personas/{dataset.resource_name}",
                 "--dest",
                 temp_dir,
             ]
 
             subprocess.run(cmd, check=True)
 
-            download_pattern = f"{temp_dir}/{locale_obj.dataset_name}*/*.parquet"
-            parquet_files = glob.glob(download_pattern)
+            download_pattern = f"{dataset.resource_name}*/*.parquet"
+            parquet_files = list(Path(temp_dir).glob(download_pattern))
 
+            filenames = {path.name for path in parquet_files}
+            expected = f"{dataset.identifier}.parquet"
+            if domain is not None and expected not in filenames:
+                raise FileNotFoundError(f"NGC resource {dataset.resource_name} must contain {expected}")
             if not parquet_files:
                 raise FileNotFoundError(f"No parquet files found matching pattern: {download_pattern}")
 
-            # Move each parquet file to managed assets
-            for parquet_file in parquet_files:
-                source = Path(parquet_file)
-                dest = self.managed_assets_dir / source.name
-                shutil.move(str(source), str(dest))
+            reserved = {
+                f"{entry.identifier}.parquet".casefold() for entry in list_persona_datasets() if entry != dataset
+            }
+            if conflicts := sorted(name for name in filenames if name.casefold() in reserved):
+                raise ValueError(
+                    f"NGC resource {dataset.resource_name} contains another dataset's file: {', '.join(conflicts)}"
+                )
+
+            if domain is not None:
+                matches = [path for path in parquet_files if path.name == expected]
+                if len(matches) != 1:
+                    raise ValueError(f"NGC resource {dataset.resource_name} must contain exactly one {expected}")
+                self._validate_person_schema(matches[0], dataset)
+                parquet_files = matches
+
+            for source in parquet_files:
+                source.replace(self.managed_assets_dir / source.name)
 
         return self.managed_assets_dir
 
@@ -105,23 +127,26 @@ class DownloadService:
         """Get the directory where managed datasets are stored."""
         return self.managed_assets_dir
 
-    def is_locale_downloaded(self, locale: str) -> bool:
-        """Check if a locale has already been downloaded to managed assets.
-
-        Args:
-            locale: Locale code to check
-
-        Returns:
-            True if the locale dataset exists in managed assets
-        """
-        locale_obj = self.persona_repository.get_by_code(locale)
-        if not locale_obj:
+    def is_locale_downloaded(self, locale: str, domain: str | None = None) -> bool:
+        """Check whether the selected dataset's primary Parquet file is installed."""
+        try:
+            dataset = get_persona_dataset(locale, domain)
+        except ValueError:
             return False
+        return (self.managed_assets_dir / f"{dataset.identifier}.parquet").is_file()
 
-        if not self.managed_assets_dir.exists():
-            return False
-
-        # Look for any parquet files that start with the dataset pattern
-        parquet_files = glob.glob(str(self.managed_assets_dir / f"{locale}.parquet"))
-
-        return len(parquet_files) > 0
+    @staticmethod
+    def _validate_person_schema(source: Path, dataset: PersonaDataset) -> None:
+        """Verify the physical fields used to generate managed persons before replacing an install."""
+        schema = lazy.pq.read_schema(source)
+        missing = sorted(field for field, _ in dataset.required_fields if field not in schema.names)
+        if missing:
+            raise ValueError(f"{source.name} is missing required columns: {', '.join(missing)}")
+        for field, expected in dataset.required_fields:
+            dtype = schema.field(field).type
+            if expected == "integer":
+                valid = lazy.pa.types.is_integer(dtype)
+            else:
+                valid = lazy.pa.types.is_string(dtype) or lazy.pa.types.is_large_string(dtype)
+            if not valid:
+                raise ValueError(f"{source.name} column {field!r} must have {expected} type, found {dtype}")
