@@ -109,7 +109,7 @@ SAMPLER_PARAMS = get_sampler_params()
 
 
 DECIMAL_SCHEMA_KEY = "x-data-designer-decimal"
-# Larger precisions can't be quantized in the default Decimal context, and huge ones are costly to build.
+# Bound the cost of rounding. Fields with higher precision still accept Decimal values.
 MAX_DECIMAL_PLACES = 28
 
 
@@ -170,27 +170,24 @@ def iter_subschemas(schema: Any) -> Iterator[tuple[str, Any]]:
                 yield (key if index is None else f"{key}/{index}"), child
 
 
+def validate_decimal_tag(tag: Any, path: str = "#") -> dict[str, Any]:
+    if not isinstance(tag, dict):
+        raise ValueError(f"{DECIMAL_SCHEMA_KEY} at {path} must be an object.")
+    for name in ("max_digits", "decimal_places"):
+        value = tag.get(name)
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"{name} for the Decimal field at {path} must be a nonnegative integer or null.")
+    if "allow_inf_nan" in tag and not isinstance(tag["allow_inf_nan"], bool):
+        raise ValueError(f"allow_inf_nan for the Decimal field at {path} must be a boolean.")
+    return tag
+
+
 def check_decimal_tags(schema: Any, path: str = "#") -> None:
     """Check Decimal constraints on schema nodes, excluding literal data such as const and enum."""
     if not isinstance(schema, dict):
         return
     if DECIMAL_SCHEMA_KEY in schema:
-        tag = schema[DECIMAL_SCHEMA_KEY]
-        if not isinstance(tag, dict):
-            raise ValueError(f"{DECIMAL_SCHEMA_KEY} at {path} must be an object.")
-        digits = tag.get("max_digits")
-        if digits is not None and (not isinstance(digits, int) or isinstance(digits, bool) or digits < 0):
-            raise ValueError(f"max_digits for the Decimal field at {path} must be a nonnegative integer or null.")
-        if "allow_inf_nan" in tag and not isinstance(tag["allow_inf_nan"], bool):
-            raise ValueError(f"allow_inf_nan for the Decimal field at {path} must be a boolean.")
-        places = tag.get("decimal_places")
-        if places is not None and (
-            isinstance(places, bool) or not isinstance(places, int) or not 0 <= places <= MAX_DECIMAL_PLACES
-        ):
-            raise ValueError(
-                f"decimal_places for the Decimal field at {path} must be an integer from 0 to {MAX_DECIMAL_PLACES}, "
-                f"got {places!r}."
-            )
+        validate_decimal_tag(schema[DECIMAL_SCHEMA_KEY], path)
     for pointer, child in iter_subschemas(schema):
         check_decimal_tags(child, f"{path}/{pointer}")
 

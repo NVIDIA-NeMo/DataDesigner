@@ -845,7 +845,15 @@ def test_llm_structured_column_config_tags_decimal_fields() -> None:
     assert "pattern" not in properties["total"]["anyOf"][1]
 
 
-@pytest.mark.parametrize("places", [-1, 29, 1_000_000, 1.5, True])
+def test_structured_decimal_precision_above_rounding_limit() -> None:
+    class Order(BaseModel):
+        price: Decimal = Field(decimal_places=30)
+
+    config = LLMStructuredColumnConfig(name="x", prompt=stub_prompt, output_format=Order, model_alias=stub_model_alias)
+    assert config.output_format["properties"]["price"][DECIMAL_SCHEMA_KEY]["decimal_places"] == 30
+
+
+@pytest.mark.parametrize("places", [-1, 1.5, True])
 def test_llm_structured_column_config_rejects_unsupported_decimal_places(places: object) -> None:
     output_format = {
         "type": "object",
