@@ -11,9 +11,9 @@ status: proposal
 ## Summary
 
 Add a built-in column type, `pool-choice`, that draws values from a pool held in another column of
-the same record. Each pool is an object, `{"values": [...], "weights": [...]}`, where `weights` is
-optional (uniform when omitted or null), and the column always returns a list. The pool can come
-from the seed dataset or from an earlier column.
+the same record. Each pool is an object, `{"values": [...], "weights": [...]}`, with one weight per
+value (equal weights, such as `[1, 1, 1]`, for a uniform draw), and the column always returns a
+list. The pool can come from the seed dataset or from an earlier column.
 
 The column is a cell-by-cell generator. A row whose pool is invalid is dropped on its own. Invalid
 pools don't count toward early shutdown, and they fail the run only when it produces no records.
@@ -95,31 +95,30 @@ built-in, config-only way to express this. The motivating workloads are describe
 columns:
   - name: region
     column_type: pool-choice
-    source_column: geography_pool   # each cell: {"values": [...], "weights": [...] or null}
+    source_column: geography_pool   # each cell: {"values": [...], "weights": [...]}
     num_samples: 1                  # returns a one-element list, such as ["east"]
 
   - name: sampled_tools
     column_type: pool-choice
-    source_column: tool_list        # each cell: {"values": ["<tool definition as a JSON string>", ...]}
+    source_column: tool_list        # each cell: {"values": ["<tool definition as a JSON string>", ...], "weights": [...]}
     num_samples: 2                  # without replacement by default
 ```
 
 Seed rows for these columns, as JSONL (tool definitions abridged):
 
 ```jsonl
-{"geography_pool": {"values": ["east", "west"], "weights": [8, 2]}, "tool_list": {"values": ["{\"name\": \"search_issues\", ...}", "{\"name\": \"get_file\", ...}"]}}
-{"geography_pool": {"values": ["north"], "weights": null}, "tool_list": {"values": ["{\"name\": \"create_comment\", ...}"]}}
+{"geography_pool": {"values": ["east", "west"], "weights": [8, 2]}, "tool_list": {"values": ["{\"name\": \"search_issues\", ...}", "{\"name\": \"get_file\", ...}"], "weights": [1, 1]}}
+{"geography_pool": {"values": ["north", "south"], "weights": [1, 1]}, "tool_list": {"values": ["{\"name\": \"create_comment\", ...}"], "weights": [1]}}
 ```
 
-The same kind of pools from a DataFrame seed. Every pool has the same keys, so the uniform row sets
-`weights` to `None` (Design, "Seed data"):
+The same `geography_pool` pools from a DataFrame seed (Design, "Seed data"):
 
 ```python
 seed = pd.DataFrame(
     {
         "geography_pool": [
             {"values": ["east", "west"], "weights": [8, 2]},
-            {"values": ["north", "south"], "weights": None},
+            {"values": ["north", "south"], "weights": [1, 1]},
         ]
     }
 )
@@ -138,10 +137,9 @@ builder.add_column(dd.PoolChoiceColumnConfig(name="region", source_column="geogr
 
 | Source cell | Result |
 |---|---|
-| `{"values": [...]}`, or with `"weights": null` | uniform draw over the positions of `values` |
-| `{"values": [...], "weights": [...]}` | weighted draw; weights are relative, as in the `category` sampler (`config/sampler_params.py:75-80`), and a zero weight excludes its position |
-| `{"values": []}` | `[]`; the row is kept |
-| `weights` not the same length as `values`, or with a weight that is negative, infinite, `NaN` or not a number | invalid; the row is dropped (Design, "Errors") |
+| `{"values": [...], "weights": [...]}`, one weight per value | weighted draw; weights are relative, as in the `category` sampler (`config/sampler_params.py:75-80`), so equal weights give a uniform draw, and a zero weight excludes its position |
+| `{"values": [], "weights": []}` | `[]`; the row is kept |
+| `weights` missing, null, not an array, or not the same length as `values`, or with a weight that is negative, infinite, `NaN` or not a number | invalid; the row is dropped (Design, "Errors") |
 | nonempty `values` with every weight 0 | invalid, as in the `category` sampler (`config/sampler_params.py:79`) |
 | anything else: a null cell, text (JSON text included), a list, an object whose `values` is missing or not an array (a list, tuple or numpy array), or with keys other than `values` and `weights` | invalid |
 
@@ -269,8 +267,7 @@ What a generator receives for a pool (observed, 1.2.0):
 
 | Pool in the seed | DataFrame seed | parquet seed | JSONL seed |
 |---|---|---|---|
-| object with the same keys in every row | dict; `values` is a numpy object array, `weights` a numpy integer array or `None` | same | same |
-| `weights` omitted in some rows | a list of `(key, value)` pairs with the weights as strings (`'8'`, `'2'`), so invalid | dict; the omitted `weights` arrives as `None` | same as parquet |
+| object with one weight per value | dict; `values` is a numpy object array, `weights` a numpy integer array | same | same |
 | nested objects in `values` that vary across rows, such as tool definitions with different `inputSchema`s | the whole cell as a Python repr string, so invalid | dict; the nested objects are merged across rows and padded with `None` | same as parquet; after `create()` and `load_dataset()`, an integer `default` of `10` also came back as `'10'` |
 | the same nested objects as JSON strings in `values` | unchanged | unchanged | unchanged |
 | values of mixed types, such as `[1, "two", 3.5]` | values as strings (`'1'`, `'two'`, `'3.5'`) | pandas can't write the seed file | values JSON-encoded as strings |
@@ -280,10 +277,9 @@ What a generator receives for a pool (observed, 1.2.0):
   objects, the docs show the JSON-string form: the column returns the selected strings unchanged,
   and a caller can `json.loads` them. The storage test in the Test plan checks this for tool
   definitions.
-- From a DataFrame seed, every row needs the same keys: set `weights` to `None` in unweighted rows,
-  as in the DataFrame example under User-facing API. Observed (1.2.0), with that example, 200
-  records and a throwaway object-only custom column following these semantics: all 200 rows kept,
-  each value drawn from its own row's pool (east 80, west 20, north 50, south 50).
+- Observed (1.2.0), with the DataFrame example under User-facing API, 200 records and a throwaway
+  object-only custom column following these semantics: all 200 rows kept, each value drawn from its
+  own row's pool (east 85, west 15, north 52, south 48).
 
 ### Storage
 
@@ -346,6 +342,8 @@ Multi-shard runs accept only the types in `_SHARDABLE_COLUMN_TYPES`
 and rejecting `storage_encoding: null` for it in multi-shard runs. Shard outputs must have identical
 schemas to be merged (`slurm/state/collection_schema.py:44-56`), and natively stored values whose
 types depend on the data could differ between shards and fail the merge after every shard has run.
+Requiring `weights` (open question 13) avoids one such failure, reproduced in review: one shard had
+only null weights and another had numeric lists (nabinchha).
 
 ### Performance
 
@@ -380,6 +378,12 @@ has been measured yet.
 6. **Accepting JSON text cells.** The column would parse text into the pool object. Taking objects
    only keeps one input form; values that must round-trip exactly go into `values` as JSON strings
    instead (Design, "Seed data").
+7. **Optional weights**, uniform when `weights` is omitted or null, as in the previous revision of
+   this plan. A seed could then mix conventions across rows. From a DataFrame seed, when some rows
+   omit `weights`, every row's pool arrives as a list of `(key, value)` pairs with the weights as
+   strings (observed, 1.1.0 and 1.2.0). nabinchha reproduced a multi-shard merge failure when one
+   shard had only null weights and another had numeric lists (Design, "Slurm"). Required weights
+   cost a list of ones in every uniform pool.
 
 ## Files
 
@@ -404,8 +408,8 @@ has been measured yet.
   - CLI tests under `packages/data-designer/tests/`.
 - **Docs:**
   - `fern/versions/latest/pages/concepts/columns.mdx` (a section for the type, the column-type count
-    at `:15`, the pool shape, JSON strings for nested values and that the selected strings come back
-    as supplied, the same-keys rule for DataFrame seeds with the weighted-and-uniform example, and the
+    at `:15`, the pool shape with one weight per value and equal weights for a uniform draw, JSON
+    strings for nested values and that the selected strings come back as supplied, and the
     `storage_encoding: null` opt-out);
   - `architecture/config.md` (the list of concrete column types);
   - `architecture/dataset-builders.md` (rejections that drop a row outside the early-shutdown
@@ -428,8 +432,8 @@ has been measured yet.
   - a YAML round trip through `DataDesignerConfigBuilder.from_config`;
   - `data-designer validate` reports a misspelled `source_column`;
   - `data-designer create` on a YAML config, since config-only use is the point.
-- **Shape:** one case per row of the Semantics table, plus each observed seed form from the table
-  under "Seed data".
+- **Shape:** one case per condition in the Semantics table, including a missing and a null
+  `weights`, plus each observed seed form from the table under "Seed data".
 - **Draws:**
   - counts with and without replacement, for `num_samples` below, equal to and above the number of
     eligible positions;
@@ -448,13 +452,13 @@ has been measured yet.
 - **Storage:**
   - the MCP case from review: 4 seed rows, each an MCP server with 3 tools whose `inputSchema`s
     differ (one tool's `limit` is an integer with default `10`, another's a string with default
-    `"all"`), given as JSON strings in `values`. Draw 2 tools without replacement, run `create()`
-    with 8 records and `buffer_size=2`, then `load_dataset()` and a JSONL export, from JSONL, parquet
-    and DataFrame seeds. Check that the retained source pool and both selected tools come back
-    identical, nested input schemas included, as text and after `json.loads`. Observed (1.2.0), with
-    a throwaway object-only custom column following these semantics: 8 of 8 pools and 16 of 16 tools
-    for each seed type, exports included. With the tool definitions as objects inside `values`
-    (JSONL seed): 0 of 8 pools and 0 of 16 tools;
+    `"all"`), given as JSON strings in `values`, with weights of 1. Draw 2 tools without
+    replacement, run `create()` with 8 records and `buffer_size=2`, then `load_dataset()` and a JSONL
+    export, from JSONL, parquet and DataFrame seeds. Check that the retained source pool and both
+    selected tools come back identical, nested input schemas included, as text and after
+    `json.loads`. Observed (1.2.0), with a throwaway object-only custom column following these
+    semantics: 8 of 8 pools and 16 of 16 tools for each seed type, exports included. With the tool
+    definitions as objects inside `values` (JSONL seed): 0 of 8 pools and 0 of 16 tools;
   - create, `load_dataset`, resume and JSONL export for mixed scalars, lists of dicts and `[]` with
     the default JSON storage, and native storage (`storage_encoding: null`) for single-type pools;
   - a drawn value that JSON storage can't hold (for example `NaN`) drops its row with a warning
@@ -462,8 +466,8 @@ has been measured yet.
 - **Slurm:** multi-shard planning accepts a `pool-choice` column and rejects
   `storage_encoding: null` for it.
 - **Integration (no LLM):**
-  - per-record uniform and weighted pools from parquet, JSONL and DataFrame seeds, including the
-    DataFrame example under User-facing API (a weighted row and a `weights=None` row);
+  - per-record weighted pools, and uniform pools written as equal weights, from parquet, JSONL and
+    DataFrame seeds, including the DataFrame example under User-facing API;
   - a pool object built by an earlier custom column;
   - `skip.when` and `propagate_skip`.
 - **Registry, classification and profiling:** extend `test_registry.py:26-35` and
@@ -490,8 +494,8 @@ Resolved in the review of this plan:
   type (agreed with andreatnvidia). Validation has no storage warning.
 - **4. DataFrame seeds deliver dicts as `(key, weight)` tuples:** replaced by one input shape,
   `{"values": [...], "weights": [...]}` (proposed by nabinchha). The `pool_format` setting proposed
-  in the thread with andreatnvidia is dropped. DataFrame seeds need the same keys in every row
-  (Design, "Seed data").
+  in the thread with andreatnvidia is dropped. With `weights` required (13), every valid pool has
+  the same keys, so DataFrame seeds need no extra rule.
 - **5. Text pools:** objects only, and the column parses no text (nabinchha's one input shape). For
   nested values that vary across rows, `values` holds JSON strings, which the column returns as
   supplied (proposed in the reply to that review, agreed by nabinchha). Marking a seed column as
@@ -505,9 +509,13 @@ Resolved in the review of this plan:
 - **9. Invalid-pool logging:** a warning the first time each reason appears for the column (agreed
   with andreatnvidia).
 - **10. Seeded columns in multi-shard runs:** not applicable without `seed` (follows from 1).
-- **12. Empty or null pool:** an empty `values` gives `[]` (proposed by nabinchha). A null cell isn't
-  the shape, so it is invalid; rows without a pool can be skipped with `skip.when` (decided in this
-  revision, not discussed in review).
+- **12. Empty or null pool:** an empty pool, `{"values": [], "weights": []}`, gives `[]` (proposed
+  by nabinchha). A null cell isn't the shape, so it is invalid; rows without a pool can be skipped
+  with `skip.when` (decided in the previous revision, not discussed in review).
+- **13. Weights:** required, one per value; a uniform pool is written as equal weights, such as
+  `[1, 1, 1, 1]`, and a missing or null `weights` is invalid. This avoids the multi-shard merge
+  failure when one shard had only null weights and another had numeric lists (Design, "Slurm"), at
+  the cost of a list of ones in every uniform pool (proposed by nabinchha, agreed in review).
 
 Still open:
 
