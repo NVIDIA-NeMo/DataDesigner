@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -25,6 +26,13 @@ def github_shell(tmp_path: Path) -> tuple[dict[str, str], Path]:
         "import json, os, sys\n"
         "with open(os.environ['ARGUMENT_LOG'], 'a') as log:\n"
         "    log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "if sys.argv[1:3] == ['release', 'view']:\n"
+        "    print(json.dumps({'tagName': os.environ['VIEW_TAG'], 'databaseId': 42}))\n"
+        "elif sys.argv[1] == 'api':\n"
+        "    print(os.environ['ASSET_PAGES'])\n"
+        "    sys.exit(int(os.environ.get('API_EXIT', 0)))\n"
+        "elif sys.argv[1:3] == ['release', 'upload']:\n"
+        "    sys.exit(int(os.environ.get('UPLOAD_EXIT', 0)))\n"
     )
     executable.chmod(0o755)
     environment = {
@@ -36,34 +44,130 @@ def github_shell(tmp_path: Path) -> tuple[dict[str, str], Path]:
     return environment, log
 
 
-@pytest.mark.parametrize("tag", ['v1.2.3"; touch injected; #', "$(touch injected)", "`touch injected`"])
-def test_tutorial_upload_uses_the_tag_as_literal_data(
-    tag: str, github_shell: tuple[dict[str, str], Path], tmp_path: Path
+def run_tutorial_step(step: dict[str, Any], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    shell = ["bash", "-e"]
+    if step.get("shell") == "bash":
+        shell.extend(["-o", "pipefail"])
+    return subprocess.run([*shell, "-c", step["run"]], cwd=cwd, env=env, capture_output=True, text=True)
+
+
+def tutorial_asset_pages(state: str) -> str:
+    # gh api --paginate streams a JSON array per page.
+    unrelated = {"name": "old_data_designer_tutorial.zip", "state": "uploaded", "id": 11, "size": 2048}
+    tutorial = {"name": "data_designer_tutorial.zip", "state": state, "id": 12, "size": 2048}
+    return json.dumps([unrelated]) + "\n" + json.dumps([tutorial] if state else [])
+
+
+@pytest.mark.parametrize(
+    "tag,state,api_exit",
+    [("", "uploaded", 0), ("v1.2.3", "", 0), ("$(touch injected)", "starter", 0), ("v1.2.3", "uploaded", 1)],
+)
+def test_skip_notebook_build_only_for_a_completed_tutorial_zip(
+    tag: str, state: str, api_exit: int, github_shell: tuple[dict[str, str], Path], tmp_path: Path
+) -> None:
+    environment, log = github_shell
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pack-tutorials.yml").read_text())
+    jobs = workflow["jobs"]
+    check = jobs["check-release"]
+    assert check["permissions"] == {"contents": "read"}
+    assert "data-designer-publisher: kitmaker" in check["if"]
+    build = jobs["build-notebooks"]
+    assert build["needs"] == "check-release"
+    assert "needs.check-release.outputs.has_tutorials == 'false'" in build["if"]
+    assert set(jobs["zip-and-upload"]["needs"]) == {"check-release", "build-notebooks"}
+    step = next(step for step in check["steps"] if "run" in step)
+    assert step["env"]["INPUT_RELEASE_TAG"] == "${{ inputs.release_tag || github.event.release.tag_name }}"
+    for output_name in ("tag", "release_id", "has_tutorials"):
+        assert check["outputs"][output_name] == "${{ steps." + step["id"] + ".outputs." + output_name + " }}"
+    selected = tag or "v2.0.0"
+    output = tmp_path / "outputs"
+    result = run_tutorial_step(
+        step,
+        tmp_path,
+        {
+            **environment,
+            **workflow["env"],
+            "INPUT_RELEASE_TAG": tag,
+            "VIEW_TAG": selected,
+            "GITHUB_OUTPUT": str(output),
+            "ASSET_PAGES": tutorial_asset_pages(state),
+            "API_EXIT": str(api_exit),
+        },
+    )
+    view, assets = map(json.loads, log.read_text().splitlines())
+    assert view[:2] == ["release", "view"]
+    assert view[view.index("--") + 1 :] == ([tag] if tag else [])
+    assert "--paginate" in assets
+    assert any(arg.partition("?")[0] == "repos/NVIDIA-NeMo/DataDesigner/releases/42/assets" for arg in assets)
+    assert not (tmp_path / "injected").exists()
+    if api_exit:
+        assert result.returncode != 0, "A failed listing cannot establish whether the asset exists"
+    else:
+        assert result.returncode == 0, result.stderr
+        outputs = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        assert outputs["tag"] == selected
+        assert outputs["release_id"] == "42"
+        assert outputs["has_tutorials"] == str(state == "uploaded").lower()
+
+
+@pytest.mark.parametrize(
+    "tag,upload_exit,state,api_exit,success",
+    [
+        ('v1.2.3"; touch injected; #', 0, "", 0, True),
+        ("$(touch injected)", 1, "uploaded", 0, True),
+        ("`touch injected`", 1, "", 0, False),
+        ("v1.2.3", 1, "starter", 0, False),
+        ("v1.2.3", 1, "uploaded", 1, False),
+    ],
+)
+def test_tutorial_upload_preserves_completed_asset_and_propagates_failures(
+    tag: str,
+    upload_exit: int,
+    state: str,
+    api_exit: int,
+    success: bool,
+    github_shell: tuple[dict[str, str], Path],
+    tmp_path: Path,
 ) -> None:
     environment, log = github_shell
     workflow = yaml.safe_load((ROOT / ".github/workflows/pack-tutorials.yml").read_text())
     step = next(
-        step
-        for step in workflow["jobs"]["zip-and-upload"]["steps"]
-        if step["name"] == "Upload zip file as release asset"
+        step for step in workflow["jobs"]["zip-and-upload"]["steps"] if "gh release upload" in step.get("run", "")
     )
-    assert step["env"]["RELEASE_TAG"] == "${{ steps.get_release.outputs.tag }}"
+    assert step["env"]["RELEASE_TAG"] == "${{ needs.check-release.outputs.tag }}"
+    assert step["env"]["RELEASE_ID"] == "${{ needs.check-release.outputs.release_id }}"
     assert "${{" not in step["run"]
-    subprocess.run(
-        ["bash", "-e", "-c", step["run"]],
-        cwd=tmp_path,
-        env={**environment, "RELEASE_TAG": tag, "ZIP_FILE_NAME": "tutorials.zip"},
-        check=True,
+    result = run_tutorial_step(
+        step,
+        tmp_path,
+        {
+            **environment,
+            **workflow["env"],
+            "RELEASE_TAG": tag,
+            "RELEASE_ID": "42",
+            "UPLOAD_EXIT": str(upload_exit),
+            "ASSET_PAGES": tutorial_asset_pages(state),
+            "API_EXIT": str(api_exit),
+        },
     )
-    assert json.loads(log.read_text()) == [
+    upload, *followup = map(json.loads, log.read_text().splitlines())
+    assert upload == [
         "release",
         "upload",
-        tag,
-        "tutorials.zip",
         "--repo",
         "NVIDIA-NeMo/DataDesigner",
+        "--",
+        tag,
+        "data_designer_tutorial.zip",
     ]
     assert not (tmp_path / "injected").exists()
+    if upload_exit:
+        (assets,) = followup
+        assert "--paginate" in assets
+        assert any(arg.partition("?")[0] == "repos/NVIDIA-NeMo/DataDesigner/releases/42/assets" for arg in assets)
+    else:
+        assert not followup
+    assert (result.returncode == 0) == success, result.stderr
 
 
 def test_followups_receive_verified_sha_instead_of_an_ambiguous_tag(
