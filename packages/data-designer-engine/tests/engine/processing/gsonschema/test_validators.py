@@ -13,6 +13,7 @@ import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.utils.type_helpers import model_json_schema
 from data_designer.engine.processing.gsonschema.validators import (
     JSONSchemaValidationError,
+    extend_jsonschema_validator_with_pruning,
     normalize_decimal_fields,
     validate,
 )
@@ -428,6 +429,36 @@ def test_validate_pruned_one_of_result_exclusivity(
     else:
         assert validate(data, schema, pruning=True) == {"a": 1}
     assert data == {"a": 1, "extra": 2}
+
+
+def test_pruning_supports_drafts_without_union_keywords() -> None:
+    validator = extend_jsonschema_validator_with_pruning(lazy.jsonschema.Draft3Validator)
+    row = {"extra": 1}
+    validator({"type": "object", "additionalProperties": False}).validate(row)
+    assert row == {}
+
+
+@pytest.fixture
+def cent_price_schema() -> dict:
+    class Price(BaseModel):
+        amount: Decimal = Field(multiple_of=Decimal("0.01"))
+
+    return model_json_schema(Price)
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.parametrize("value", ["memo", 0.07])
+def test_one_of_keeps_decimal_checks(cent_price_schema: dict, value: str | float, pruning: bool) -> None:
+    schema = {"oneOf": [cent_price_schema["properties"]["amount"], {"type": "string"}]}
+    assert validate(value, schema, pruning=pruning) == value
+    with pytest.raises(JSONSchemaValidationError):
+        validate("0.07", schema, pruning=pruning)  # Both alternatives match.
+
+
+def test_one_of_rechecks_pruned_decimal_with_local_references(cent_price_schema: dict) -> None:
+    cent_price_schema["additionalProperties"] = False
+    schema = {"$defs": {"Price": cent_price_schema}, "oneOf": [{"$ref": "#/$defs/Price"}, {"type": "string"}]}
+    assert validate({"amount": 0.07, "extra": 1}, schema, pruning=True) == {"amount": 0.07}
 
 
 def test_normalize_decimal_anyof_fields() -> None:

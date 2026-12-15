@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Iterator
 from enum import Enum
 from typing import Any, Literal, get_args, get_origin
 
@@ -17,6 +16,7 @@ from data_designer.config.utils.errors import (
     InvalidEnumValueError,
     InvalidTypeUnionError,
 )
+from data_designer.config.utils.storage_schema import iter_schema_nodes
 
 
 class StrEnum(str, Enum):
@@ -134,42 +134,6 @@ class _DecimalJsonSchema(GenerateJsonSchema):
         return json_schema
 
 
-# JSON Schema keywords whose values are subschemas: maps of subschemas, lists of subschemas, and single subschemas.
-# Other keywords (`const`, `enum`, `default`, `examples`, ...) hold literal data and are never walked.
-_SUBSCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
-_SUBSCHEMA_LISTS = ("anyOf", "oneOf", "allOf", "prefixItems")
-_SUBSCHEMA_VALUES = (
-    "additionalProperties",
-    "items",
-    "additionalItems",
-    "contains",
-    "not",
-    "if",
-    "then",
-    "else",
-    "propertyNames",
-    "unevaluatedProperties",
-    "unevaluatedItems",
-)
-
-
-def iter_subschemas(schema: Any) -> Iterator[tuple[str, Any]]:
-    """Yield `(relative JSON pointer, subschema)` for each direct subschema of a schema node."""
-    if not isinstance(schema, dict):
-        return
-    for key, value in schema.items():
-        if key in _SUBSCHEMA_MAPS and isinstance(value, dict):
-            for name, child in value.items():
-                yield f"{key}/{name}", child
-        elif key in _SUBSCHEMA_LISTS and isinstance(value, list):
-            for index, child in enumerate(value):
-                yield f"{key}/{index}", child
-        elif key in _SUBSCHEMA_VALUES:
-            # Draft 2019 and earlier allow a list under `items`.
-            for index, child in enumerate(value) if isinstance(value, list) else [(None, value)]:
-                yield (key if index is None else f"{key}/{index}"), child
-
-
 def validate_decimal_tag(tag: Any, path: str = "#") -> dict[str, Any]:
     if not isinstance(tag, dict):
         raise ValueError(f"{DECIMAL_SCHEMA_KEY} at {path} must be an object.")
@@ -184,12 +148,9 @@ def validate_decimal_tag(tag: Any, path: str = "#") -> dict[str, Any]:
 
 def check_decimal_tags(schema: Any, path: str = "#") -> None:
     """Check Decimal constraints on schema nodes, excluding literal data such as const and enum."""
-    if not isinstance(schema, dict):
-        return
-    if DECIMAL_SCHEMA_KEY in schema:
-        validate_decimal_tag(schema[DECIMAL_SCHEMA_KEY], path)
-    for pointer, child in iter_subschemas(schema):
-        check_decimal_tags(child, f"{path}/{pointer}")
+    for pointer, node in iter_schema_nodes(schema, path):
+        if DECIMAL_SCHEMA_KEY in node:
+            validate_decimal_tag(node[DECIMAL_SCHEMA_KEY], pointer)
 
 
 def model_json_schema(model: type[BaseModel]) -> dict[str, Any]:

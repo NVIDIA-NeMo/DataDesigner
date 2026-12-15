@@ -5,27 +5,23 @@ from __future__ import annotations
 
 import functools
 import logging
-import math
 import re
 from collections.abc import Iterator
+from contextvars import ContextVar
 from copy import deepcopy
-from decimal import ROUND_HALF_UP, Context, Decimal, DecimalException
-from fractions import Fraction
 from typing import Any, Literal, overload
 
 import data_designer.lazy_heavy_imports as lazy
-from data_designer.config.utils.type_helpers import DECIMAL_SCHEMA_KEY, MAX_DECIMAL_PLACES, validate_decimal_tag
+from data_designer.engine.processing.gsonschema import decimals
 from data_designer.engine.processing.gsonschema.exceptions import JSONSchemaValidationError
 from data_designer.engine.processing.gsonschema.schema_transformers import forbid_additional_properties
 from data_designer.engine.processing.gsonschema.types import DataObjectT, JSONSchemaT, T_primitive
 
-
-@functools.lru_cache(maxsize=1)
-def _get_default_validator() -> type:
-    return lazy.jsonschema.Draft202012Validator
-
-
 logger = logging.getLogger(__name__)
+
+# Preserve the standalone helper's original import path.
+normalize_decimal_fields = decimals.normalize_decimal_fields
+_strict_check = ContextVar("strict_check", default=False)
 
 
 def prune_additional_properties(
@@ -101,11 +97,13 @@ def _validate_alternatives_with_pruning(
         return
 
     if keyword == "oneOf":
-        # An explicit dialect selects the stock validator while evolve retains reference scope.
-        strict_validator = validator.evolve(
-            schema={"$schema": _get_default_validator().META_SCHEMA["$id"], "oneOf": alternatives}
-        )
-        final_errors = list(strict_validator.iter_errors(matches[0]))
+        # Keep the current reference scope and keyword extensions during the strict recheck.
+        token = _strict_check.set(True)
+        try:
+            strict_validator = validator.evolve(schema={"oneOf": alternatives})
+            final_errors = list(strict_validator.iter_errors(matches[0]))
+        finally:
+            _strict_check.reset(token)
         if final_errors:
             yield from final_errors
             return
@@ -179,343 +177,32 @@ def extend_jsonschema_validator_with_pruning(validator):
         Type[jsonschema.Validator]: A validator class that will
             prune extra fields.
     """
+
+    def unless_strict(keyword: str, prune: Any) -> Any:
+        # Older drafts may lack a pruning keyword. The original recheck used Draft 2020-12.
+        strict = validator.VALIDATORS.get(keyword, lazy.jsonschema.Draft202012Validator.VALIDATORS[keyword])
+
+        def check(*args: Any) -> Iterator[Any]:
+            return strict(*args) if _strict_check.get() else prune(*args)
+
+        return check
+
     return lazy.jsonschema.validators.extend(
         validator,
         {
-            "additionalProperties": prune_additional_properties,
-            "anyOf": _validate_any_of_with_pruning,
-            "oneOf": _validate_one_of_with_discriminator,
+            "additionalProperties": unless_strict("additionalProperties", prune_additional_properties),
+            "anyOf": unless_strict("anyOf", _validate_any_of_with_pruning),
+            "oneOf": unless_strict("oneOf", _validate_one_of_with_discriminator),
         },
     )
 
 
-_NOT_DECIMAL = object()
-_LEGACY_DECIMAL_PREFIX = r"^(?!^[-+.]*$)[+-]?0*"
-# Linear-time syntax check for Decimal strings: sign, digits with an optional point, optional exponent.
-_DECIMAL_STRING = re.compile(r"([+-]?)([0-9]*)(?:\.([0-9]*))?(?:[eE][+-]?[0-9]+)?")
-_NON_FINITE = re.compile(r"[+-]?(?:inf(?:inity)?|s?nan[0-9]*)", re.IGNORECASE)
-
-
-def _legacy_decimal_places(schema: dict) -> int | None | object:
-    """Read the decimal places of an untagged Decimal schema from the string pattern pydantic < 2.14 emitted."""
-    any_of = schema.get("anyOf")
-    if not isinstance(any_of, list):
-        return _NOT_DECIMAL
-    # Pydantic can flatten a nullable Decimal into the same anyOf. An extra text or numeric
-    # alternative is a genuine union, so its strings need to keep their ordinary meaning.
-    branches = [item for item in any_of if item != {"type": "null"}]
-    if len(branches) != 2 or not all(isinstance(item, dict) for item in branches):
-        return _NOT_DECIMAL
-    number, string = branches
-    if string.get("type") == "number":
-        number, string = string, number
-    if number.get("type") != "number" or string.get("type") != "string":
-        return _NOT_DECIMAL
-    pattern = string.get("pattern")
-    if isinstance(pattern, str) and pattern.startswith(_LEGACY_DECIMAL_PREFIX):
-        return _match_legacy_decimal_suffix(pattern[len(_LEGACY_DECIMAL_PREFIX) :])
-    return _NOT_DECIMAL
-
-
-def _match_legacy_decimal_suffix(suffix: str) -> int | None | object:
-    """Match the four regex templates emitted by Pydantic 2.12 and 2.13."""
-    if suffix == r"\d*\.?\d*$":
-        return None
-
-    # Only the upper bounds vary between instances of each template.
-    try:
-        bounds = [int(bound) for bound in re.findall(r"\{[01],([0-9]+)\}", suffix)]
-    except ValueError:
-        return _NOT_DECIMAL
-
-    match bounds:
-        case [places]:
-            expected = rf"\d*\.?\d{{0,{places}}}0*$"
-        case [digits, width] if width == digits + 1:
-            expected = rf"(?:\d{{0,{digits}}}|(?=[\d.]{{1,{width}}}0*$)\d*\.\d*0*$)"
-            return None if suffix == expected else _NOT_DECIMAL
-        case [whole, width, _, places] if width >= 1 and whole == max(0, width - 1 - places):
-            expected = rf"(?:\d{{0,{whole}}}|(?=[\d.]{{1,{width}}}0*$)\d{{0,{whole}}}\.\d{{0,{places}}}0*$)"
-        case _:
-            return _NOT_DECIMAL
-    return places if suffix == expected else _NOT_DECIMAL
-
-
-_SCALAR_KEYWORDS = {"type", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "pattern"}
-_CONTAINER_KEYWORDS = {
-    "type",
-    "properties",
-    "required",
-    "additionalProperties",
-    "minProperties",
-    "maxProperties",
-    "items",
-    "minItems",
-    "maxItems",
-}
-
-
-def _decimal_tag(schema: dict) -> dict[str, Any] | None:
-    """Read the Decimal constraints of a tagged or legacy number/string schema."""
-    if "anyOf" not in schema:
-        return None
-    keywords = _get_default_validator().VALIDATORS.keys()
-    if (schema.keys() & keywords) - (_SCALAR_KEYWORDS | {"anyOf"}) or any(
-        not isinstance(branch, dict) or (branch.keys() & keywords) - _SCALAR_KEYWORDS for branch in schema["anyOf"]
-    ):
-        return None
-    if DECIMAL_SCHEMA_KEY in schema:
-        return validate_decimal_tag(schema[DECIMAL_SCHEMA_KEY])
-    places = _legacy_decimal_places(schema)
-    return None if places is _NOT_DECIMAL else {"decimal_places": places}
-
-
-def _supported_places(places: Any) -> int | None:
-    if isinstance(places, int) and not isinstance(places, bool) and 0 <= places <= MAX_DECIMAL_PLACES:
-        return places
-    return None
-
-
-def _is_decimal_string(value: str, tag: dict[str, Any]) -> bool:
-    """Check a string against pydantic's Decimal syntax and its max_digits/decimal_places, in linear time.
-
-    Mirrors the pattern pydantic builds in validation mode: constraints apply to strings without an exponent, and
-    leading zeros of the whole part and trailing zeros of the fraction don't count.
-    """
-    if tag.get("allow_inf_nan") and _NON_FINITE.fullmatch(value):
-        return True
-    match = _DECIMAL_STRING.fullmatch(value)
-    if match is None:
-        return False
-    whole, fraction = match.group(2), match.group(3) or ""
-    if not whole and not fraction:
-        return False
-    if "e" in value or "E" in value:
-        return True
-    whole, fraction = whole.lstrip("0"), fraction.rstrip("0")
-    return _fits_decimal_digits(len(whole), len(fraction), tag)
-
-
-def _fits_decimal_digits(whole: int, fraction: int, tag: dict[str, Any]) -> bool:
-    places, max_digits = tag.get("decimal_places"), tag.get("max_digits")
-    if places is not None and fraction > places:
-        return False
-    if max_digits is not None:
-        if whole + fraction > max_digits:
-            return False
-        if places is not None and whole > max(0, max_digits - places):
-            return False
-    return True
-
-
-def _is_multiple_of(number: Decimal, step: Decimal) -> bool:
-    if not number.is_finite():
-        return False
-    if not number:
-        return True
-    # Bound the exponent before expanding a Decimal into a fraction.
-    if number.adjusted() > 308:
-        raise ValueError("Decimal exceeds the finite float range")
-    return number.copy_abs() >= step and Fraction(number) % Fraction(step) == 0
-
-
-def _accepts_decimal_step(raw_step: Any, *values: int | float | str | Decimal) -> bool:
-    if (
-        type(raw_step) not in (int, float)
-        or raw_step <= 0
-        or (isinstance(raw_step, float) and not math.isfinite(raw_step))
-    ):
-        raise ValueError("multipleOf must be a positive finite number")
-    step = Decimal(str(raw_step))
-    return all(_is_multiple_of(Decimal(str(value)), step) for value in values)
-
-
-def _decimal_alternatives(branches: list, *values: int | float | str | Decimal) -> list:
-    """Keep alternatives whose multipleOf accepts each value exactly."""
-    result = list(branches)
-    for index, branch in enumerate(branches):
-        if not isinstance(branch, dict) or "multipleOf" not in branch:
-            continue
-        if _accepts_decimal_step(branch["multipleOf"], *values):
-            result[index] = {key: bound for key, bound in branch.items() if key != "multipleOf"}
-        else:
-            result[index] = False
-    return result
-
-
 @functools.lru_cache(maxsize=2)
 def _validation_class(pruning: bool) -> type:
-    base = _get_default_validator()
+    base = lazy.jsonschema.Draft202012Validator
     if pruning:
         base = extend_jsonschema_validator_with_pruning(base)
-    any_of = base.VALIDATORS["anyOf"]
-
-    def validate_any_of(validator: Any, branches: list, value: Any, schema: dict) -> Iterator[Any]:
-        if isinstance(value, (int, float, str)) and not isinstance(value, bool):
-            try:
-                tag = _decimal_tag(schema)
-                if tag is not None:
-                    if isinstance(value, str) and not _is_decimal_string(value, tag):
-                        raise ValueError(f"{value!r} is not a valid Decimal string")
-                    branches = _decimal_alternatives(branches, value)
-            except (ValueError, DecimalException) as exc:
-                yield lazy.jsonschema.ValidationError(str(exc), cause=exc)
-                return
-        yield from any_of(validator, branches, value, schema)
-
-    def validate_multiple_of(validator: Any, step: Any, value: Any, schema: dict) -> Iterator[Any]:
-        try:
-            if DECIMAL_SCHEMA_KEY in schema and _decimal_tag(schema) is not None:
-                values = (value,) if isinstance(value, (int, float)) and not isinstance(value, bool) else ()
-                if not _accepts_decimal_step(step, *values):
-                    raise ValueError(f"{value!r} is not a multiple of {step}")
-                return
-        except (ValueError, DecimalException) as exc:
-            yield lazy.jsonschema.ValidationError(str(exc), cause=exc)
-            return
-        yield from base.VALIDATORS["multipleOf"](validator, step, value, schema)
-
-    return lazy.jsonschema.validators.extend(base, {"anyOf": validate_any_of, "multipleOf": validate_multiple_of})
-
-
-def _decimal_number(schema: dict, tag: dict[str, Any], value: int | float | str) -> float:
-    """Normalize a supported Decimal scalar after validation."""
-    number = Decimal(str(value))
-    if not number.is_finite():
-        if not tag.get("allow_inf_nan") or number.is_snan():
-            raise ValueError("non-finite Decimal")
-    places = _supported_places(tag.get("decimal_places"))
-    if number.is_finite() and number and number.adjusted() > 308:
-        raise ValueError("Decimal exceeds the finite float range")
-    if number.is_finite() and places is not None and number.as_tuple().exponent < -places:
-        # One extra digit allows a carry. The float range and places limit bound the required precision.
-        context = Context(prec=max(1, number.adjusted() + places + 2), rounding=ROUND_HALF_UP)
-        number = number.quantize(Decimal((0, (1,), -places)), context=context)
-    if tag.get("max_digits") is not None and number.is_finite() and number:
-        # Count digits on the rounded Decimal without expanding scientific notation.
-        digits = number.as_tuple().digits
-        end = len(digits)
-        while digits[end - 1] == 0:
-            end -= 1
-        point = number.adjusted() + 1
-        if not _fits_decimal_digits(max(0, point), max(0, end - point), tag):
-            raise ValueError("rounded value exceeds the Decimal digit bounds")
-    result = float(number)
-    if number.is_finite() and not math.isfinite(result):
-        raise ValueError("Decimal exceeds the finite float range")
-    # The string branch cannot enforce numeric bounds, and rounding can cross an exclusive bound.
-    numeric_schema = {**schema, "anyOf": _decimal_alternatives(schema["anyOf"], value, number)}
-    if "multipleOf" in numeric_schema and not _accepts_decimal_step(numeric_schema.pop("multipleOf"), value, number):
-        raise ValueError("Decimal does not satisfy multipleOf")
-    error = next(_get_default_validator()(numeric_schema).iter_errors(result), None)
-    if error is not None:
-        raise ValueError(error.message)
-    return result
-
-
-def _normalize_validated_decimals(obj: DataObjectT, schema: JSONSchemaT) -> DataObjectT:
-    """Normalize declared Decimal fields in records, homogeneous lists and nullable values."""
-    definitions = schema.get("$defs", {}) if isinstance(schema, dict) else {}
-
-    def visit(value: Any, node: Any, path: tuple[str | int, ...]) -> Any:
-        seen = set()
-        while isinstance(node, dict) and value is not None and id(node) not in seen:
-            seen.add(id(node))
-            if node is not schema and "$id" in node:
-                break
-            if isinstance(value, (str, int, float)) and not isinstance(value, bool):
-                try:
-                    if (tag := _decimal_tag(node)) is not None:
-                        return _decimal_number(node, tag, value)
-                except (ValueError, DecimalException, OverflowError) as exc:
-                    raise JSONSchemaValidationError(f"Invalid Decimal at {list(path)}: {exc}", path=path) from exc
-            keywords = node.keys() & _get_default_validator().VALIDATORS.keys()
-            if "allOf" in keywords and all(branch in ({}, True) for branch in node["allOf"]):
-                keywords.remove("allOf")
-            if keywords == {"$ref"}:
-                ref = node["$ref"]
-                if not isinstance(ref, str) or not ref.startswith("#/$defs/") or "/" in ref[8:]:
-                    break
-                node = definitions.get(ref[8:].replace("~1", "/").replace("~0", "~"))
-                continue
-            if keywords == {"anyOf"}:
-                alternatives = node["anyOf"]
-                non_null = [branch for branch in alternatives if branch != {"type": "null"}]
-                if len(alternatives) == 2 and len(non_null) == 1:
-                    node = non_null[0]
-                    continue
-                break
-            # A sibling assertion such as const can constrain the entire object or array.
-            if keywords - _CONTAINER_KEYWORDS:
-                break
-            if isinstance(value, dict):
-                for key, child in node.get("properties", {}).items():
-                    if key in value:
-                        value[key] = visit(value[key], child, (*path, key))
-            elif isinstance(value, list) and "items" in node and "prefixItems" not in node:
-                for index, item in enumerate(value):
-                    value[index] = visit(item, node["items"], (*path, index))
-            break
-        return value
-
-    return visit(obj, schema, ())
-
-
-def _get_decimal_info_from_anyof(schema: dict) -> tuple[bool, int | None]:
-    """Check if schema is a Decimal anyOf and extract decimal places.
-
-    Returns (is_decimal, decimal_places) where decimal_places is None if no constraint.
-    """
-    if "anyOf" in schema and DECIMAL_SCHEMA_KEY in schema:
-        tag = validate_decimal_tag(schema[DECIMAL_SCHEMA_KEY])
-        return True, _supported_places(tag.get("decimal_places"))
-    any_of = schema.get("anyOf")
-    if not isinstance(any_of, list):
-        return False, None
-
-    has_number = any(item.get("type") == "number" for item in any_of)
-    if not has_number:
-        return False, None
-
-    for item in any_of:
-        if item.get("type") == "string" and "pattern" in item:
-            match = re.search(r"\\d\{0,(\d+)\}", item["pattern"])
-            if match:
-                return True, int(match.group(1))
-            return True, None  # Decimal without precision constraint
-    return False, None
-
-
-def normalize_decimal_fields(obj: DataObjectT, schema: JSONSchemaT) -> DataObjectT:
-    """Apply legacy Decimal normalization to a dictionary in place, without validating it.
-
-    Use `validate` for schema-aware normalization of nested records and unions.
-    """
-    if not isinstance(obj, dict):
-        return obj
-
-    defs = schema.get("$defs", {})
-    obj_schema = defs.get(schema.get("$ref", "")[len("#/$defs/") :], schema)
-    props = obj_schema.get("properties", {})
-
-    for key, value in obj.items():
-        field_schema = props.get(key, {})
-        if "$ref" in field_schema:
-            field_schema = defs.get(field_schema["$ref"][len("#/$defs/") :], {})
-
-        if isinstance(value, dict):
-            obj[key] = normalize_decimal_fields(value, schema)
-        elif isinstance(value, list):
-            obj[key] = [normalize_decimal_fields(v, schema) if isinstance(v, dict) else v for v in value]
-        elif isinstance(value, (int, float, str)) and not isinstance(value, bool):
-            is_decimal, decimal_places = _get_decimal_info_from_anyof(field_schema)
-            if is_decimal:
-                d = Decimal(str(value))
-                if decimal_places is not None:
-                    d = d.quantize(Decimal((0, (1,), -decimal_places)), rounding=ROUND_HALF_UP)
-                obj[key] = float(d)
-
-    return obj
+    return decimals.extend_with_decimal_validation(base)
 
 
 ## We don't expect the outer data type (e.g. dict, list, or const) to be
@@ -584,4 +271,4 @@ def validate(
     except lazy.jsonschema.ValidationError as exc:
         raise JSONSchemaValidationError(str(exc), path=exc.absolute_path) from exc
 
-    return _normalize_validated_decimals(final_object, schema)
+    return decimals.normalize_validated_decimals(final_object, schema)
