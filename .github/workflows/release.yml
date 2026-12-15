@@ -75,7 +75,7 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.4"
           python-version: "3.11"
@@ -109,9 +109,14 @@ jobs:
     if: needs.resolve.outputs.mode != 'record-uuid'
     needs: resolve
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    # Forward the names so the called job can use the kitmaker environment values.
+    secrets: &kitmaker-secrets
+      KITMAKER_API_TOKEN: ${{ secrets.KITMAKER_API_TOKEN }}
+      KITMAKER_STATE_SECRET: ${{ secrets.KITMAKER_STATE_SECRET }}
     permissions:
       actions: read
       contents: write
+      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -124,9 +129,11 @@ jobs:
     if: needs.resolve.outputs.mode == 'record-uuid'
     needs: resolve
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    secrets: *kitmaker-secrets
     permissions:
       actions: read
       contents: write
+      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -152,7 +159,7 @@ jobs:
           ref: ${{ needs.resolve.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.4"
           python-version: "3.11"
@@ -245,7 +252,7 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.4"
           python-version: "3.11"
@@ -270,7 +277,7 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.4"
           python-version: "3.11"
@@ -290,9 +297,11 @@ jobs:
   build-seal:
     needs: [resolve, build, github-assets]
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    secrets: *kitmaker-secrets
     permissions:
       actions: read
       contents: write
+      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -307,9 +316,11 @@ jobs:
     needs: [resolve, build, github-assets, build-seal]
     # Privileged automation always comes from protected main, including for RCs.
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    secrets: *kitmaker-secrets
     permissions:
       actions: read
       contents: write
+      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -323,9 +334,11 @@ jobs:
     if: needs.resolve.outputs.mode == 'publish'
     needs: [resolve, build, validate]
     uses: NVIDIA-NeMo/DataDesigner/.github/workflows/kitmaker.yml@main
+    secrets: *kitmaker-secrets
     permissions:
       actions: read
       contents: write
+      id-token: write
     with:
       tag: ${{ needs.resolve.outputs.tag }}
       version: ${{ needs.resolve.outputs.version }}
@@ -345,7 +358,7 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.4"
           python-version: "3.11"
@@ -373,7 +386,7 @@ jobs:
         with:
           ref: main
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.4"
           python-version: "3.11"

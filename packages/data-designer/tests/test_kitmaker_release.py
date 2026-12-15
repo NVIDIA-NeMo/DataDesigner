@@ -9,6 +9,7 @@ import io
 import json
 import subprocess
 import tarfile
+from email.utils import formatdate
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -259,8 +260,130 @@ def test_only_confirmed_post_rejections_allow_another_attempt(
     with pytest.raises(RELEASE.ReleaseError) as exc:
         RELEASE.api_request("projects/1/releases" if is_post else "status/uuid", TOKEN, {} if is_post else None)
     assert isinstance(exc.value, RELEASE.RequestRejected) is rejected
+    assert exc.value.http_status == (http_status if exit_code == 22 else 0)
     assert TOKEN not in str(exc.value)
     assert "--write-out" in request.call_args.args[0]
+
+
+def test_ferry_renews_identity_for_submission_and_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    issuer = "https://issuer.example/oidc?api-version=2.0"
+    monkeypatch.setenv("KITMAKER_FERRY", "true")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", issuer)
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "issuer-credential")
+    request = Mock(
+        side_effect=[
+            subprocess.CompletedProcess([], 0, '{"value":"first-identity"}', ""),
+            subprocess.CompletedProcess([], 0, '{"release_uuid":"test-id"}', ""),
+            subprocess.CompletedProcess([], 0, '{"value":"second-identity"}', ""),
+            subprocess.CompletedProcess([], 0, '{"status":"completed"}', ""),
+        ]
+    )
+    monkeypatch.setattr(RELEASE.subprocess, "run", request)
+
+    assert RELEASE.api_request("projects/1/releases", TOKEN, {"payload": []}) == {"release_uuid": "test-id"}
+    assert RELEASE.api_request("status/test-id", TOKEN) == {"status": "completed"}
+
+    mint, submit, refresh, poll = request.call_args_list
+    for call in (mint, refresh):
+        assert call.args[0][-1] == f"{issuer}&audience=charon.nvidia.com"
+        assert call.kwargs["input"] == "Authorization: Bearer issuer-credential\n"
+        assert "issuer-credential" not in call.args[0]
+    for call, path, identity in (
+        (submit, "projects/1/releases", "first-identity"),
+        (poll, "status/test-id", "second-identity"),
+    ):
+        assert call.args[0][-1] == f"{RELEASE.FERRY_API}/{path}"
+        assert TOKEN not in " ".join(call.args[0]) and identity not in " ".join(call.args[0])
+        assert f"Authorization: Bearer {TOKEN}\n" in call.kwargs["input"]
+        assert f"X-Charon-GHA-Token: {identity}\n" in call.kwargs["input"]
+
+
+def test_oidc_failure_leaves_no_submission_intent(
+    prepared: Path, project_config: dict[str, Any], curl: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("KITMAKER_FERRY", "true")
+    monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", raising=False)
+    checkpoint = Mock()
+
+    with pytest.raises(RELEASE.ReleaseError, match="id-token: write"):
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, upload=False, checkpoint=checkpoint)
+
+    checkpoint.assert_not_called()
+    assert not curl["posts"]
+    assert not list(prepared.glob("*-dry-run.json"))
+
+
+@pytest.mark.parametrize(
+    "failures, outcome, timeout, delays",
+    [
+        ([("oidc", 429, "60"), ("portal", 0, None), ("portal", 503, None)], "completed", 100, [60, 4, 8]),
+        ([("portal", 429, formatdate(80, usegmt=True))], "completed", 100, [80]),
+        ([("portal", 429, "invalid")], "completed", 100, [2]),
+        ([("portal", 429, None)], "completed", 100, [2]),
+        ([("portal", 429, "60")], "timed out", 5, [5]),
+        ([("portal", 503, None)] * 4, "error", 100, [2, 4, 8]),
+        ([("portal", 403, None)], "error", 100, []),
+    ],
+)
+def test_release_retries_transient_ferry_polls_without_resubmitting(
+    failures: list[tuple[str, int, str | None]],
+    outcome: str,
+    timeout: int,
+    delays: list[int],
+    prepared: Path,
+    project_config: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("KITMAKER_FERRY", "true")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://issuer.example/oidc")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "issuer-credential")
+    monkeypatch.setattr(RELEASE, "verify_staged_artifact", Mock())
+    elapsed = 0.0
+
+    def advance(delay: float) -> None:
+        nonlocal elapsed
+        elapsed += delay
+
+    sleep = Mock(side_effect=advance)
+    monkeypatch.setattr(RELEASE.time, "sleep", sleep)
+    monkeypatch.setattr(RELEASE.time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(RELEASE.time, "time", lambda: 0.0)
+    identity = subprocess.CompletedProcess([], 0, '{"value":"ferry-identity"}', "")
+    events = [identity, subprocess.CompletedProcess([], 0, f'{{"release_uuid":"{UUID(int=1)}"}}', "")]
+    for source, status, retry_after in failures:
+        if source == "portal":
+            events.append(identity)
+        stderr = f"\nKITMAKER_HTTP_STATUS:{status:03}\nKITMAKER_RETRY_AFTER:{retry_after or ''}\n"
+        events.append(subprocess.CompletedProcess([], 22 if status else 7, "", stderr))
+    if outcome == "completed":
+        events.extend(
+            [
+                identity,
+                subprocess.CompletedProcess([], 0, '{"status":"completed","jobs":[{"status":"success"}]}', ""),
+            ]
+        )
+    request = Mock(side_effect=events)
+    monkeypatch.setattr(RELEASE.subprocess, "run", request)
+    checkpoint = Mock()
+    arguments = dict(
+        upload=False,
+        filename=f"{RELEASE.PROJECTS[0].replace('-', '_')}-{VERSION}.tar.gz",
+        checkpoint=checkpoint,
+        timeout=timeout,
+    )
+    if outcome == "completed":
+        RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, **arguments)
+    elif outcome == "timed out":
+        with pytest.raises(RELEASE.ReleaseError, match="Polling timed out"):
+            RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, **arguments)
+    else:
+        with pytest.raises(RELEASE.PortalHTTPError):
+            RELEASE.release(VERSION, prepared, project_config, STAGING, TOKEN, **arguments)
+
+    assert [call.args[0] for call in sleep.call_args_list] == delays
+    assert sum("--data-binary" in call.args[0] for call in request.call_args_list) == 1
+    assert request.call_count == len(events)
+    assert checkpoint.call_count == 2
 
 
 @pytest.mark.parametrize("token", ["", "invalid\ntoken", 'invalid"token', "invalid\\token"])
