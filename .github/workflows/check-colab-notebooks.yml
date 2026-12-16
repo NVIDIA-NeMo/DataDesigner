@@ -58,7 +58,7 @@ jobs:
       - name: Check for differences
         run: |
           git add -N docs/colab_notebooks/
-          MEANINGFUL_DIFF=$(git diff -- docs/colab_notebooks/)
+          MEANINGFUL_DIFF=$(git diff docs/colab_notebooks/)
 
           if [ -n "$MEANINGFUL_DIFF" ]; then
             echo "❌ Colab notebooks are out of sync with source files"
