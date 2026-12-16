@@ -5,16 +5,10 @@ on:
     branches: [ main ]
     paths:
       - 'docs/notebook_source/*.py'
-      - 'docs/colab_notebooks/*.ipynb'
-      - 'docs/scripts/generate_colab_notebooks.py'
-      - '.github/workflows/check-colab-notebooks.yml'
   pull_request:
     branches: [ main ]
     paths:
       - 'docs/notebook_source/*.py'
-      - 'docs/colab_notebooks/*.ipynb'
-      - 'docs/scripts/generate_colab_notebooks.py'
-      - '.github/workflows/check-colab-notebooks.yml'
   workflow_dispatch:
 
 permissions: {}
@@ -40,20 +34,38 @@ jobs:
       - name: Install dependencies
         run: uv sync --frozen --only-group docs
 
-      - name: Generate Colab notebooks
-        shell: bash
+      - name: Get changed notebook sources
+        id: changed
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
-            git diff --no-renames --name-only -z --diff-filter=D "$BASE_SHA" "$GITHUB_SHA" -- 'docs/notebook_source/*.py' |
-              while IFS= read -r -d '' source_path; do
-                file="${source_path##*/}"
-                rm -f -- "docs/colab_notebooks/${file%.py}.ipynb"
-              done
+          if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "full=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-          make generate-colab-notebooks
+          while IFS= read -r -d '' source_path; do
+            printf '%s\0' "${source_path##*/}"
+          done < <(git diff --no-renames --name-only -z --diff-filter=ACDMT "$BASE_SHA" "$GITHUB_SHA" -- 'docs/notebook_source/*.py') > "$RUNNER_TEMP/changed-notebook-sources"
+
+          while IFS= read -r -d '' source_path; do
+            printf '%s\0' "${source_path##*/}"
+          done < <(git diff --no-renames --name-only -z --diff-filter=D "$BASE_SHA" "$GITHUB_SHA" -- 'docs/notebook_source/*.py') > "$RUNNER_TEMP/deleted-notebook-sources"
+
+      - name: Generate Colab notebooks
+        env:
+          FULL_REGENERATION: ${{ steps.changed.outputs.full }}
+        run: |
+          if [ "$FULL_REGENERATION" = "true" ]; then
+            make generate-colab-notebooks
+            exit 0
+          fi
+
+          while IFS= read -r -d '' file; do
+            rm -f "docs/colab_notebooks/${file%.py}.ipynb"
+          done < "$RUNNER_TEMP/deleted-notebook-sources"
+
+          make generate-colab-notebooks FILES_FILE="$RUNNER_TEMP/changed-notebook-sources"
 
       - name: Check for differences
         run: |
