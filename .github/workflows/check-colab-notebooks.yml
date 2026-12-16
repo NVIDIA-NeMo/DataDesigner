@@ -58,7 +58,15 @@ jobs:
       - name: Check for differences
         run: |
           git add -N docs/colab_notebooks/
-          if ! git diff --exit-code -- docs/colab_notebooks/; then
-            echo "Colab notebooks are out of sync. Run 'make generate-colab-notebooks' and commit the changes."
+          MEANINGFUL_DIFF=$(git diff -- docs/colab_notebooks/)
+
+          if [ -n "$MEANINGFUL_DIFF" ]; then
+            echo "❌ Colab notebooks are out of sync with source files"
+            echo ""
+            echo "The generated notebooks differ from the committed ones."
+            echo "Please run 'make generate-colab-notebooks' locally and commit the changes."
+            echo ""
+            echo "Differences found:"
+            echo "$MEANINGFUL_DIFF"
             exit 1
           fi
