@@ -2275,7 +2275,7 @@ class AsyncTaskScheduler:
             for col in write_cols:
                 if col in result_df.columns:
                     values = [record[col] for record in result_records]
-                    self._buffer_manager.update_batch(task.row_group, col, values)
+                    self._buffer_manager.update_batch(task.row_group, col, values, dtype=result_df[col].dtype)
 
         return result_df
 

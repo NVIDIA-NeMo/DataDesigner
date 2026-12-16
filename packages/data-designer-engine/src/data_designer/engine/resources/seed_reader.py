@@ -51,6 +51,7 @@ from data_designer.errors import DataDesignerError
 if TYPE_CHECKING:
     import duckdb
     import pandas as pd
+    import pyarrow as pa
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +167,29 @@ class DuckDBSeedReaderBatchReader:
         return self._batch_reader.read_next_batch()
 
 
+def seed_batch_to_dataframe(batch: SeedReaderBatch) -> pd.DataFrame:
+    """Keep integers exact when a built-in or plugin seed reader supplies an Arrow batch."""
+    if not isinstance(batch, lazy.pa.RecordBatch):
+        return batch.to_pandas()
+    # The default Arrow-to-pandas conversion promotes nullable integers to float64,
+    # even inside lists. Keep the Arrow buffers until individual rows are requested.
+    typed = {field.name for field in batch.schema if _contains_integer(field.type)}
+    if not typed:
+        return batch.to_pandas()
+    frame = batch.select([name for name in batch.schema.names if name not in typed]).to_pandas()
+    for name in typed:
+        frame[name] = lazy.pd.arrays.ArrowExtensionArray(batch.column(name))
+    return frame[batch.schema.names]
+
+
+def _contains_integer(dtype: pa.DataType) -> bool:
+    if lazy.pa.types.is_struct(dtype):
+        return any(_contains_integer(field.type) for field in dtype)
+    if lazy.pa.types.is_list(dtype) or lazy.pa.types.is_large_list(dtype) or lazy.pa.types.is_fixed_size_list(dtype):
+        return _contains_integer(dtype.value_type)
+    return lazy.pa.types.is_integer(dtype)
+
+
 class DecodingSeedReaderBatchReader:
     """Restore encoded file values after DuckDB has materialized a batch."""
 
@@ -176,7 +200,7 @@ class DecodingSeedReaderBatchReader:
     def read_next_batch(self) -> SeedReaderBatch:
         batch = self._reader.read_next_batch()
         try:
-            return PandasSeedReaderBatch(decode_storage_dataframe(batch.to_pandas(), self._plan))
+            return PandasSeedReaderBatch(decode_storage_dataframe(seed_batch_to_dataframe(batch), self._plan))
         except (ValueError, TypeError) as exc:
             raise SeedReaderError(f"Cannot decode JSON storage seed batch: {exc}") from exc
 
@@ -205,7 +229,7 @@ class HydratingSeedReaderBatchReader:
                     raise
                 raise SeedReaderError(self._no_rows_error_message) from None
 
-            manifest_records = manifest_batch.to_pandas().to_dict(orient="records")
+            manifest_records = seed_batch_to_dataframe(manifest_batch).to_dict(orient="records")
             hydrated_records = self._hydrate_records(manifest_records)
             if not hydrated_records:
                 continue

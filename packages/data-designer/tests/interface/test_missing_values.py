@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from data_designer.config.column_configs import CustomColumnConfig, ExpressionColumnConfig
@@ -14,6 +16,8 @@ from data_designer.config.config_builder import DataDesignerConfigBuilder
 from data_designer.config.custom_column import custom_column_generator
 from data_designer.config.models import ModelProvider
 from data_designer.config.run_config import RunConfig
+from data_designer.config.seed import SamplingStrategy
+from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.seed_source_dataframe import DataFrameSeedSource
 from data_designer.engine.secret_resolver import PlaintextResolver
 from data_designer.interface.data_designer import DataDesigner
@@ -24,10 +28,8 @@ def flag_missing_value(row: dict[str, Any]) -> dict[str, Any]:
     return {**row, "flag": "MISSING" if row["value"] is None else "PRESENT"}
 
 
-@pytest.mark.parametrize("run", ["preview", "create"])
-def test_a_missing_seed_text_value_reaches_templates_and_generators_as_none(
-    tmp_path: Path, stub_model_providers: list[ModelProvider], run: str
-) -> None:
+@pytest.fixture
+def designer(tmp_path: Path, stub_model_providers: list[ModelProvider]) -> DataDesigner:
     managed = tmp_path / "managed"
     managed.mkdir()
     designer = DataDesigner(
@@ -37,6 +39,11 @@ def test_a_missing_seed_text_value_reaches_templates_and_generators_as_none(
         managed_assets_path=managed,
     )
     designer.set_run_config(RunConfig(otel_metrics_port=None))
+    return designer
+
+
+@pytest.mark.parametrize("run", ["preview", "create"])
+def test_a_missing_seed_text_value_reaches_templates_and_generators_as_none(designer: DataDesigner, run: str) -> None:
     config = DataDesignerConfigBuilder().with_seed_dataset(
         DataFrameSeedSource(df=pd.DataFrame({"value": ["present", None, ""]}))
     )
@@ -52,3 +59,50 @@ def test_a_missing_seed_text_value_reaches_templates_and_generators_as_none(
 
     assert dataset["rendered"].tolist() == ["PRESENT", "MISSING", "PRESENT"]
     assert dataset["flag"].tolist() == ["PRESENT", "MISSING", "PRESENT"]
+
+
+@pytest.mark.parametrize("run", ["preview", "create"])
+@pytest.mark.parametrize("dtype, value", [(pa.int64(), 2**53 + 1), (pa.uint64(), 2**64 - 1)])
+def test_recipe_preserves_nullable_and_nested_seed_integers(
+    designer: DataDesigner, tmp_path: Path, run: str, dtype: pa.DataType, value: int
+) -> None:
+    source = tmp_path / "seeds.parquet"
+    seed = pa.table(
+        {
+            "id": pa.array([value, None, None, None], type=dtype),
+            "record": pa.array(
+                [{"ids": [value, None]}, {"ids": []}, None, {"ids": None}],
+                type=pa.struct([("ids", pa.list_(dtype))]),
+            ),
+        }
+    )
+    pq.write_table(seed, source)
+    config = DataDesignerConfigBuilder().with_seed_dataset(
+        LocalFileSeedSource(path=str(source)), sampling_strategy=SamplingStrategy.ORDERED
+    )
+    config.add_column(
+        ExpressionColumnConfig(
+            name="observed",
+            expr="{{ 'missing' if id is none else id + 1 }}|"
+            "{% if record is none %}no-record{% elif record.ids is none %}no-list{% elif record.ids %}"
+            "{{ record.ids[0] + 1 }}:{{ record.ids[1] is none }}{% else %}empty{% endif %}",
+            dtype="str",
+        )
+    )
+
+    if run == "preview":
+        observed = designer.preview(config, num_records=4).dataset["observed"].tolist()
+    else:
+        designer.set_run_config(RunConfig(buffer_size=2, otel_metrics_port=None))
+        results = designer.create(config, num_records=4, dataset_name="integers")
+        batches = [
+            pq.read_table(path) for path in sorted(results.artifact_storage.final_dataset_path.glob("*.parquet"))
+        ]
+        assert len(batches) == 2
+        for batch in batches:
+            assert batch.schema.field("id").type == dtype
+            assert batch.schema.field("record").type.field("ids").type.value_type == dtype
+        stored = pa.concat_tables(batches)
+        assert stored.select(seed.column_names).to_pylist() == seed.to_pylist()
+        observed = stored["observed"].to_pylist()
+    assert observed == [f"{value + 1}|{value + 1}:True", "missing|empty", "missing|no-record", "missing|no-list"]

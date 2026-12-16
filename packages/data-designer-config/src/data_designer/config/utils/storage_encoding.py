@@ -67,21 +67,22 @@ def validate_storage_plans(schemas: list[pa.Schema]) -> JsonStoragePlan:
 
 
 def create_logical_dataframe(
-    records: list[dict[str, Any]], json_columns: list[str], *, index: list[int] | None = None
+    records: list[dict[str, Any]],
+    json_columns: list[str],
+    *,
+    index: list[int] | None = None,
+    column_dtypes: dict[str, pd.ArrowDtype] | None = None,
 ) -> pd.DataFrame:
-    """Create logical rows without inferring types for declared JSON columns.
-
-    Preserve the input records and column order. Native columns retain normal
-    pandas inference; JSON columns keep their original Python values and types.
-    """
-    protected = [name for name in json_columns if any(name in row for row in records)]
+    """Build rows with their declared Arrow types and object dtype for logical JSON values."""
+    dtypes = {**(column_dtypes or {}), **dict.fromkeys(json_columns, object)}
+    protected = [name for name in dtypes if any(name in row for row in records)]
     if not protected:
         return lazy.pd.DataFrame(records, index=index)
     column_names = list(dict.fromkeys(name for row in records for name in row))
     native_records = [{name: value for name, value in row.items() if name not in protected} for row in records]
     frame = lazy.pd.DataFrame(native_records, index=index)
     for name in protected:
-        frame[name] = lazy.pd.Series([row.get(name) for row in records], index=frame.index, dtype=object)
+        frame[name] = lazy.pd.Series([row.get(name) for row in records], index=frame.index, dtype=dtypes[name])
     return frame.loc[:, column_names]
 
 
