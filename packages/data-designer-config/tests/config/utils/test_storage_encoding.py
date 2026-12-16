@@ -561,6 +561,22 @@ def test_native_nan_siblings_keep_pandas_null_semantics(mixed: bool) -> None:
     assert pd.isna(frame.iloc[0]["payload"]["native"])
 
 
+def test_editing_a_native_sibling_keeps_new_fields_and_fractional_values() -> None:
+    plan = JsonStoragePlan(columns={"record": [["tag"]]})
+    source = pa.table(
+        {
+            "record": pa.array(
+                [{"id": 2**64 - 1, "tag": '"ok"'}], type=pa.struct([("id", pa.uint64()), ("tag", pa.string())])
+            )
+        }
+    ).replace_schema_metadata({JSON_STORAGE_METADATA_KEY: plan.model_dump_json().encode()})
+    logical = decode_storage_table(source)
+    logical.at[0, "record"] = {"id": 2.5, "tag": {"ok": True}, "added": "new"}
+    encoded = encode_storage_table(logical, plan)
+    assert encoded.schema.field("record").type.field("id").type == pa.float64()
+    assert decode_storage_table(encoded).to_dict("records") == logical.to_dict("records")
+
+
 def test_native_null_normalization_does_not_relax_annotated_json_values() -> None:
     frame = pd.DataFrame({"payload": [{"arguments": {"x": float("nan")}, "native": float("nan")}]})
     with pytest.raises(InvalidFileFormatError, match="column 'payload', row 0"):

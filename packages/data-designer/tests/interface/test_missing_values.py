@@ -19,6 +19,8 @@ from data_designer.config.run_config import RunConfig
 from data_designer.config.seed import SamplingStrategy
 from data_designer.config.seed_source import LocalFileSeedSource
 from data_designer.config.seed_source_dataframe import DataFrameSeedSource
+from data_designer.config.utils.storage_encoding import decode_storage_table, encode_storage_table, read_storage_plan
+from data_designer.config.utils.storage_schema import JSON_STORAGE_METADATA_KEY, JsonStoragePlan
 from data_designer.engine.secret_resolver import PlaintextResolver
 from data_designer.interface.data_designer import DataDesigner
 
@@ -106,3 +108,48 @@ def test_recipe_preserves_nullable_and_nested_seed_integers(
         assert stored.select(seed.column_names).to_pylist() == seed.to_pylist()
         observed = stored["observed"].to_pylist()
     assert observed == [f"{value + 1}|{value + 1}:True", "missing|empty", "missing|no-record", "missing|no-list"]
+
+
+@pytest.mark.parametrize("dataframe_seed", [False, True], ids=["file", "dataframe"])
+def test_uint64_seed_sibling_survives_json_encoding(
+    designer: DataDesigner, tmp_path: Path, dataframe_seed: bool
+) -> None:
+    limit = 2**64 - 1
+    record_type = pa.struct([("ids", pa.list_(pa.uint64())), ("tag", pa.string())])
+    records = [
+        None,
+        None,
+        None,
+        {"ids": [], "tag": None},
+        {"ids": [7], "tag": '["small"]'},
+        {"ids": [limit, None], "tag": '{"kind":"large"}'},
+    ]
+    plan = JsonStoragePlan(columns={"record": [["tag"]]})
+    table = pa.table({"record": pa.array(records, type=record_type)}).replace_schema_metadata(
+        {JSON_STORAGE_METADATA_KEY: plan.model_dump_json().encode()}
+    )
+    source = tmp_path / "mixed.parquet"
+    pq.write_table(table, source)
+    seed = (
+        DataFrameSeedSource(df=decode_storage_table(table)) if dataframe_seed else LocalFileSeedSource(path=str(source))
+    )
+    config = DataDesignerConfigBuilder().with_seed_dataset(seed, sampling_strategy=SamplingStrategy.ORDERED)
+    config.add_column(
+        ExpressionColumnConfig(
+            name="observed",
+            expr="{% if record and record.tag is mapping %}{{ record.ids[0] + 1 }}:{{ record.tag.kind }}:"
+            "{{ record.ids[1] is none }}{% else %}other{% endif %}",
+            dtype="str",
+        )
+    )
+    designer.set_run_config(RunConfig(buffer_size=2, otel_metrics_port=None))
+    result = designer.create(config, num_records=len(records), dataset_name="mixed")
+    batches = [pq.read_table(path) for path in sorted(result.artifact_storage.final_dataset_path.glob("*.parquet"))]
+    assert len(batches) == 3
+    for batch in batches:
+        assert batch.schema.field("record").type == record_type
+        assert read_storage_plan(batch.schema) == plan
+    stored = pa.concat_tables(batches)
+    assert stored["record"].to_pylist() == records
+    assert stored["observed"].to_pylist() == ["other"] * 5 + [f"{limit + 1}:large:True"]
+    assert encode_storage_table(result.load_dataset(), plan)["record"].to_pylist() == records

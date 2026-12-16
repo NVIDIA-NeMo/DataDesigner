@@ -137,7 +137,11 @@ class SeedDatasetColumnGenerator(FromScratchColumnGenerator[SeedDatasetMultiColu
         while len(df_sample) < num_records:
             try:
                 df_batch = seed_batch_to_dataframe(self._batch_reader.read_next_batch())
-                df_sample = lazy.pd.concat([df_sample, df_batch], ignore_index=True)
+                df_sample = (
+                    df_batch.reset_index(drop=True)
+                    if df_sample.empty
+                    else lazy.pd.concat([df_sample, df_batch], ignore_index=True)
+                )
             except StopIteration:
                 self._reset_batch_reader(num_records)
 

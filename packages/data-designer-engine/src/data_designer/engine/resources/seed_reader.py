@@ -33,6 +33,7 @@ from data_designer.config.seed_source_dataframe import DataFrameSeedSource
 from data_designer.config.utils.storage_encoding import (
     decode_storage_dataframe,
     encode_storage_table,
+    integer_leaves,
     read_dataframe_storage_plan,
     validate_storage_plans,
 )
@@ -51,7 +52,6 @@ from data_designer.errors import DataDesignerError
 if TYPE_CHECKING:
     import duckdb
     import pandas as pd
-    import pyarrow as pa
 
 logger = logging.getLogger(__name__)
 
@@ -173,21 +173,13 @@ def seed_batch_to_dataframe(batch: SeedReaderBatch) -> pd.DataFrame:
         return batch.to_pandas()
     # The default Arrow-to-pandas conversion promotes nullable integers to float64,
     # even inside lists. Keep the Arrow buffers until individual rows are requested.
-    typed = {field.name for field in batch.schema if _contains_integer(field.type)}
+    typed = {field.name for field in batch.schema if next(integer_leaves(field.type), None) is not None}
     if not typed:
         return batch.to_pandas()
     frame = batch.select([name for name in batch.schema.names if name not in typed]).to_pandas()
     for name in typed:
         frame[name] = lazy.pd.arrays.ArrowExtensionArray(batch.column(name))
     return frame[batch.schema.names]
-
-
-def _contains_integer(dtype: pa.DataType) -> bool:
-    if lazy.pa.types.is_struct(dtype):
-        return any(_contains_integer(field.type) for field in dtype)
-    if lazy.pa.types.is_list(dtype) or lazy.pa.types.is_large_list(dtype) or lazy.pa.types.is_fixed_size_list(dtype):
-        return _contains_integer(dtype.value_type)
-    return lazy.pa.types.is_integer(dtype)
 
 
 class DecodingSeedReaderBatchReader:

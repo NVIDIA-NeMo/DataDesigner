@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.column_configs import ExpressionColumnConfig, GenerationStrategy
+from data_designer.config.utils.storage_schema import JSON_SEED_FIELD_TYPES_ATTR
 from data_designer.engine.capacity import (
     AsyncCapacityConfigured,
     AsyncCapacityObservedMaxima,
@@ -2275,7 +2276,13 @@ class AsyncTaskScheduler:
             for col in write_cols:
                 if col in result_df.columns:
                     values = [record[col] for record in result_records]
-                    self._buffer_manager.update_batch(task.row_group, col, values, dtype=result_df[col].dtype)
+                    self._buffer_manager.update_batch(
+                        task.row_group,
+                        col,
+                        values,
+                        dtype=result_df[col].dtype,
+                        json_seed_field_type=result_df.attrs.get(JSON_SEED_FIELD_TYPES_ATTR, {}).get(col),
+                    )
 
         return result_df
 
