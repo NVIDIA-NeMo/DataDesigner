@@ -195,8 +195,8 @@ import data_designer.config as dd
 validator_params = dd.RemoteValidatorParams(
     endpoint_url="https://api.example.com/validate",
     timeout=30.0,  # Request timeout in seconds
-    max_retries=3,  # Retry attempts on failure
-    retry_backoff=2.0,  # Exponential backoff factor
+    max_retries=3,  # Up to three retries after the initial POST
+    retry_backoff=2.0,  # Multiplier for exponential backoff
     max_parallel_requests=4,  # Concurrent request limit
     output_schema={  # Optional: enforce response schema
         "type": "object",
@@ -248,14 +248,15 @@ The endpoint must return:
 }
 ```
 
-**Retry Behavior:**
+**Retry Behavior**
 
-The validator automatically retries on:
+The validator retries a batch after transient network errors or HTTP responses with status 429, 500, 502, 503, or 504. With the default `max_retries=3`, it can send up to four POST requests per batch.
 
-- Network errors
-- HTTP status codes: 429 (rate limit), 500, 502, 503, 504
+The HTTP client honors a positive delay in the `Retry-After` header. Otherwise, it uses exponential backoff with jitter, choosing a random delay between zero and `retry_backoff * 2**n` seconds for retry `n` (starting at 1). With `retry_backoff=2.0`, the first three backoff delays are at most 4, 8, and 16 seconds, respectively. The client caps each wait at 120 seconds.
 
-Failed requests use exponential backoff: `delay = retry_backoff^attempt`.
+<Note>
+If the endpoint processes a batch but the response is lost, a retry can deliver the same batch again. Make sure your endpoint can safely process repeated requests, or set `max_retries=0` to disable automatic retries.
+</Note>
 
 **Parallelization:**
 
