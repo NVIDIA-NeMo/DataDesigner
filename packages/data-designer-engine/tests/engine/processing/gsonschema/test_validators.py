@@ -3,9 +3,20 @@
 
 from __future__ import annotations
 
-import pytest
+from decimal import Decimal
+from pathlib import Path
 
-from data_designer.engine.processing.gsonschema.validators import JSONSchemaValidationError, validate
+import pytest
+from pydantic import BaseModel, Field
+
+import data_designer.lazy_heavy_imports as lazy
+from data_designer.config.utils.type_helpers import model_json_schema
+from data_designer.engine.processing.gsonschema.validators import (
+    JSONSchemaValidationError,
+    extend_jsonschema_validator_with_pruning,
+    normalize_decimal_fields,
+    validate,
+)
 
 
 @pytest.mark.parametrize("no_extra_properties", [False, True])
@@ -420,6 +431,36 @@ def test_validate_pruned_one_of_result_exclusivity(
     assert data == {"a": 1, "extra": 2}
 
 
+def test_pruning_supports_drafts_without_union_keywords() -> None:
+    validator = extend_jsonschema_validator_with_pruning(lazy.jsonschema.Draft3Validator)
+    row = {"extra": 1}
+    validator({"type": "object", "additionalProperties": False}).validate(row)
+    assert row == {}
+
+
+@pytest.fixture
+def cent_price_schema() -> dict:
+    class Price(BaseModel):
+        amount: Decimal = Field(multiple_of=Decimal("0.01"))
+
+    return model_json_schema(Price)
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.parametrize("value", ["memo", 0.07])
+def test_one_of_keeps_decimal_checks(cent_price_schema: dict, value: str | float, pruning: bool) -> None:
+    schema = {"oneOf": [cent_price_schema["properties"]["amount"], {"type": "string"}]}
+    assert validate(value, schema, pruning=pruning) == value
+    with pytest.raises(JSONSchemaValidationError):
+        validate("0.07", schema, pruning=pruning)  # Both alternatives match.
+
+
+def test_one_of_rechecks_pruned_decimal_with_local_references(cent_price_schema: dict) -> None:
+    cent_price_schema["additionalProperties"] = False
+    schema = {"$defs": {"Price": cent_price_schema}, "oneOf": [{"$ref": "#/$defs/Price"}, {"type": "string"}]}
+    assert validate({"amount": 0.07, "extra": 1}, schema, pruning=True) == {"amount": 0.07}
+
+
 def test_normalize_decimal_anyof_fields() -> None:
     """Test that Decimal-like anyOf fields are normalized to floats with proper precision."""
     schema = {
@@ -449,3 +490,315 @@ def test_normalize_decimal_anyof_fields() -> None:
     result3 = validate({"name": "Gizmo", "price": "249.99"}, schema)
     assert result3["price"] == 249.99
     assert isinstance(result3["price"], float)
+
+
+@pytest.mark.parametrize(
+    "price_schema",
+    [
+        {"anyOf": [{"type": "number"}, {"type": "string", "pattern": r"^\d+\.\d{0,2}$"}]},
+        {"anyOf": [{"type": "number"}, {"type": "string"}], "x-data-designer-decimal": {"decimal_places": 2}},
+    ],
+)
+def test_standalone_decimal_normalization_preserves_its_calling_convention(price_schema: dict) -> None:
+    schema = {
+        "$defs": {"Price": price_schema},
+        "properties": {"price": {"$ref": "#/$defs/Price"}},
+        "required": ["name"],
+    }
+    row = {"price": "1.255", "code": "0012"}
+    assert normalize_decimal_fields(obj=row, schema=schema) is row
+    assert row == {"price": 1.26, "code": "0012"}
+    rows = [row]
+    assert normalize_decimal_fields(rows, schema) is rows
+    assert normalize_decimal_fields("1.255", price_schema) == "1.255"
+
+
+class _LineItem(BaseModel):
+    price: Decimal = Field(decimal_places=2)
+    total: str
+
+
+class _Order(BaseModel):
+    total: Decimal = Field(decimal_places=2)
+    item: _LineItem
+    backup: _LineItem | None
+    items: list[_LineItem] | None
+
+
+@pytest.mark.parametrize("root_keywords", [{}, {"$id": "urn:example:order"}, {"allOf": [{}]}])
+def test_nested_decimal_fields_survive_parquet(tmp_path: Path, root_keywords: dict) -> None:
+    schema = {**model_json_schema(_Order), **root_keywords}
+    rows = []
+    for value, optional in [("1.25", True), (1.255, False)]:
+        item = {"price": value, "total": "0012"}
+        row = {
+            "total": value,
+            "item": item,
+            "backup": item if optional else None,
+            "items": [item] if optional else None,
+        }
+        rows.append(validate(row, schema, pruning=True, no_extra_properties=True))
+
+    assert rows[0]["backup"]["price"] == rows[0]["items"][0]["price"] == 1.25
+    assert rows[1]["backup"] is rows[1]["items"] is None
+    assert [r["total"] for r in rows] == [1.25, 1.26]
+    path = tmp_path / "batch.parquet"
+    lazy.pd.DataFrame(rows).to_parquet(path, index=False)
+    result = lazy.pd.read_parquet(path)
+    assert [item["price"] for item in result["item"]] == [1.25, 1.26]
+    assert [item["total"] for item in result["item"]] == ["0012", "0012"]
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        (r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d*$", 1.23456),
+        (r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d{0,2}0*$", 1.23),
+        (r"^(?!^[-+.]*$)[+-]?0*(?:\d{0,6}|(?=[\d.]{1,7}0*$)\d*\.\d*0*$)", 1.23456),
+        (r"^(?!^[-+.]*$)[+-]?0*(?:\d{0,4}|(?=[\d.]{1,7}0*$)\d{0,4}\.\d{0,2}0*$)", 1.23),
+    ],
+)
+def test_normalize_untagged_decimal_pattern(pattern: str, expected: float) -> None:
+    schema = {
+        "type": "object",
+        "properties": {"price": {"anyOf": [{"type": "number"}, {"type": "string", "pattern": pattern}]}},
+    }
+
+    assert validate({"price": "1.25"}, schema) == {"price": 1.25}
+    assert validate({"price": 1.23456}, schema) == {"price": expected}
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        r"^[0-9]{4}$",
+        r"^(?!^[-+.]*$)[+-]?0*\d{4}$",
+        r"^(?!^[-+.]*$)[+-]?0*(?:\d{0,5}|(?=[\d.]{1,7}0*$)\d{0,5}\.\d{0,2}0*$)",
+    ],
+)
+def test_nested_patterned_string_or_number_keeps_leading_zeros(pattern: str, pruning: bool) -> None:
+    identifier = {"anyOf": [{"type": "string", "pattern": pattern}, {"type": "number"}]}
+    schema = {"type": "object", "properties": {"product": {"type": "object", "properties": {"id": identifier}}}}
+    record = {"product": {"id": "0012"}}
+
+    assert validate(record, schema, pruning=pruning) == record
+
+
+class _Bounded(BaseModel):
+    price: Decimal = Field(max_digits=6, decimal_places=2)
+
+
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [
+        ("1234.56", True),
+        ("001234.5600", True),
+        ("-0.5", True),
+        (".5", True),
+        ("5.", True),
+        ("1.5e3", True),
+        ("1.20e-1", True),
+        ("0e-999999999", True),
+        ("12345.6", False),
+        ("1.234", False),
+        ("1e-999999999", False),
+        ("1234567", False),
+        ("", False),
+        (".", False),
+        ("+", False),
+        ("1.2.3", False),
+        ("12x", False),
+        ("NaN", False),
+        ("١٢", False),
+    ],
+)
+def test_decimal_strings_are_checked_against_the_field_constraints(value: str, valid: bool) -> None:
+    schema = model_json_schema(_Bounded)
+    if valid:
+        assert isinstance(validate({"price": value}, schema)["price"], float)
+    else:
+        with pytest.raises(JSONSchemaValidationError):
+            validate({"price": value}, schema)
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.parametrize("value", ["1.002", "1.002e0", "1002E-3"])
+def test_decimal_strings_cannot_round_into_range(value: str, pruning: bool) -> None:
+    class Price(BaseModel):
+        amount: Decimal = Field(decimal_places=2, le=1)
+
+    with pytest.raises(JSONSchemaValidationError):
+        validate({"amount": value}, model_json_schema(Price), pruning=pruning)
+
+
+@pytest.mark.parametrize(("step", "control"), [(None, "12.34"), (Decimal("0.03"), "12.36")])
+def test_large_decimal_amounts_survive_parquet(tmp_path: Path, step: Decimal | None, control: str) -> None:
+    class Price(BaseModel):
+        price: Decimal = Field(max_digits=18, decimal_places=2, multiple_of=step)
+
+    schema = model_json_schema(Price)
+    rows = [validate({"price": price}, schema, pruning=True) for price in ("9999999999999999.99", control)]
+    path = tmp_path / "prices.parquet"
+    lazy.pd.DataFrame(rows).to_parquet(path, index=False)
+    assert lazy.pd.read_parquet(path)["price"].tolist() == [1e16, float(control)]
+    with pytest.raises(JSONSchemaValidationError):
+        validate({"price": "10000000000000000.00"}, schema)
+
+
+def test_unsupported_decimal_places_skip_rounding() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "x": {
+                "anyOf": [{"type": "number"}, {"type": "string"}],
+                "x-data-designer-decimal": {"decimal_places": 10**6},
+            }
+        },
+    }
+
+    assert validate({"x": 1}, schema) == {"x": 1.0}
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.parametrize("value", [9.999, "10.00", "1e400"])
+def test_decimal_output_must_satisfy_its_numeric_bounds(value: float | str, pruning: bool) -> None:
+    class Price(BaseModel):
+        price: Decimal = Field(lt=10, decimal_places=2)
+
+    class Row(BaseModel):
+        items: list[Price]
+
+    with pytest.raises(JSONSchemaValidationError) as error:
+        validate({"items": [{"price": value}]}, model_json_schema(Row), pruning=pruning)
+    assert list(error.value.path) == ["items", 0, "price"]
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+def test_legacy_decimal_with_explicit_text_alternative_preserves_identifiers(pruning: bool) -> None:
+    schema = {
+        "anyOf": [
+            {"type": "number"},
+            {"type": "string", "pattern": r"^(?!^[-+.]*$)[+-]?0*\d*\.?\d*$"},
+            {"type": "string"},
+        ]
+    }
+    assert validate("0012", schema, pruning=pruning) == "0012"
+    assert validate("N/A", schema, pruning=pruning) == "N/A"
+    schema["anyOf"][-1] = {"type": "null"}
+    assert validate("0012", schema, pruning=pruning) == 12.0
+    assert validate(None, schema, pruning=pruning) is None
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+def test_decimal_multiple_of_is_local_to_each_alternative(pruning: bool) -> None:
+    price = model_json_schema(_LineItem)["properties"]["price"]
+    price["anyOf"] = [{"type": "number", "multipleOf": 0.05}, {"multipleOf": 0.03}, {"type": "string"}]
+    assert validate(0.03, price, pruning=pruning) == 0.03
+    assert validate("0.05", price, pruning=pruning) == 0.05
+    with pytest.raises(JSONSchemaValidationError):
+        validate("0.07", price, pruning=pruning)
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.parametrize("places", [None, 2])
+@pytest.mark.parametrize(
+    ("value", "valid"),
+    [
+        ("0.07", True),
+        (0.07, True),
+        ("7e-2", True),
+        ("0.075", False),
+        (0.075, False),
+        ("7.5e-2", False),
+        ("0.070000000000000001", False),
+        ("1e-999999999", False),
+    ],
+)
+def test_decimal_multiple_of_uses_decimal_arithmetic(
+    value: float | str, valid: bool, places: int | None, pruning: bool
+) -> None:
+    class Price(BaseModel):
+        price: Decimal = Field(multiple_of=Decimal("0.01"), decimal_places=places)
+
+    schema = model_json_schema(Price)
+    if valid:
+        assert validate({"price": value}, schema, pruning=pruning) == {"price": 0.07}
+    else:
+        with pytest.raises(JSONSchemaValidationError, match="price"):
+            validate({"price": value}, schema, pruning=pruning)
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+def test_ambiguous_unions_keep_the_validated_values(pruning: bool) -> None:
+    class Charge(BaseModel):
+        amount: Decimal = Field(decimal_places=2)
+
+    class Note(BaseModel):
+        amount: str
+
+    class Record(BaseModel):
+        entry: Charge | Note
+        value: Decimal | str
+
+    schema = model_json_schema(Record)
+    for value in ("0012", 1.257):
+        row = {"entry": {"amount": value}, "value": value}
+        assert validate(row, schema, pruning=pruning) == row
+
+
+@pytest.mark.parametrize("value", ["0012", "memo"])
+def test_decimal_walk_skips_compound_alternatives(value: str) -> None:
+    price = {"x-data-designer-decimal": {}, "anyOf": [{"type": "string"}, {"$ref": "urn:unresolvable:price"}]}
+    assert validate(value, price) == value
+
+
+def test_nullable_decimal_multiple_accepts_null() -> None:
+    price = {
+        "x-data-designer-decimal": {},
+        "anyOf": [{"type": "number", "multipleOf": 0.01}, {"type": "string"}, {"type": "null"}],
+    }
+    assert validate(None, price) is None
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.parametrize("literal", ["const", "enum", "allOf", "$ref"])
+def test_enclosing_literal_preserves_nested_decimal(literal: str, pruning: bool) -> None:
+    item = {"price": "1.25", "total": "0012"}
+    item_schema = model_json_schema(_LineItem)
+    assertion = {"const": item}
+    if literal == "enum":
+        assertion = {"enum": [item]}
+    elif literal == "allOf":
+        assertion = {"allOf": [assertion]}
+    elif literal == "$ref":
+        assertion = {"$ref": "#/$defs/LiteralItem", "$defs": {"LiteralItem": assertion}}
+    schema = {**item_schema, **assertion}
+    assert validate(item, schema, pruning=pruning) == item
+
+
+@pytest.mark.parametrize("tag", [None, {"max_digits": "3"}, {"decimal_places": True}, {"allow_inf_nan": "false"}])
+def test_validate_reports_malformed_decimal_tag(tag: object) -> None:
+    price = {"x-data-designer-decimal": tag, "anyOf": [{"type": "number"}, {"type": "string"}]}
+    with pytest.raises(JSONSchemaValidationError, match="price") as exc:
+        validate({"price": "1.25"}, {"properties": {"price": price}})
+    assert list(exc.value.path) == ["price"]
+
+
+@pytest.mark.parametrize("step", ["1e-200000", True, 0, -0.01, float("inf")])
+@pytest.mark.parametrize("field_step", [True, False])
+@pytest.mark.parametrize("value", ["1", 1])
+def test_decimal_step_must_be_a_positive_finite_json_number(step: object, field_step: bool, value: str | int) -> None:
+    number = {"type": "number"}
+    price = {"x-data-designer-decimal": {}, "anyOf": [{"type": "string"}, number]}
+    (price if field_step else number)["multipleOf"] = step
+    with pytest.raises(JSONSchemaValidationError, match="multipleOf"):
+        validate(value, price)
+
+
+@pytest.mark.parametrize("value", ["0.07", 0.07])
+def test_decimal_step_on_field_uses_exact_arithmetic(value: str | float) -> None:
+    price = {"multipleOf": 0.01, "anyOf": [{"type": "number"}, {"type": "string"}], "x-data-designer-decimal": {}}
+    assert validate(value, price) == 0.07
+    with pytest.raises(JSONSchemaValidationError):
+        validate("0.075", price)

@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Any, Literal, get_args, get_origin
 
 from pydantic import BaseModel
+from pydantic.json_schema import GenerateJsonSchema
 
 from data_designer.config import sampler_params
 from data_designer.config.utils.errors import (
@@ -15,6 +16,7 @@ from data_designer.config.utils.errors import (
     InvalidEnumValueError,
     InvalidTypeUnionError,
 )
+from data_designer.config.utils.storage_schema import iter_schema_nodes
 
 
 class StrEnum(str, Enum):
@@ -104,3 +106,56 @@ def resolve_string_enum(enum_instance: Any, enum_type: type[Enum]) -> Enum:
 
 
 SAMPLER_PARAMS = get_sampler_params()
+
+
+DECIMAL_SCHEMA_KEY = "x-data-designer-decimal"
+# Bound the cost of rounding. Fields with higher precision still accept Decimal values.
+MAX_DECIMAL_PLACES = 28
+
+
+class _DecimalJsonSchema(GenerateJsonSchema):
+    """Tag Decimal fields with their constraints so structured outputs can be checked and normalized without regexes."""
+
+    def decimal_schema(self, schema: Any) -> dict[str, Any]:
+        json_schema = super().decimal_schema(schema)
+        if self.mode == "validation":
+            # The engine checks Decimal strings with a bounded parser, so the pattern pydantic < 2.14 emits is dropped.
+            for item in json_schema.get("anyOf", []):
+                if isinstance(item, dict) and item.get("type") == "string":
+                    item.pop("pattern", None)
+            allow_inf_nan = schema.get("allow_inf_nan")
+            if allow_inf_nan is None:
+                allow_inf_nan = self._config.config_dict.get("allow_inf_nan", False)
+            json_schema[DECIMAL_SCHEMA_KEY] = {
+                "decimal_places": schema.get("decimal_places"),
+                "max_digits": schema.get("max_digits"),
+                "allow_inf_nan": bool(allow_inf_nan),
+            }
+        return json_schema
+
+
+def validate_decimal_tag(tag: Any, path: str = "#") -> dict[str, Any]:
+    if not isinstance(tag, dict):
+        raise ValueError(f"{DECIMAL_SCHEMA_KEY} at {path} must be an object.")
+    for name in ("max_digits", "decimal_places"):
+        value = tag.get(name)
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"{name} for the Decimal field at {path} must be a nonnegative integer or null.")
+    if "allow_inf_nan" in tag and not isinstance(tag["allow_inf_nan"], bool):
+        raise ValueError(f"allow_inf_nan for the Decimal field at {path} must be a boolean.")
+    return tag
+
+
+def check_decimal_tags(schema: Any, path: str = "#") -> None:
+    """Check Decimal constraints on schema nodes, excluding literal data such as const and enum."""
+    for pointer, node in iter_schema_nodes(schema, path):
+        if DECIMAL_SCHEMA_KEY in node:
+            validate_decimal_tag(node[DECIMAL_SCHEMA_KEY], pointer)
+
+
+def model_json_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """Tag Decimal fields only when the model uses Pydantic's default schema method."""
+    default = inspect.getattr_static(BaseModel, "model_json_schema")
+    if inspect.getattr_static(model, "model_json_schema") is default:
+        return model.model_json_schema(schema_generator=_DecimalJsonSchema)
+    return model.model_json_schema()
