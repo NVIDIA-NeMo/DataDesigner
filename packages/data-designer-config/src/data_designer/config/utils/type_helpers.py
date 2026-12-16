@@ -154,10 +154,8 @@ def check_decimal_tags(schema: Any, path: str = "#") -> None:
 
 
 def model_json_schema(model: type[BaseModel]) -> dict[str, Any]:
-    """Tag Decimal fields when the model accepts a schema generator, or preserve its custom schema."""
-    generate = model.model_json_schema
-    try:
-        inspect.signature(generate).bind(schema_generator=_DecimalJsonSchema)
-    except (TypeError, ValueError):
-        return generate()
-    return generate(schema_generator=_DecimalJsonSchema)
+    """Tag Decimal fields only when the model uses Pydantic's default schema method."""
+    default = inspect.getattr_static(BaseModel, "model_json_schema")
+    if inspect.getattr_static(model, "model_json_schema") is default:
+        return model.model_json_schema(schema_generator=_DecimalJsonSchema)
+    return model.model_json_schema()

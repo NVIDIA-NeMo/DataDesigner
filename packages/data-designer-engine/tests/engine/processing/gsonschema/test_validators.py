@@ -598,8 +598,11 @@ class _Bounded(BaseModel):
         (".5", True),
         ("5.", True),
         ("1.5e3", True),
+        ("1.20e-1", True),
+        ("0e-999999999", True),
         ("12345.6", False),
         ("1.234", False),
+        ("1e-999999999", False),
         ("1234567", False),
         ("", False),
         (".", False),
@@ -617,6 +620,16 @@ def test_decimal_strings_are_checked_against_the_field_constraints(value: str, v
     else:
         with pytest.raises(JSONSchemaValidationError):
             validate({"price": value}, schema)
+
+
+@pytest.mark.parametrize("pruning", [False, True])
+@pytest.mark.parametrize("value", ["1.002", "1.002e0", "1002E-3"])
+def test_decimal_strings_cannot_round_into_range(value: str, pruning: bool) -> None:
+    class Price(BaseModel):
+        amount: Decimal = Field(decimal_places=2, le=1)
+
+    with pytest.raises(JSONSchemaValidationError):
+        validate({"amount": value}, model_json_schema(Price), pruning=pruning)
 
 
 @pytest.mark.parametrize(("step", "control"), [(None, "12.34"), (Decimal("0.03"), "12.36")])

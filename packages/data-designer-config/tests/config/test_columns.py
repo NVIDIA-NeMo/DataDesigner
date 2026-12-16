@@ -4,10 +4,11 @@
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel, Field, ValidationError
+from pydantic.json_schema import GenerateJsonSchema
 
 from data_designer.config.base import SkipConfig
 from data_designer.config.column_configs import (
@@ -815,6 +816,27 @@ def test_llm_structured_column_config_preserves_custom_schema_override() -> None
         name="order", prompt=stub_prompt, output_format=Custom, model_alias=stub_model_alias
     )
     assert config.output_format == Custom.model_json_schema()
+
+
+def test_llm_structured_column_config_preserves_inherited_schema_generator() -> None:
+    class LimitedSchema(GenerateJsonSchema):
+        def int_schema(self, schema: Any) -> dict[str, Any]:
+            return {**super().int_schema(schema), "maximum": 10}
+
+    class Custom(BaseModel):
+        @classmethod
+        def model_json_schema(
+            cls, *, schema_generator: type[GenerateJsonSchema] = LimitedSchema, **kwargs: Any
+        ) -> dict[str, Any]:
+            return super().model_json_schema(schema_generator=schema_generator, **kwargs)
+
+    class Order(Custom):
+        quantity: int
+
+    config = LLMStructuredColumnConfig(
+        name="order", prompt=stub_prompt, output_format=Order, model_alias=stub_model_alias
+    )
+    assert config.output_format["properties"]["quantity"]["maximum"] == 10
 
 
 def test_llm_structured_column_config_tags_decimal_fields() -> None:

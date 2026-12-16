@@ -92,26 +92,25 @@ def _supported_places(places: int | None) -> int | None:
 
 
 def _is_decimal_string(value: str, tag: dict[str, Any]) -> bool:
-    """Check a string against pydantic's Decimal syntax and its max_digits/decimal_places, in linear time.
-
-    Mirrors the pattern pydantic builds in validation mode: constraints apply to strings without an exponent, and
-    leading zeros of the whole part and trailing zeros of the fraction don't count.
-    """
+    """Check the syntax and precision of a Decimal string before rounding."""
     if tag.get("allow_inf_nan") and _NON_FINITE.fullmatch(value):
         return True
     match = _DECIMAL_STRING.fullmatch(value)
-    if match is None:
+    if match is None or not (match.group(1) or match.group(2)):
         return False
-    whole, fraction, exponent = match.groups("")
-    if not whole and not fraction:
-        return False
-    if exponent:
+    return _fits_decimal_digits(Decimal(value), tag)
+
+
+def _fits_decimal_digits(number: Decimal, tag: dict[str, Any]) -> bool:
+    """Count digits on a finite Decimal without expanding scientific notation."""
+    if not number:
         return True
-    whole, fraction = whole.lstrip("0"), fraction.rstrip("0")
-    return _fits_decimal_digits(len(whole), len(fraction), tag)
-
-
-def _fits_decimal_digits(whole: int, fraction: int, tag: dict[str, Any]) -> bool:
+    digits = number.as_tuple().digits
+    end = len(digits)
+    while digits[end - 1] == 0:
+        end -= 1
+    point = number.adjusted() + 1
+    whole, fraction = max(0, point), max(0, end - point)
     places, max_digits = tag.get("decimal_places"), tag.get("max_digits")
     if places is not None and fraction > places:
         return False
@@ -194,15 +193,8 @@ def _decimal_number(schema: dict, tag: dict[str, Any], value: int | float | str)
         # One extra digit allows a carry. The float range and places limit bound the required precision.
         context = Context(prec=max(1, number.adjusted() + places + 2), rounding=ROUND_HALF_UP)
         number = number.quantize(Decimal((0, (1,), -places)), context=context)
-    if tag.get("max_digits") is not None and number.is_finite() and number:
-        # Count digits on the rounded Decimal without expanding scientific notation.
-        digits = number.as_tuple().digits
-        end = len(digits)
-        while digits[end - 1] == 0:
-            end -= 1
-        point = number.adjusted() + 1
-        if not _fits_decimal_digits(max(0, point), max(0, end - point), tag):
-            raise ValueError("rounded value exceeds the Decimal digit bounds")
+    if tag.get("max_digits") is not None and number.is_finite() and not _fits_decimal_digits(number, tag):
+        raise ValueError("rounded value exceeds the Decimal digit bounds")
     result = float(number)
     if number.is_finite() and not math.isfinite(result):
         raise ValueError("Decimal exceeds the finite float range")
