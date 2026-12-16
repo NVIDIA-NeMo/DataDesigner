@@ -36,12 +36,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_BODY: ${{ github.event.pull_request.body }}
           REPO: ${{ github.repository }}
         run: |
           USER="$PR_AUTHOR"
+
+          # GitHub reports org membership for fork PR authors too.
+          if [ "$PR_AUTHOR_ASSOCIATION" = "MEMBER" ]; then
+            echo "is_collaborator=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           printf '%s' "$PR_BODY" > /tmp/pr-body-raw.txt
           # Commit authors can be spoofed; trust only PR metadata GitHub controls.
