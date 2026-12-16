@@ -75,16 +75,15 @@ jobs:
             echo "is_collaborator=false" >> "$GITHUB_OUTPUT"
           fi
 
-      # Private memberships need an org app with Members: read.
+      # Private memberships need the shared app's organization installation.
       - name: Create membership token
         id: membership-token
-        if: steps.author.outputs.is_collaborator != 'true' && vars.LINKED_ISSUE_APP_CLIENT_ID != ''
+        if: steps.author.outputs.is_collaborator != 'true'
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ vars.LINKED_ISSUE_APP_CLIENT_ID }}
-          private-key: ${{ secrets.LINKED_ISSUE_APP_PRIVATE_KEY }}
+          app-id: ${{ vars.BOT_ID }}
+          private-key: ${{ secrets.BOT_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.repository.name }}
           permission-members: read
 
       - name: Check organization membership
