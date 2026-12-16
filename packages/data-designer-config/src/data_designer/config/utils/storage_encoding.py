@@ -133,6 +133,8 @@ def encode_storage_table(dataframe: pd.DataFrame, plan: JsonStoragePlan) -> pa.T
         table = table.set_column(
             index, field.with_type(dtype), lazy.pa.array(frame[name].tolist(), type=dtype, from_pandas=True)
         )
+    if any(lazy.pa.types.is_nested(field.type) for field in table.schema):
+        table = _prepare_table_for_pandas(table)
     if active.columns:
         table = table.replace_schema_metadata(
             {
@@ -143,13 +145,27 @@ def encode_storage_table(dataframe: pd.DataFrame, plan: JsonStoragePlan) -> pa.T
     return table
 
 
-def decode_storage_table(table: pa.Table) -> pd.DataFrame:
-    """Restore logical JSON values without guessing from ordinary string contents."""
-    plan = read_storage_plan(table.schema)
+def create_seed_dataframe(table: pa.Table) -> pd.DataFrame:
+    """Preserve Arrow integers in seed rows, leaving other types to pandas."""
+    frame, _ = _convert_arrow_table(table, types_mapper=_seed_arrow_dtype)
+    return frame
+
+
+def _seed_arrow_dtype(dtype: pa.DataType) -> pd.ArrowDtype | None:
+    return lazy.pd.ArrowDtype(dtype) if next(integer_leaves(dtype), None) is not None else None
+
+
+def _convert_arrow_table(
+    table: pa.Table, *, types_mapper: Callable[[pa.DataType], pd.ArrowDtype | None]
+) -> tuple[pd.DataFrame, dict[str, Any]]:
     # pandas' ArrowDtype conversion casts even identical types, which can corrupt
     # nested null children in Arrow. Wrap nested arrays directly without a cast.
-    nested_columns = [field.name for field in table.schema if lazy.pa.types.is_nested(field.type)]
-    frame = _prepare_table_for_pandas(table.drop(nested_columns)).to_pandas(types_mapper=lazy.pd.ArrowDtype)
+    nested_columns = [
+        field.name
+        for field in table.schema
+        if lazy.pa.types.is_nested(field.type) and types_mapper(field.type) is not None
+    ]
+    frame = _prepare_table_for_pandas(table.drop(nested_columns)).to_pandas(types_mapper=types_mapper)
     column_labels: dict[str, Any] = {}
     if nested_columns:
         # An empty schema-only conversion restores pandas labels without touching
@@ -175,6 +191,13 @@ def decode_storage_table(table: pa.Table) -> pd.DataFrame:
                     lazy.pd.arrays.ArrowExtensionArray(table[name]), index=frame.index
                 )
         frame = frame.reindex(columns=template.columns)
+    return frame, column_labels
+
+
+def decode_storage_table(table: pa.Table) -> pd.DataFrame:
+    """Restore logical JSON values without guessing from ordinary string contents."""
+    plan = read_storage_plan(table.schema)
+    frame, column_labels = _convert_arrow_table(table, types_mapper=lazy.pd.ArrowDtype)
     seed_field_types = {}
     for name, paths in plan.columns.items():
         dtype = table.schema.field(name).type
@@ -244,12 +267,12 @@ def _prepare_table_for_pandas(table: pa.Table) -> pa.Table:
     metadata["index_columns"] = [
         index for index in metadata["index_columns"] if not isinstance(index, str) or index in fields
     ]
-    # PyArrow consults dtype hints even for removed fields and extracted indexes.
-    # The Arrow type mapper already owns index dtypes; nested dtype strings are
-    # not necessarily accepted by pandas' string-to-dtype parser.
+    # pandas cannot parse nested dtype strings like "list<item: int64>[pyarrow]".
+    # Keep the Arrow schema intact and use a portable pandas hint for default readers.
+    nested = {field.name for field in table.schema if lazy.pa.types.is_nested(field.type)}
     for column in metadata["columns"]:
         name = column.get("field_name", column["name"])
-        if name in metadata["index_columns"] and column["numpy_type"].endswith("[pyarrow]"):
+        if (name in nested or name in metadata["index_columns"]) and column["numpy_type"].endswith("[pyarrow]"):
             column["numpy_type"] = "object"
     updated = {**table.schema.metadata, b"pandas": json.dumps(metadata).encode()}
     if not table.num_columns:
@@ -390,17 +413,24 @@ def _build_storage_type(
         raise InvalidFileFormatError("JSON storage path expects an Arrow struct")
     source_fields = {f.name: f for f in source} if source is not None and lazy.pa.types.is_struct(source) else {}
     if source_fields:
-        # Keep field order stable even when an entire struct is null in an early batch.
-        fields = {**source_fields, **fields}
+        # All-null structs already use the source above. For populated structs,
+        # keep the order of surviving fields without undoing a removal or rename.
+        retained = {}
         for name, field in source_fields.items():
-            if lazy.pa.types.is_null(fields[name].type):
-                fields[name] = field
+            if name in fields:
+                inferred = fields.pop(name)
+                retained[name] = field if lazy.pa.types.is_null(inferred.type) else inferred
+        fields = retained | fields
     for name in dict.fromkeys(path[0] for path in paths):
+        children = {p[1:]: t for p, t in paths.items() if p[0] == name}
+        # JSON paths are required by the storage contract. Native integer paths are hints only.
+        if name not in fields and all(lazy.pa.types.is_integer(t) for t in children.values()):
+            continue
         field = fields.get(name, lazy.pa.field(name, lazy.pa.null()))
         fields[name] = field.with_type(
             _build_storage_type(
                 field.type,
-                {p[1:]: t for p, t in paths.items() if p[0] == name},
+                children,
                 source_fields[name].type if name in source_fields else None,
             )
         )

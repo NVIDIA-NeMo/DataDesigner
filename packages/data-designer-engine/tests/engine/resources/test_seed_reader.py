@@ -36,9 +36,31 @@ from data_designer.engine.resources.seed_reader import (
     SeedReaderError,
     SeedReaderFileSystemContext,
     SeedReaderRegistry,
+    seed_batch_to_dataframe,
 )
 from data_designer.engine.secret_resolver import PlaintextResolver
 from data_designer.engine.testing.seed_readers import LineFanoutDirectorySeedReader
+
+
+@pytest.mark.parametrize("index", [["a", "b"], [8, 5]], ids=["string", "integer"])
+@pytest.mark.parametrize("as_table", [False, True], ids=["record-batch", "table"])
+def test_arrow_seed_batch_respects_pandas_index_and_column_order(index: list[str] | list[int], as_table: bool) -> None:
+    ids = [2**53 + 1, None]
+    frame = lazy.pd.DataFrame(
+        {"id": lazy.pd.array(ids, dtype="Int64"), "text": ["a", "b"], "nested": [ids, []]},
+        index=lazy.pd.Index(index, name="origin"),
+    )
+    table = lazy.pa.Table.from_pandas(frame)
+
+    result = seed_batch_to_dataframe(table if as_table else table.to_batches()[0])
+
+    assert list(result.columns) == ["id", "text", "nested"]
+    assert result.index.name == "origin"
+    assert result.index.tolist() == index
+    assert result.to_dict("records") == [
+        {"id": ids[0], "text": "a", "nested": ids},
+        {"id": None, "text": "b", "nested": []},
+    ]
 
 
 class TrackingFileContentsSeedReader(FileContentsSeedReader):
@@ -492,6 +514,39 @@ def test_plugin_style_filesystem_seed_reader_needs_only_manifest_builder(tmp_pat
     assert reader.get_dataset_uri() == "seed_reader_directory_rows"
     assert list(df["relative_path"]) == ["alpha.txt", "nested/beta.txt"]
     assert list(df["file_name"]) == ["alpha.txt", "beta.txt"]
+
+
+@pytest.mark.parametrize("batch", [True, False], ids=["batch", "full"])
+def test_hydration_preserves_nullable_manifest_integers_and_allows_edits(tmp_path: Path, batch: bool) -> None:
+    reader = PluginStyleDirectorySeedReader()
+    reader.attach(DirectorySeedSource(path=str(tmp_path)), PlaintextResolver())
+    manifest = lazy.pd.DataFrame(
+        {
+            "id": lazy.pd.array([2**53 + 1, None], dtype="Int64"),
+            "edited": lazy.pd.array([1, 2], dtype="Int8"),
+            "widened": lazy.pd.array([3, 4], dtype="Int8"),
+        }
+    )
+    with (
+        patch.object(reader, "build_manifest", return_value=manifest),
+        patch.object(
+            reader,
+            "hydrate_row",
+            side_effect=lambda *, manifest_row, context: {
+                **manifest_row,
+                "edited": manifest_row["edited"] + 0.5,
+                "widened": manifest_row["widened"] * 100,
+            },
+        ),
+    ):
+        if batch:
+            batches = reader.create_batch_reader(batch_size=2, index_range=None, shuffle=False)
+            actual = batches.read_next_batch().to_pandas().to_dict("records")
+        else:
+            conn = reader.create_duckdb_connection()
+            actual = conn.table(reader.get_dataset_uri()).to_arrow_table().to_pylist()
+
+    assert actual == [{"id": 2**53 + 1, "edited": 1.5, "widened": 300}, {"id": None, "edited": 2.5, "widened": 400}]
 
 
 def test_plugin_style_filesystem_seed_reader_can_fan_out_rows(tmp_path: Path) -> None:

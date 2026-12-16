@@ -75,10 +75,7 @@ class LocalFileSeedSource(SeedSource):
     def from_dataframe(cls, df: pd.DataFrame, path: str) -> Self:
         """Persist a local seed while preserving any DD JSON storage contract."""
         plan = read_dataframe_storage_plan(df)
-        if plan.columns:
-            lazy.pq.write_table(encode_storage_table(df, plan), path)
-        else:
-            df.to_parquet(path, index=False)
+        lazy.pq.write_table(encode_storage_table(df, plan), path)
         return cls(path=path)
 
 

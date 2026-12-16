@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,10 @@ def test_recipe_preserves_nullable_and_nested_seed_integers(
             assert batch.schema.field("record").type.field("ids").type.value_type == dtype
         stored = pa.concat_tables(batches)
         assert stored.select(seed.column_names).to_pylist() == seed.to_pylist()
+        assert results.load_dataset()[seed.column_names].to_dict("records") == seed.to_pylist()
+        exported = results.export(tmp_path / "integers.jsonl")
+        rows = [json.loads(line) for line in exported.read_text().splitlines()]
+        assert rows == stored.to_pylist()
         observed = stored["observed"].to_pylist()
     assert observed == [f"{value + 1}|{value + 1}:True", "missing|empty", "missing|no-record", "missing|no-list"]
 
@@ -153,3 +158,48 @@ def test_uint64_seed_sibling_survives_json_encoding(
     assert stored["record"].to_pylist() == records
     assert stored["observed"].to_pylist() == ["other"] * 5 + [f"{limit + 1}:large:True"]
     assert encode_storage_table(result.load_dataset(), plan)["record"].to_pylist() == records
+    exported = result.export(tmp_path / "mixed.jsonl")
+    exported_records = [json.loads(line)["record"] for line in exported.read_text().splitlines()]
+    assert exported_records == decode_storage_table(stored)["record"].tolist()
+
+
+@pytest.mark.parametrize("with_json", [False, True])
+def test_nested_seed_artifacts_are_readable_with_default_pandas(
+    designer: DataDesigner, tmp_path: Path, with_json: bool
+) -> None:
+    seed = tmp_path / "lists.parquet"
+    ids = [[1, 2], [3, 4]]
+    table = pa.table({"ids": ids, "record": [{"id": 1}, {"id": 3}]})
+    if with_json:
+        plan = JsonStoragePlan(columns={"payload": [[]]})
+        table = table.append_column("payload", pa.array(["{}", "[]"])).replace_schema_metadata(
+            {JSON_STORAGE_METADATA_KEY: plan.model_dump_json().encode()}
+        )
+    source = LocalFileSeedSource.from_dataframe(decode_storage_table(table), str(seed))
+    assert [list(row) for row in pd.read_parquet(seed)["ids"]] == ids
+    config = DataDesignerConfigBuilder().with_seed_dataset(source, sampling_strategy=SamplingStrategy.ORDERED)
+    config.add_column(ExpressionColumnConfig(name="first_id", expr="{{ ids[0] }}", dtype="int"))
+    results = designer.create(config, num_records=2, dataset_name="lists")
+
+    frame = pd.read_parquet(results.artifact_storage.final_dataset_path)
+    assert [list(row) for row in frame["ids"]] == ids
+    assert frame["record"].tolist() == table["record"].to_pylist()
+    assert frame["first_id"].tolist() == [1, 3]
+    if with_json:
+        assert results.load_dataset()["payload"].tolist() == [{}, []]
+
+
+def test_renamed_native_field_stays_removed_in_dataframe_seed(designer: DataDesigner) -> None:
+    plan = JsonStoragePlan(columns={"record": [["tag"]]})
+    table = pa.table({"record": [{"id": 7, "label": "old", "tag": '"ok"'}]}).replace_schema_metadata(
+        {JSON_STORAGE_METADATA_KEY: plan.model_dump_json().encode()}
+    )
+    frame = decode_storage_table(table)
+    frame.at[0, "record"] = {"new_id": 7, "tag": "ok"}
+    config = DataDesignerConfigBuilder().with_seed_dataset(DataFrameSeedSource(df=frame))
+    config.add_column(ExpressionColumnConfig(name="seen", expr="{{ record.id is defined }}", dtype="str"))
+
+    preview = designer.preview(config, num_records=1)
+
+    assert preview.dataset["seen"].tolist() == ["False"]
+    assert preview.dataset["record"].tolist() == [{"new_id": 7, "tag": "ok"}]

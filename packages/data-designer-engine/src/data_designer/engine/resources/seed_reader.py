@@ -31,9 +31,10 @@ from data_designer.config.seed_source import (
 )
 from data_designer.config.seed_source_dataframe import DataFrameSeedSource
 from data_designer.config.utils.storage_encoding import (
+    create_logical_dataframe,
+    create_seed_dataframe,
     decode_storage_dataframe,
     encode_storage_table,
-    integer_leaves,
     read_dataframe_storage_plan,
     validate_storage_plans,
 )
@@ -119,6 +120,7 @@ def create_seed_reader_output_dataframe(
     *,
     records: list[dict[str, Any]],
     output_columns: list[str],
+    manifest: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Create a DataFrame and verify hydrated records match the declared output schema."""
     if not records:
@@ -142,7 +144,21 @@ def create_seed_reader_output_dataframe(
         message_parts.append("Ensure each record emitted by hydrate_row() matches the declared output schema.")
         raise SeedReaderError(" ".join(message_parts))
 
-    return lazy.pd.DataFrame(records, columns=output_columns)
+    # Hydration can replace or fan out rows. Reuse a manifest integer type only
+    # when every emitted value still fits, before pandas can promote nulls to floats.
+    dtypes = {}
+    if manifest is not None:
+        for name, dtype in manifest.dtypes.items():
+            if name not in expected_columns or not lazy.pd.api.types.is_integer_dtype(dtype):
+                continue
+            arrow_type = lazy.pa.array(manifest[name]).type
+            limits = lazy.np.iinfo(arrow_type.to_pandas_dtype())
+            values = (row[name] for row in records)
+            if all(value is None or (type(value) is int and limits.min <= value <= limits.max) for value in values):
+                dtypes[name] = lazy.pd.ArrowDtype(arrow_type)
+    if not dtypes:
+        return lazy.pd.DataFrame(records, columns=output_columns)
+    return create_logical_dataframe(records, [], column_dtypes=dtypes).loc[:, output_columns]
 
 
 class DuckDBSeedReaderBatchReader:
@@ -169,17 +185,11 @@ class DuckDBSeedReaderBatchReader:
 
 def seed_batch_to_dataframe(batch: SeedReaderBatch) -> pd.DataFrame:
     """Keep integers exact when a built-in or plugin seed reader supplies an Arrow batch."""
-    if not isinstance(batch, lazy.pa.RecordBatch):
-        return batch.to_pandas()
-    # The default Arrow-to-pandas conversion promotes nullable integers to float64,
-    # even inside lists. Keep the Arrow buffers until individual rows are requested.
-    typed = {field.name for field in batch.schema if next(integer_leaves(field.type), None) is not None}
-    if not typed:
-        return batch.to_pandas()
-    frame = batch.select([name for name in batch.schema.names if name not in typed]).to_pandas()
-    for name in typed:
-        frame[name] = lazy.pd.arrays.ArrowExtensionArray(batch.column(name))
-    return frame[batch.schema.names]
+    if isinstance(batch, lazy.pa.RecordBatch):
+        return create_seed_dataframe(lazy.pa.Table.from_batches([batch]))
+    if isinstance(batch, lazy.pa.Table):
+        return create_seed_dataframe(batch)
+    return batch.to_pandas()
 
 
 class DecodingSeedReaderBatchReader:
@@ -221,14 +231,16 @@ class HydratingSeedReaderBatchReader:
                     raise
                 raise SeedReaderError(self._no_rows_error_message) from None
 
-            manifest_records = seed_batch_to_dataframe(manifest_batch).to_dict(orient="records")
-            hydrated_records = self._hydrate_records(manifest_records)
+            manifest = seed_batch_to_dataframe(manifest_batch)
+            hydrated_records = self._hydrate_records(manifest.to_dict(orient="records"))
             if not hydrated_records:
                 continue
 
             self._has_emitted_records = True
             return PandasSeedReaderBatch(
-                create_seed_reader_output_dataframe(records=hydrated_records, output_columns=self._output_columns)
+                create_seed_reader_output_dataframe(
+                    records=hydrated_records, output_columns=self._output_columns, manifest=manifest
+                )
             )
 
 
@@ -607,8 +619,9 @@ class FileSystemSeedReader(SeedReader[FileSystemSourceT], ABC):
             return output_df
 
         context = self._get_filesystem_context()
+        manifest = self._get_row_manifest_dataframe()
         hydrated_records = self._hydrate_rows(
-            manifest_rows=self._get_row_manifest_dataframe().to_dict(orient="records"),
+            manifest_rows=manifest.to_dict(orient="records"),
             context=context,
         )
         if not hydrated_records:
@@ -617,6 +630,7 @@ class FileSystemSeedReader(SeedReader[FileSystemSourceT], ABC):
         self._output_df = create_seed_reader_output_dataframe(
             records=hydrated_records,
             output_columns=self._get_output_column_names(),
+            manifest=manifest,
         )
         return self._output_df
 
