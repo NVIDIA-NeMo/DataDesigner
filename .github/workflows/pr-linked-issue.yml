@@ -36,19 +36,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-          PR_AUTHOR_ASSOCIATION: ${{ github.event.pull_request.author_association }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_BODY: ${{ github.event.pull_request.body }}
           REPO: ${{ github.repository }}
         run: |
           USER="$PR_AUTHOR"
-
-          # GitHub reports org membership for fork PR authors too.
-          if [ "$PR_AUTHOR_ASSOCIATION" = "MEMBER" ]; then
-            echo "is_collaborator=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
 
           printf '%s' "$PR_BODY" > /tmp/pr-body-raw.txt
           # Commit authors can be spoofed; trust only PR metadata GitHub controls.
@@ -82,9 +75,38 @@ jobs:
             echo "is_collaborator=false" >> "$GITHUB_OUTPUT"
           fi
 
+      # Private memberships need an org app with Members: read.
+      - name: Create membership token
+        id: membership-token
+        if: steps.author.outputs.is_collaborator != 'true' && vars.LINKED_ISSUE_APP_CLIENT_ID != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.LINKED_ISSUE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.LINKED_ISSUE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-members: read
+
+      - name: Check organization membership
+        id: membership
+        if: steps.membership-token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.membership-token.outputs.token }}
+          API_URL: ${{ github.api_url }}
+          ORG: ${{ github.repository_owner }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          STATUS=$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' \
+            --header "Authorization: Bearer $GH_TOKEN" "$API_URL/orgs/$ORG/members/$PR_AUTHOR")
+          case "$STATUS" in
+            204) echo "is_member=true" >> "$GITHUB_OUTPUT" ;;
+            404) echo "is_member=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Organization membership check failed (HTTP $STATUS)"; exit 1 ;;
+          esac
+
       - name: Parse issue reference from PR body
         id: parse
-        if: steps.author.outputs.is_collaborator != 'true'
+        if: steps.author.outputs.is_collaborator != 'true' && steps.membership.outputs.is_member != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -106,7 +128,7 @@ jobs:
 
       - name: Validate issue is open and triaged
         id: validate
-        if: steps.author.outputs.is_collaborator != 'true' && steps.parse.outputs.issue_num != ''
+        if: steps.parse.outputs.issue_num != ''
         env:
           GH_TOKEN: ${{ github.token }}
           ISSUE_NUM: ${{ steps.parse.outputs.issue_num }}
@@ -153,7 +175,7 @@ jobs:
         id: comment
         env:
           GH_TOKEN: ${{ github.token }}
-          IS_COLLABORATOR: ${{ steps.author.outputs.is_collaborator }}
+          IS_EXEMPT: ${{ steps.author.outputs.is_collaborator == 'true' || steps.membership.outputs.is_member == 'true' }}
           ISSUE_NUM: ${{ steps.parse.outputs.issue_num }}
           ISSUE_EXISTS: ${{ steps.validate.outputs.issue_exists }}
           ISSUE_OPEN: ${{ steps.validate.outputs.is_open }}
@@ -170,9 +192,9 @@ jobs:
             2>/dev/null || echo "")
           COMMENT_ID=$(printf '%s\n' "$COMMENT_IDS" | tail -1)
 
-          if [ "$IS_COLLABORATOR" = "true" ]; then
+          if [ "$IS_EXEMPT" = "true" ]; then
             echo "status=pass" >> "$GITHUB_OUTPUT"
-            # Clean up any leftover comment from before the author became a collaborator.
+            # Clean up any leftover comment from before the author became exempt.
             if [ -n "$COMMENT_ID" ]; then
               gh api -X DELETE "repos/${REPO}/issues/comments/${COMMENT_ID}" || true
             fi
