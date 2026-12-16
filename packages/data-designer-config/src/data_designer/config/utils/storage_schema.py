@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from copy import deepcopy
 from typing import Any, Literal, Self
 from urllib.parse import unquote
@@ -72,7 +73,7 @@ class JsonStoragePlan(ConfigBase):
 
 
 def compile_json_storage_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], list[list[str | None]]]:
-    """Extract storage paths and return a model-facing schema without DD annotations.
+    """Extract storage paths and return a model-facing schema without storage annotations.
 
     Supports finite properties/items traversal through explicitly typed containers
     and local references within one schema resource. Annotate a whole enclosing
@@ -81,7 +82,7 @@ def compile_json_storage_schema(schema: dict[str, Any]) -> tuple[dict[str, Any],
     """
     cleaned = deepcopy(schema)
     annotated = False
-    for node in _schema_nodes(cleaned):
+    for _, node in iter_schema_nodes(cleaned):
         if JSON_STORAGE_KEY in node:
             if node[JSON_STORAGE_KEY] != "json":
                 raise InvalidConfigError(f"{JSON_STORAGE_KEY} must be 'json'")
@@ -151,24 +152,20 @@ def _storage_path_sort_key(path: list[str | None]) -> tuple[tuple[bool, str], ..
     return tuple((step is not None, step or "") for step in path)
 
 
-def _schema_nodes(schema: Any) -> list[dict[str, Any]]:
+def iter_schema_nodes(schema: Any, path: str = "#") -> Iterator[tuple[str, dict[str, Any]]]:
+    """Visit schemas with their paths, skipping literal data such as const, enum, and defaults."""
     if not isinstance(schema, dict):
-        return []
-    nodes = [schema]
+        return
+    yield path, schema
     for key, value in schema.items():
         if key in _SCHEMA_MAPS and isinstance(value, dict):
-            for child in value.values():
-                nodes.extend(_schema_nodes(child))
-        elif key in _SCHEMA_ARRAYS and isinstance(value, list):
-            for child in value:
-                nodes.extend(_schema_nodes(child))
+            for name, child in value.items():
+                yield from iter_schema_nodes(child, f"{path}/{key}/{name}")
+        elif key in _SCHEMA_ARRAYS | _SCHEMA_SINGLE and isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from iter_schema_nodes(child, f"{path}/{key}/{index}")
         elif key in _SCHEMA_SINGLE:
-            if isinstance(value, list):
-                for child in value:
-                    nodes.extend(_schema_nodes(child))
-            else:
-                nodes.extend(_schema_nodes(value))
-    return nodes
+            yield from iter_schema_nodes(value, f"{path}/{key}")
 
 
 def _collect_paths(
@@ -189,7 +186,7 @@ def _collect_paths(
                 f"Unsupported branch-dependent or ambiguous-container JSON storage at {path!r}; "
                 "annotate its enclosing field"
             )
-        if sum(JSON_STORAGE_KEY in child for child in _schema_nodes(node)) > 1:
+        if sum(JSON_STORAGE_KEY in child for _, child in iter_schema_nodes(node)) > 1:
             raise InvalidConfigError(f"Overlapping JSON storage declarations at {path!r}")
         paths.append(path)
         return
