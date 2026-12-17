@@ -46,9 +46,20 @@ The `create()` runs used Python 3.13.14, Ubuntu 24.04.5, AMD Ryzen 5 5600X, Data
 The prototype monkeypatches `view()` to skip the recount and disables the expiry scan. It shows the
 upper bound of the improvement, not the behavior of the final implementation.
 
+### Success measurement
+
+The 1,000-row case above is the measurement for this change: 470.6 s at f0ff3b522 and 474.1 s at
+ea772cb50. The implementation PR reports total time and median loop lag for this case before and
+after, on the same machine and base commit. The result is expected to approach the prototype's 23.8 s
+and 0.001 s. The prototype drops expiry altogether, so those numbers are a bound rather than a target.
+
+The case sets no queue timeout, so it measures the counters and the empty-heap path. Unit tests cover
+deadline expiry and cancellation.
+
 ## Goals
 
-- `enqueue`, `remove`, `commit`, and `view` do not iterate over all waiters.
+- `enqueue`, `remove`, `commit`, and `view` do not iterate over all waiters, apart from amortized O(1)
+  heap compaction.
 - Expiry costs O(1) when nothing is due, and O(log N) amortized per expired waiter.
 - The deadline heap stays bounded by the number of live waiters.
 - Fair ordering and the `select_next` / `commit` transaction semantics are unchanged.
@@ -81,8 +92,42 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
    scanning. `default_queue_wait_timeout_seconds` defaults to `None` (`config.py:21`), so the heap is
    empty unless a timeout is configured.
 4. **Heap compaction.** Admitted or removed waiters leave stale heap entries until their deadline.
-   Rebuild the heap from live waiters when it exceeds twice their number (plus a small floor), to
-   avoid the kind of unbounded growth fixed in #945.
+   When the heap exceeds twice the number of live waiters (plus a small floor), drop the entries
+   whose waiter is no longer queued and re-heapify, to avoid the kind of unbounded growth fixed in
+   #945.
+
+## Fairness, cancellation, and timeouts
+
+### Fairness
+
+- Selection order comes from the per-group FIFO deques, `_active_heap_entries`, `_group_finish`, and
+  `_virtual_time`. The change does not touch them.
+- Neither `is_eligible` callback reads the queue view (`controller.py:494`, `controller.py:528`), so
+  the counters cannot change which waiter is picked.
+- The heap removes the same set of waiters as the scan (every deadline `<= now`) before each
+  `select_next()`. Only the order of wakeups among waiters expiring in the same pass can differ.
+
+### Cancellation
+
+- A queued waiter cancelled in `acquire_async()` goes through `_remove_waiter_locked()` and
+  `queue.remove()`. Counters drop there, and its heap entry becomes stale.
+- A waiter cancelled after assignment has already left the queue through `commit()`. Only its lease is
+  released, as `local_cancelled`. This is unchanged.
+- Terminal denial (`controller.py:249-253`, `controller.py:307-311`) removes waiters the same way.
+- Counters change only when `_queued` gains or loses a member. `remove()` returns `None` for a waiter
+  already gone, so expiry followed by cancellation cannot decrement twice. Purging a removed waiter
+  from its group deque later does not touch the counters.
+
+### Timeouts
+
+- A waiter leaves on timeout either through its own deadline check in `acquire_sync()` /
+  `acquire_async()`, or through `_expire_waiters_locked()` run by another caller. Both end in
+  `queue.remove()` and raise `queue_timeout` in the waiting caller, as today.
+- A popped heap entry is acted on only if its waiter is still in `_queued`; stale entries are skipped.
+- Expiry still runs before `select_next()` in `_admit_waiters_locked()` and
+  `_queued_waiter_ahead_locked()`, so an expired waiter is never assigned a lease. Expired waiters are
+  still woken.
+- A zero timeout raises before the waiter is enqueued, so it never reaches the heap.
 
 ## Trade-offs
 
@@ -96,7 +141,13 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
 - Randomized enqueue/remove/commit sequences: the incremental view equals a full recount after
   every step.
 - A structural check that these operations do not iterate over `_queued`. No wall-clock assertions.
-- Expiry with mixed deadline and no-deadline waiters, and a bounded heap size after many
+- Fairness: a fixed-seed sequence of enqueue, cancel, expire, and commit across weighted groups. The
+  admitted order is recorded on unchanged code and must match after the change.
+- Cancellation: cancel a queued async waiter that has a deadline, then check that the view equals a
+  recount, the snapshot reports no waiters, and FIFO order continues. The existing test covers only
+  cancellation after assignment.
+- Timeouts: expiry with mixed deadline and no-deadline waiters, a waiter expired by another caller
+  still raising `queue_timeout`, stale entries expiring nothing, and a bounded heap after many
   admissions with long deadlines.
 - Existing request admission tests, `make check-all-fix`, `make test`.
 
