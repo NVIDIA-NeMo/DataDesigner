@@ -28,9 +28,9 @@ interval costs O(N²) even when nothing can be admitted.
 
 ## Measurements
 
-Through `DataDesigner.create()` with a mock model that answers in about 50 ms and
-`max_parallel_requests=4`, an `async def` custom column with `model_aliases`. Custom model columns have
-no request-resource cap (#730 capped built-in ones), so their requests build a long queue.
+The measurements run `DataDesigner.create()` with a mock model that answers in about 50 ms,
+`max_parallel_requests=4`, and an `async def` custom column with `model_aliases`. Custom model columns
+have no request-resource cap (#730 capped built-in ones), so their requests build a long queue.
 
 | Rows | Max waiters | Current | Prototype | Median loop lag, current | Median loop lag, prototype |
 |---|---|---|---|---|---|
@@ -133,8 +133,8 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
   `queue.remove()` and raise `queue_timeout` in the waiting caller, as today.
 - A popped heap entry is acted on only if its waiter is still in `_queued`; stale entries are skipped.
 - Expiry still runs before `select_next()` in `_admit_waiters_locked()` and
-  `_queued_waiter_ahead_locked()`, so an expired waiter is never assigned a lease. Expired waiters are
-  still woken.
+  `_queued_waiter_ahead_locked()`, so an expired waiter is never assigned a lease. Expired async
+  waiters are still woken; sync waiters see the deadline on their next timed wait.
 - A zero timeout raises before the waiter is enqueued, so it never reaches the heap.
 
 ## Trade-offs
