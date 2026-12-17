@@ -28,20 +28,24 @@ interval costs O(N²) even when nothing can be admitted.
 
 ## Measurements
 
-Through `DataDesigner.create()` with a 50 ms mock model and `max_parallel_requests=4`, an
-`async def` custom column with `model_aliases` (one run per case, scripts in #1214):
+Through `DataDesigner.create()` with a mock model that answers in about 50 ms and
+`max_parallel_requests=4`, an `async def` custom column with `model_aliases`. Custom model columns have
+no request-resource cap (#730 capped built-in ones), so their requests build a long queue.
 
 | Rows | Max waiters | Current | Prototype | Median loop lag, current | Median loop lag, prototype |
 |---|---|---|---|---|---|
-| 256 | 252 | 8.4 s | 6.4 s | 0.001 s | 0.001 s |
-| 1,000 | 996 | 470.6 s | 23.8 s | 0.484 s | 0.001 s |
-| 2,000 | 1,020 | 2,138.2 s | 45.8 s | 1.639 s | 0.001 s |
+| 256 | 252 | 6.0 s | 3.6 s | 0.003 s | 0.001 s |
+| 1,000 | 996 | 473.7 s | 13.5 s | 0.537 s | 0.001 s |
 
-Median loop lag is how much later than requested a 50 ms sleep on the engine event loop woke up.
+Each figure is from one run. Median loop lag is how much later than requested a 50 ms sleep on the
+engine event loop woke up.
 
-A built-in LLM column peaked at 1 waiter and a synchronous custom column at 12.
+The scripts are the ones in #1214 with one fix: the mock handler class sets
+`disable_nagle_algorithm = True`. Without it, each response took about 91 ms instead of 50 ms, which
+set the pace of the prototype runs.
 
-The `create()` runs used Python 3.13.14, Ubuntu 24.04.5, AMD Ryzen 5 5600X, DataDesigner source at f0ff3b522, pydantic 2.14.4, httpx 0.29.0, pandas 3.1.2, pyarrow 24.0.0, numpy 2.5.5. The 1,000-row async case was repeated on `main` at ea772cb50: 474.1 s current, 23.8 s prototype, 996 max waiters, 0.478 s median loop lag.
+The runs used Python 3.13.14, Ubuntu 24.04.5, AMD Ryzen 5 5600X, DataDesigner source on `main` at
+78c8da0d0, pydantic 2.14.4, httpx 0.29.0, pandas 3.1.2, pyarrow 24.0.0, numpy 2.5.5.
 
 The prototype monkeypatches `view()` to skip the recount and disables the expiry scan. It shows the
 upper bound of the improvement, not the behavior of the final implementation.
@@ -50,7 +54,7 @@ upper bound of the improvement, not the behavior of the final implementation.
 
 The 1,000-row case above is the baseline for this change. The implementation PR reports total time and
 median loop lag for this case at its base commit and with the change, both on the same machine. On the
-machine used above, the target is 30 s or less; the prototype took 23.8 s with 0.001 s median loop lag.
+machine used above, the target is 20 s or less; the prototype took 13.5 s with 0.001 s median loop lag.
 The prototype drops expiry altogether, so its time is a lower bound.
 
 The case sets no queue timeout, so it measures the counters and the empty-heap path. Unit tests cover
@@ -164,7 +168,7 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
 
 1. Review this plan.
 2. One implementation PR with two commits: counters and `queued_total` first, then the deadline heap,
-   each with its tests. Rerun the `create()` cases from #1214 and record the results here.
+   each with its tests. Rerun the cases in Measurements and record the results here.
 
 ## Open questions
 
