@@ -100,7 +100,7 @@ def test_nested_null_side_effect_survives_parquet_read(tmp_path: Path, counts: t
 
 
 @pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
-def test_parquet_normalizes_only_fixed_size_lists_with_null_rows(list_type: Callable) -> None:
+def test_parquet_normalizes_fixed_size_lists_with_and_without_nulls(list_type: Callable) -> None:
     pair = pa.list_(pa.uint64(), 2)
     dtype = list_type(pa.struct([("ids", pair), ("other", pair)]))
     values = [[{"ids": [2**64 - 1, None], "other": [1, None]}, {"ids": None, "other": [2, 3]}], []]
@@ -108,7 +108,8 @@ def test_parquet_normalizes_only_fixed_size_lists_with_null_rows(list_type: Call
 
     table = encode_storage_table(frame, JsonStoragePlan())
 
-    assert table.schema.field("records").type == list_type(pa.struct([("ids", pa.list_(pa.uint64())), ("other", pair)]))
+    stored = pa.list_(pa.uint64())
+    assert table.schema.field("records").type == list_type(pa.struct([("ids", stored), ("other", stored)]))
     stream = io.BytesIO()
     pq.write_table(table, stream)
     assert pq.read_table(stream)["records"].to_pylist() == values

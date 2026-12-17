@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from functools import partial
 from numbers import Integral
 from pathlib import Path
@@ -78,9 +78,9 @@ def create_logical_dataframe(
     json_columns: list[str],
     *,
     index: list[int] | None = None,
-    column_dtypes: dict[str, pd.ArrowDtype] | None = None,
+    column_dtypes: Mapping[str, pd.ArrowDtype | str] | None = None,
 ) -> pd.DataFrame:
-    """Build rows with their declared Arrow types and object dtype for logical JSON values."""
+    """Build rows with their declared dtypes and object dtype for logical JSON values."""
     dtypes = {**(column_dtypes or {}), **dict.fromkeys(json_columns, object)}
     protected = [name for name in dtypes if any(name in row for row in records)]
     if not protected:
@@ -136,11 +136,10 @@ def encode_storage_table(dataframe: pd.DataFrame, plan: JsonStoragePlan) -> pa.T
     nested = [i for i, field in enumerate(table.schema) if lazy.pa.types.is_nested(field.type)]
     for index in nested:
         column = table.column(index)
-        dtype = _parquet_list_type(column.type, column.chunks)
+        dtype = _parquet_list_type(column.type)
         if dtype != column.type:
-            # A cast keeps the fixed-width offsets. Taking the rows compacts null
-            # lists to zero slots as required by Parquet, without going through floats.
-            compacted = column.cast(dtype).take(lazy.np.arange(table.num_rows))
+            chunks = [_normalize_parquet_lists(chunk, dtype) for chunk in column.chunks]
+            compacted = lazy.pa.chunked_array(chunks, type=dtype)
             table = table.set_column(index, table.field(index).with_type(dtype), compacted)
     if nested:
         table = _prepare_table_for_pandas(table)
@@ -154,24 +153,33 @@ def encode_storage_table(dataframe: pd.DataFrame, plan: JsonStoragePlan) -> pa.T
     return table
 
 
-def _parquet_list_type(dtype: pa.DataType, chunks: list[pa.Array]) -> pa.DataType:
-    """Use variable lengths for fixed-size lists containing null lists at any depth."""
+def _parquet_list_type(dtype: pa.DataType) -> pa.DataType:
+    """Keep list types consistent across batches regardless of where nulls occur."""
     if lazy.pa.types.is_struct(dtype):
-        return lazy.pa.struct(
-            [
-                field.with_type(_parquet_list_type(field.type, [chunk.field(i) for chunk in chunks]))
-                for i, field in enumerate(dtype)
-            ]
-        )
+        return lazy.pa.struct([field.with_type(_parquet_list_type(field.type)) for field in dtype])
     if lazy.pa.types.is_list(dtype) or lazy.pa.types.is_large_list(dtype) or lazy.pa.types.is_fixed_size_list(dtype):
-        child = _parquet_list_type(dtype.value_type, [chunk.values for chunk in chunks])
-        field = dtype.value_field.with_type(child)
-        if lazy.pa.types.is_large_list(dtype):
-            return lazy.pa.large_list(field)
-        if lazy.pa.types.is_fixed_size_list(dtype) and not any(chunk.null_count for chunk in chunks):
-            return lazy.pa.list_(field, dtype.list_size)
-        return lazy.pa.list_(field)
+        field = dtype.value_field.with_type(_parquet_list_type(dtype.value_type))
+        return lazy.pa.large_list(field) if lazy.pa.types.is_large_list(dtype) else lazy.pa.list_(field)
     return dtype
+
+
+def _normalize_parquet_lists(array: pa.Array, dtype: pa.DataType) -> pa.Array:
+    if array.type == dtype:
+        return array
+    if lazy.pa.types.is_struct(dtype):
+        # flatten() propagates the parent mask to children hidden by a null struct.
+        children = [
+            _normalize_parquet_lists(child, field.type) for child, field in zip(array.flatten(), dtype, strict=True)
+        ]
+        return lazy.pa.StructArray.from_arrays(children, type=dtype, mask=array.is_null())
+
+    # Parquet requires null lists to occupy zero slots. A cast alone keeps the
+    # fixed-width offsets, so rebuild them from the lengths of the visible lists.
+    lengths = array.value_lengths().fill_null(0).to_numpy()
+    offsets = lazy.np.cumsum(lazy.np.insert(lengths, 0, 0))
+    values = _normalize_parquet_lists(array.flatten(), dtype.value_type)
+    list_array = lazy.pa.LargeListArray if lazy.pa.types.is_large_list(dtype) else lazy.pa.ListArray
+    return list_array.from_arrays(offsets, values, type=dtype, mask=array.is_null())
 
 
 def create_seed_dataframe(table: pa.Table) -> pd.DataFrame:

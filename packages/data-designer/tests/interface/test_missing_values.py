@@ -132,6 +132,42 @@ def test_create_round_trips_null_fixed_size_seed_lists(designer: DataDesigner) -
     assert dataset["first"].tolist() == [str(2**53 + 1), "missing", "3"]
 
 
+def test_null_parent_of_fixed_size_list_preserves_entire_batch(designer: DataDesigner) -> None:
+    rows = [{"ids": [1, 2]}, None, {"ids": [3, 4]}, {"ids": [5, 6]}]
+    dtype = pd.ArrowDtype(pa.struct([("ids", pa.list_(pa.int64(), 2))]))
+    frame = pd.DataFrame({"record": pd.array(rows, dtype=dtype)})
+    config = DataDesignerConfigBuilder().with_seed_dataset(DataFrameSeedSource(df=frame))
+    config.add_column(ExpressionColumnConfig(name="seen", expr="{{ record is none }}", dtype="str"))
+    designer.set_run_config(RunConfig(buffer_size=3, otel_metrics_port=None))
+
+    result = designer.create(config, num_records=len(rows), dataset_name="nullable_structs")
+
+    assert result.count_records() == len(rows)
+    dataset = result.load_dataset()
+    assert dataset[["record"]].to_dict("records") == [{"record": row} for row in rows]
+    assert dataset["seen"].tolist() == ["False", "True", "False", "False"]
+
+
+def test_fixed_size_list_ids_survive_json_batch_reload_and_reuse(designer: DataDesigner) -> None:
+    value = 2**53 + 1
+    ids = [[value, None], [3, 4], None, [5, 6]]
+    frame = pd.DataFrame({"ids": pd.array(ids, dtype=pd.ArrowDtype(pa.list_(pa.int64(), 2)))})
+    config = DataDesignerConfigBuilder().with_seed_dataset(DataFrameSeedSource(df=frame))
+    config.add_column(
+        ExpressionColumnConfig(name="seen", expr="{{ ids is none }}", dtype="str", storage_encoding="json")
+    )
+    designer.set_run_config(RunConfig(buffer_size=2, otel_metrics_port=None))
+
+    result = designer.create(config, num_records=len(ids), dataset_name="list_batches")
+
+    dataset = result.load_dataset()
+    assert int(dataset.at[0, "ids"][0]) == value
+    assert dataset[["ids"]].to_dict("records") == [{"ids": row} for row in ids]
+    next_config = result.to_config_builder()
+    next_config.add_column(ExpressionColumnConfig(name="first", expr="{{ ids[0] + 1 }}", dtype="str"))
+    assert designer.preview(next_config, num_records=1).dataset["first"].tolist() == [str(value + 1)]
+
+
 @pytest.mark.parametrize("dataframe_seed", [False, True], ids=["file", "dataframe"])
 def test_uint64_seed_sibling_survives_json_encoding(
     designer: DataDesigner, tmp_path: Path, dataframe_seed: bool

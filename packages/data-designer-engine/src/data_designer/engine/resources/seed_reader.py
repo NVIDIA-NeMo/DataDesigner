@@ -121,6 +121,7 @@ def create_seed_reader_output_dataframe(
     records: list[dict[str, Any]],
     output_columns: list[str],
     manifest: pd.DataFrame | None = None,
+    for_duckdb: bool = False,
 ) -> pd.DataFrame:
     """Create a DataFrame and verify hydrated records match the declared output schema."""
     if not records:
@@ -158,7 +159,13 @@ def create_seed_reader_output_dataframe(
             limits = lazy.np.iinfo(numpy_dtype)
             values = (row[name] for row in records)
             if all(value is None or (type(value) is int and limits.min <= value <= limits.max) for value in values):
-                dtypes[name] = lazy.pd.ArrowDtype(lazy.pa.from_numpy_dtype(numpy_dtype))
+                if for_duckdb:
+                    # One Arrow column makes DuckDB convert the entire frame to Arrow,
+                    # which can reject mixed types in unrelated plugin fields.
+                    prefix = "UInt" if numpy_dtype.kind == "u" else "Int"
+                    dtypes[name] = f"{prefix}{limits.bits}"
+                else:
+                    dtypes[name] = lazy.pd.ArrowDtype(lazy.pa.from_numpy_dtype(numpy_dtype))
     if not dtypes:
         return lazy.pd.DataFrame(records, columns=output_columns)
     return create_logical_dataframe(records, [], column_dtypes=dtypes).loc[:, output_columns]
@@ -634,6 +641,7 @@ class FileSystemSeedReader(SeedReader[FileSystemSourceT], ABC):
             records=hydrated_records,
             output_columns=self._get_output_column_names(),
             manifest=manifest,
+            for_duckdb=True,
         )
         return self._output_df
 
