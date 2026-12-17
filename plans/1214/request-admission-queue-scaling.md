@@ -4,7 +4,7 @@ status: draft
 issue: 1214
 ---
 
-# Plan: Make request admission cost independent of the number of queued waiters
+# Plan: Make per-attempt request admission cost independent of the number of queued waiters
 
 ## Problem
 
@@ -48,10 +48,10 @@ upper bound of the improvement, not the behavior of the final implementation.
 
 ### Success measurement
 
-The 1,000-row case above is the measurement for this change: 470.6 s at f0ff3b522 and 474.1 s at
-ea772cb50. The implementation PR reports total time and median loop lag for this case before and
-after, on the same machine and base commit. The result is expected to approach the prototype's 23.8 s
-and 0.001 s. The prototype drops expiry altogether, so those numbers are a bound rather than a target.
+The 1,000-row case above is the baseline for this change. The implementation PR reports total time and
+median loop lag for this case at its base commit and with the change, both on the same machine. On the
+machine used above, the target is 30 s or less; the prototype took 23.8 s with 0.001 s median loop lag.
+The prototype drops expiry altogether, so its time is a lower bound.
 
 The case sets no queue timeout, so it measures the counters and the empty-heap path. Unit tests cover
 deadline expiry and cancellation.
@@ -61,7 +61,7 @@ deadline expiry and cancellation.
 - `enqueue`, `remove`, `commit`, and `view` do not iterate over all waiters, apart from amortized O(1)
   heap compaction.
 - Expiry costs O(1) when nothing is due, and O(log N) amortized per expired waiter.
-- The deadline heap stays bounded by the number of live waiters.
+- The deadline heap holds at most `2 × queued waiters + 64` entries.
 - Fair ordering and the `select_next` / `commit` transaction semantics are unchanged.
 
 ## Non-goals
@@ -88,13 +88,17 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
    (`engine/dataset_builders/scheduling/queue.py`, #728).
 2. **`queued_total` property**, used by `_enqueue_waiter_locked()`.
 3. **Deadline min-heap** in `RequestFairQueue` with `(deadline_monotonic, sequence, waiter_id)`
-   entries, only for waiters that have a deadline. The controller pops due waiters instead of
-   scanning. `default_queue_wait_timeout_seconds` defaults to `None` (`config.py:21`), so the heap is
-   empty unless a timeout is configured.
+   entries, only for waiters that have a deadline. `sequence` comes from its own counter, separate
+   from `_sequence` and `_sequence_version`. The queue does not read the clock: the controller passes
+   `now` in, so tests that patch `controller.time` keep working. The queue returns all due waiters that
+   are still queued without removing them, and the controller removes and wakes each one through
+   `_remove_waiter_locked()`, which keeps `AdaptiveRequestLimitState.waiters` correct.
+   `default_queue_wait_timeout_seconds` defaults to `None` (`config.py:21`), so the heap is empty
+   unless a timeout is configured.
 4. **Heap compaction.** Admitted or removed waiters leave stale heap entries until their deadline.
-   When the heap exceeds twice the number of live waiters (plus a small floor), drop the entries
-   whose waiter is no longer queued and re-heapify, to avoid the kind of unbounded growth fixed in
-   #945.
+   `remove()` and `commit()` check the heap size. When it exceeds `2 × queued waiters + 64`, they drop
+   the entries whose waiter is no longer queued and re-heapify, to avoid the kind of unbounded growth
+   fixed in #945.
 
 ## Fairness, cancellation, and timeouts
 
@@ -132,6 +136,10 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
 ## Trade-offs
 
 - Counters add state that can drift from `_queued`. A differential test covers this.
+- Scanning only while some queued waiter has a deadline is simpler than a heap. No current path sets a
+  queue timeout (`engine/models/factory.py:117-130` does not pass `default_queue_wait_timeout_seconds`,
+  and `ModelRequestExecutor` sets none per item), so that would cover production today. The heap is
+  kept because the simpler option scans every waiter again as soon as a timeout is configured.
 - Computing the view only on demand was considered. No caller reads `selection.queue_view` or the
   view passed to `is_eligible` today, but removing them changes the internal interface and is not
   needed once the view no longer depends on N.
@@ -141,11 +149,12 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
 - Randomized enqueue/remove/commit sequences: the incremental view equals a full recount after
   every step.
 - A structural check that these operations do not iterate over `_queued`. No wall-clock assertions.
-- Fairness: a fixed-seed sequence of enqueue, cancel, expire, and commit across weighted groups. The
-  admitted order is recorded on unchanged code and must match after the change.
-- Cancellation: cancel a queued async waiter that has a deadline, then check that the view equals a
-  recount, the snapshot reports no waiters, and FIFO order continues. The existing test covers only
-  cancellation after assignment.
+- Fairness: at controller level with `controller.time` patched, a fixed sequence of enqueue, cancel,
+  expire, and admit across weighted groups. The admitted order is recorded on unchanged code as a
+  literal list and must match after the change.
+- Cancellation: cancel a queued async waiter that has a deadline while another waiter is queued behind
+  it, then check that the view equals a recount, the snapshot waiter count drops by one, and the waiter
+  behind it is admitted next. The existing controller test covers only cancellation after assignment.
 - Timeouts: expiry with mixed deadline and no-deadline waiters, a waiter expired by another caller
   still raising `queue_timeout`, stale entries expiring nothing, and a bounded heap after many
   admissions with long deadlines.
@@ -154,8 +163,8 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
 ## Delivery
 
 1. Review this plan.
-2. One implementation change: counters and `queued_total` first, then the deadline heap, each with its
-   tests. Rerun the `create()` cases from #1214 and record the results here.
+2. One implementation PR with two commits: counters and `queued_total` first, then the deadline heap,
+   each with its tests. Rerun the `create()` cases from #1214 and record the results here.
 
 ## Open questions
 
