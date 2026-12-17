@@ -750,6 +750,12 @@ def test_run_validates_public_run_config_and_shard_count(authored_run: DataDesig
         DataDesignerSlurmConfig.model_validate(payload)
 
 
+@pytest.mark.parametrize("qos", ["", "gpu,short", "bad name", "gpu\n#SBATCH --exclusive"])
+def test_submission_rejects_invalid_qos(qos: str) -> None:
+    with pytest.raises(ValidationError, match="qos"):
+        SubmissionConfig(qos=qos)
+
+
 @pytest.mark.parametrize("readiness_path", ["health", "//other-host/health", "/health check"])
 def test_small_config_values_validate_at_boundary(readiness_path: str) -> None:
     assert ArrayTasksConfig(count=2).max_concurrent is None

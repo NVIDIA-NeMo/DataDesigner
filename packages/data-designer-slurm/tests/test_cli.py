@@ -20,6 +20,7 @@ from data_designer.slurm.config import (
     DataDesignerSlurmConfig,
     ImageBuildRequest,
     ImageInspectionRecord,
+    load_profile_catalog,
 )
 from data_designer.slurm.images.records import RegisteredImage
 from data_designer.slurm.services import (
@@ -915,6 +916,10 @@ def test_profile_init_creates_starter_and_emits_validation_command(tmp_path: Pat
             str(workspace),
             "--image-build-partition",
             "cpu",
+            "--qos",
+            "gpu-normal",
+            "--image-build-qos",
+            "cpu-normal",
             "--profile-file",
             str(profile_file),
             "--host-pattern",
@@ -930,6 +935,9 @@ def test_profile_init_creates_starter_and_emits_validation_command(tmp_path: Pat
     assert profile_file.is_file()
     assert profile_file.parent.is_dir()
     assert not workspace.exists()
+    profile = load_profile_catalog(profile_file).clusters["default"]
+    assert profile.scheduler.qos == "gpu-normal"
+    assert profile.image_build.qos == "cpu-normal"
 
 
 def test_profile_validate_emits_selected_effective_paths(tmp_path: Path) -> None:

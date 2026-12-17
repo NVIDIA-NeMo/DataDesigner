@@ -49,6 +49,8 @@ submission:
 
 Slurm schedules the job in one of the selected partitions. For runs with local deployments and `gpus_per_node: auto`, every selected partition must report GPU resources with one consistent count.
 
+Set `submission.qos` to override the profile's `scheduler.qos` for generation and retries. Omitting the key or setting it to `null` inherits the profile value. If neither specifies a QOS, Data Designer omits `#SBATCH --qos`.
+
 ## External model providers
 
 Configure hosted endpoints in DD's normal provider settings on the host where you run the Slurm submission command. The default file is `~/.data-designer/model_providers.yaml`.
@@ -107,7 +109,7 @@ Both local and external requests use DD's existing async engine. Ready requests 
 
 Slurm runs require at least one explicitly configured model. Sampler-only recipes are not currently supported.
 
-For a builder whose models all reference configured hosted providers, omit local deployments or set `deployments: []`. Select the cluster's CPU partition:
+For a builder whose models all reference configured hosted providers, omit local deployments or set `deployments: []`. Select the cluster's CPU partition. Hosted-only runs inherit `scheduler.qos` even on a CPU partition. If that QOS is restricted to GPUs, set `submission.qos` to a QOS allowed on the CPU partition.
 
 ```yaml
 schema_version: 1
@@ -122,6 +124,7 @@ client:
 deployments: []
 submission:
   partition: cpu
+  qos: cpu-normal
   memory: 16G
 ```
 

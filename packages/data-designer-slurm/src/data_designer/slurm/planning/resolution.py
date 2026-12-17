@@ -299,6 +299,7 @@ def _materialize_submission(
     return ResolvedSubmission(
         account=authored.submission.account or selected_profile.profile.scheduler.account,
         partition=authored.submission.partition or selected_profile.profile.scheduler.partition,
+        qos=authored.submission.qos or selected_profile.profile.scheduler.qos,
         job_name=authored.submission.job_name,
         time_limit=authored.submission.time_limit,
         comment=authored.submission.comment,

@@ -155,7 +155,8 @@ def render_image_lifecycle_script(plan: ImageLifecyclePlan) -> str:
         (
             ("job-name", f"dd-image-{plan.request.kind}"),
             ("account", profile.scheduler.account),
-            ("partition", profile.image_build.partition),
+            ("partition", image_build.partition),
+            ("qos", image_build.qos),
             ("nodes", "1"),
             ("ntasks", "1"),
             ("cpus-per-task", str(image_build.cpus_per_task)),

@@ -98,10 +98,12 @@ def validate_resolved_plan(
 
     expected_account = authored.submission.account or plan.selected_profile.profile.scheduler.account
     expected_partition = authored.submission.partition or plan.selected_profile.profile.scheduler.partition
+    expected_qos = authored.submission.qos or plan.selected_profile.profile.scheduler.qos
     _require(plan.submission.account == expected_account, "resolved account does not match authored/profile input")
     _require(
         plan.submission.partition == expected_partition, "resolved partition does not match authored/profile input"
     )
+    _require(plan.submission.qos == expected_qos, "resolved qos does not match authored/profile input")
     _require(
         plan.submission.job_name == authored.submission.job_name, "resolved job name does not match authored input"
     )

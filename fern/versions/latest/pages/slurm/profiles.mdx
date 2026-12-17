@@ -19,10 +19,17 @@ data-designer slurm profile init \
   --profile-file /workspace/alice/config/slurm-profiles.yml \
   --workspace-root /workspace/alice/data-designer-slurm \
   --image-build-partition cpu \
+  --image-build-qos cpu-normal \
   --cluster primary \
   --account research \
-  --partition gpu
+  --partition gpu \
+  --qos gpu-normal
 ```
+
+Both quality of service (QOS) flags are optional. Use your cluster's QOS names or omit the flags to let Slurm apply its defaults.
+
+- `--qos` sets `scheduler.qos` for generation and retries. You can override it for [one run](/slurm/run-configuration) with `submission.qos`.
+- `--image-build-qos` sets `image_build.qos` for the CPU jobs that `slurm image add` and `slurm merge` submit. These jobs omit `#SBATCH --qos` when `image_build.qos` is unset, even if generation uses a QOS.
 
 The starter sets `host_patterns: []`, `gpus_per_node: auto`, `gpu_request_mode: gres`, and CPU image-build resources of 2 CPUs, 8 GiB, and four hours. Initialization creates missing parent directories of a custom `--profile-file` with private permissions. Review the generated account, partitions, workspace, GPU settings, and image-build resources against site policy before validation or image registration. For hostname-based selection in a multi-cluster catalog, pass one or more explicit `--host-pattern` values during initialization or edit `host_patterns` in the catalog.
 
@@ -39,11 +46,13 @@ clusters:
     scheduler:
       account: research
       partition: gpu
+      qos: gpu-normal
       mem_per_gpu: 80G
     gpus_per_node: 8
     workspace_root: /workspace/alice/data-designer-slurm
     image_build:
       partition: cpu
+      qos: cpu-normal
       cpus_per_task: 2
       memory: 8G
       time_limit: "04:00:00"

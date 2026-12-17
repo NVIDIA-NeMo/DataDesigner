@@ -109,6 +109,8 @@ class SlurmProfileService:
         cluster: str = "default",
         account: str | None = None,
         partition: str | None = None,
+        qos: str | None = None,
+        image_build_qos: str | None = None,
         host_patterns: tuple[str, ...] = (),
     ) -> SlurmProfileInitialization:
         """Create one deterministic starter catalog without overwriting a file."""
@@ -125,6 +127,8 @@ class SlurmProfileService:
                 cluster=cluster,
                 account=account,
                 partition=partition,
+                qos=qos,
+                image_build_qos=image_build_qos,
                 host_patterns=host_patterns,
             )
             SlurmProfileCatalog.model_validate(payload, strict=True)
@@ -257,9 +261,13 @@ def _starter_catalog_payload(
     cluster: str,
     account: str | None,
     partition: str | None,
+    qos: str | None,
+    image_build_qos: str | None,
     host_patterns: tuple[str, ...],
 ) -> dict[str, object]:
-    scheduler = {key: value for key, value in (("account", account), ("partition", partition)) if value is not None}
+    scheduler = {
+        key: value for key, value in (("account", account), ("partition", partition), ("qos", qos)) if value is not None
+    }
     profile: dict[str, object] = {
         "schema_version": 1,
         "host_patterns": list(host_patterns),
@@ -267,6 +275,7 @@ def _starter_catalog_payload(
         "workspace_root": workspace_root.as_posix(),
         "image_build": {
             "partition": image_build_partition,
+            **({"qos": image_build_qos} if image_build_qos is not None else {}),
             "cpus_per_task": _IMAGE_BUILD_CPUS,
             "memory": _IMAGE_BUILD_MEMORY,
             "time_limit": _IMAGE_BUILD_TIME_LIMIT,

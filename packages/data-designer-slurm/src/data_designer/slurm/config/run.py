@@ -329,6 +329,7 @@ class ArrayTasksConfig(AuthoredConfig):
 class SubmissionConfig(AuthoredConfig):
     account: Identifier | None = None
     partition: PartitionSelection | None = None
+    qos: Identifier | None = Field(default=None, exclude_if=lambda value: value is None)
     job_name: Identifier = "data-designer"
     time_limit: Annotated[str, StringConstraints(pattern=r"^(?:[0-9]+-)?[0-9]{2}:[0-9]{2}:[0-9]{2}$")] = "03:55:00"
     comment: Annotated[str, StringConstraints(max_length=256)] | None = None
