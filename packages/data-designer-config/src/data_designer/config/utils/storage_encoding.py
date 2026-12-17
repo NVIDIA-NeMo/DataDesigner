@@ -133,7 +133,16 @@ def encode_storage_table(dataframe: pd.DataFrame, plan: JsonStoragePlan) -> pa.T
         table = table.set_column(
             index, field.with_type(dtype), lazy.pa.array(frame[name].tolist(), type=dtype, from_pandas=True)
         )
-    if any(lazy.pa.types.is_nested(field.type) for field in table.schema):
+    nested = [i for i, field in enumerate(table.schema) if lazy.pa.types.is_nested(field.type)]
+    for index in nested:
+        column = table.column(index)
+        dtype = _parquet_list_type(column.type, column.chunks)
+        if dtype != column.type:
+            # A cast keeps the fixed-width offsets. Taking the rows compacts null
+            # lists to zero slots as required by Parquet, without going through floats.
+            compacted = column.cast(dtype).take(lazy.np.arange(table.num_rows))
+            table = table.set_column(index, table.field(index).with_type(dtype), compacted)
+    if nested:
         table = _prepare_table_for_pandas(table)
     if active.columns:
         table = table.replace_schema_metadata(
@@ -143,6 +152,26 @@ def encode_storage_table(dataframe: pd.DataFrame, plan: JsonStoragePlan) -> pa.T
             }
         )
     return table
+
+
+def _parquet_list_type(dtype: pa.DataType, chunks: list[pa.Array]) -> pa.DataType:
+    """Use variable lengths for fixed-size lists containing null lists at any depth."""
+    if lazy.pa.types.is_struct(dtype):
+        return lazy.pa.struct(
+            [
+                field.with_type(_parquet_list_type(field.type, [chunk.field(i) for chunk in chunks]))
+                for i, field in enumerate(dtype)
+            ]
+        )
+    if lazy.pa.types.is_list(dtype) or lazy.pa.types.is_large_list(dtype) or lazy.pa.types.is_fixed_size_list(dtype):
+        child = _parquet_list_type(dtype.value_type, [chunk.values for chunk in chunks])
+        field = dtype.value_field.with_type(child)
+        if lazy.pa.types.is_large_list(dtype):
+            return lazy.pa.large_list(field)
+        if lazy.pa.types.is_fixed_size_list(dtype) and not any(chunk.null_count for chunk in chunks):
+            return lazy.pa.list_(field, dtype.list_size)
+        return lazy.pa.list_(field)
+    return dtype
 
 
 def create_seed_dataframe(table: pa.Table) -> pd.DataFrame:

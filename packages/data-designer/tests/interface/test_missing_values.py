@@ -115,6 +115,23 @@ def test_recipe_preserves_nullable_and_nested_seed_integers(
     assert observed == [f"{value + 1}|{value + 1}:True", "missing|empty", "missing|no-record", "missing|no-list"]
 
 
+def test_create_round_trips_null_fixed_size_seed_lists(designer: DataDesigner) -> None:
+    ids = [[2**53 + 1, None], None, [3, 4]]
+    frame = pd.DataFrame({"ids": pd.array(ids, dtype=pd.ArrowDtype(pa.list_(pa.int64(), 2)))})
+    config = DataDesignerConfigBuilder().with_seed_dataset(
+        DataFrameSeedSource(df=frame), sampling_strategy=SamplingStrategy.ORDERED
+    )
+    config.add_column(
+        ExpressionColumnConfig(name="first", expr="{{ 'missing' if ids is none else ids[0] }}", dtype="str")
+    )
+
+    result = designer.create(config, num_records=len(ids), dataset_name="fixed_size_lists")
+
+    dataset = result.load_dataset()
+    assert dataset[["ids"]].to_dict("records") == [{"ids": row} for row in ids]
+    assert dataset["first"].tolist() == [str(2**53 + 1), "missing", "3"]
+
+
 @pytest.mark.parametrize("dataframe_seed", [False, True], ids=["file", "dataframe"])
 def test_uint64_seed_sibling_survives_json_encoding(
     designer: DataDesigner, tmp_path: Path, dataframe_seed: bool

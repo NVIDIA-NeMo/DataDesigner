@@ -151,11 +151,14 @@ def create_seed_reader_output_dataframe(
         for name, dtype in manifest.dtypes.items():
             if name not in expected_columns or not lazy.pd.api.types.is_integer_dtype(dtype):
                 continue
-            arrow_type = lazy.pa.array(manifest[name]).type
-            limits = lazy.np.iinfo(arrow_type.to_pandas_dtype())
+            # Sparse and other extension dtypes may have no Arrow-compatible NumPy type.
+            numpy_dtype = getattr(dtype, "numpy_dtype", dtype)
+            if not isinstance(numpy_dtype, lazy.np.dtype):
+                continue
+            limits = lazy.np.iinfo(numpy_dtype)
             values = (row[name] for row in records)
             if all(value is None or (type(value) is int and limits.min <= value <= limits.max) for value in values):
-                dtypes[name] = lazy.pd.ArrowDtype(arrow_type)
+                dtypes[name] = lazy.pd.ArrowDtype(lazy.pa.from_numpy_dtype(numpy_dtype))
     if not dtypes:
         return lazy.pd.DataFrame(records, columns=output_columns)
     return create_logical_dataframe(records, [], column_dtypes=dtypes).loc[:, output_columns]

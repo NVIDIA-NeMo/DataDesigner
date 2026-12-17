@@ -549,6 +549,20 @@ def test_hydration_preserves_nullable_manifest_integers_and_allows_edits(tmp_pat
     assert actual == [{"id": 2**53 + 1, "edited": 1.5, "widened": 300}, {"id": None, "edited": 2.5, "widened": 400}]
 
 
+def test_full_read_allows_hydrating_sparse_manifest_integers_as_strings(tmp_path: Path) -> None:
+    reader = PluginStyleDirectorySeedReader()
+    reader.attach(DirectorySeedSource(path=str(tmp_path)), PlaintextResolver())
+    manifest = lazy.pd.DataFrame({"id": lazy.pd.arrays.SparseArray([0, 7], fill_value=0)})
+    with (
+        patch.object(reader, "build_manifest", return_value=manifest),
+        patch.object(
+            reader, "hydrate_row", side_effect=lambda *, manifest_row, context: {"id": str(manifest_row["id"])}
+        ),
+        reader.create_duckdb_connection() as conn,
+    ):
+        assert conn.table(reader.get_dataset_uri()).fetchall() == [("0",), ("7",)]
+
+
 def test_plugin_style_filesystem_seed_reader_can_fan_out_rows(tmp_path: Path) -> None:
     (tmp_path / "alpha.txt").write_text("alpha-0\nalpha-1", encoding="utf-8")
     (tmp_path / "beta.txt").write_text("beta-0", encoding="utf-8")
