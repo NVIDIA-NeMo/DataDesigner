@@ -5,10 +5,16 @@ on:
     branches: [ main ]
     paths:
       - 'docs/notebook_source/*.py'
+      - 'docs/scripts/generate_colab_notebooks.py'
+      - 'docs/scripts/tests/test_generate_colab_notebooks.py'
+      - '.github/workflows/check-colab-notebooks.yml'
   pull_request:
     branches: [ main ]
     paths:
       - 'docs/notebook_source/*.py'
+      - 'docs/scripts/generate_colab_notebooks.py'
+      - 'docs/scripts/tests/test_generate_colab_notebooks.py'
+      - '.github/workflows/check-colab-notebooks.yml'
   workflow_dispatch:
 
 permissions: {}
@@ -33,6 +39,11 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen --only-group docs
+
+      - name: Test Colab notebook generation
+        run: |
+          uv run --no-sync --with pytest pytest -c /dev/null --rootdir=. \
+            docs/scripts/tests/test_generate_colab_notebooks.py
 
       - name: Get changed notebook sources
         id: changed

@@ -7,13 +7,10 @@ import json
 import runpy
 from pathlib import Path
 
-import pytest
-
-GENERATOR = Path(__file__).resolve().parents[4] / "docs/scripts/generate_colab_notebooks.py"
+GENERATOR = Path(__file__).resolve().parents[1] / "generate_colab_notebooks.py"
 
 
 def test_colab_cell_ids_are_reproducible_and_survive_reordering(tmp_path: Path) -> None:
-    pytest.importorskip("jupytext")
     generate = runpy.run_path(str(GENERATOR))["generate_colab_notebook"]
     source = tmp_path / "tutorial.py"
     title = "# %% [markdown]\n# Tutorial"
