@@ -185,7 +185,21 @@ data-designer slurm status <run-id>
 data-designer slurm retry <run-id> --task-id 2 --dry-run
 ```
 
-Runs with more than one array task do not support global processors or profilers; image, plugin, custom, or unknown column types; local-callable validators; shuffled seed input; or authored seed-selection strategies. Seeded array runs must bind the dataset through `invocation.input_bindings.seed_path`.
+Single-task runs can use plugin columns directly. For multiple tasks, list each plugin's `column_type` in the run config. For example, a run using two independent plugins could use
+
+```yaml
+array_tasks:
+  count: 2
+  shardable_plugin_column_types: [conversation-simulator, trajectory-evaluator]
+```
+
+The opt-in covers every use of that column type in this run. Only opt in if each shard can run independently and retry unfinished rows safely, including any external side effects. The worker checks that each type is registered as a column generator in the shared client environment or installed via `client.dependencies`. It cannot verify retry safety.
+
+Set `invocation.resume: if_possible` to reuse completed checkpoints on retry. An unfinished row group can run again. If a plugin starts an external session, the plugin or service must handle repeated requests and clean up abandoned sessions.
+
+For opted-in arrays, Data Designer writes all-NaN plugin columns and omitted side-effect columns declared by the plugin as Arrow `null` by default. During collection, a top-level `null` field adopts the nullable type from another shard. A list with a `null` element type can also adopt a matching list's nullable element type. Empty lists stay empty and nulls stay null. Concrete types must still agree, including nested types and numeric types such as `int64` and `double`.
+
+Multi-task runs still exclude global processors and profilers, image and custom columns, local-callable validators, shuffled seeds, and authored seed-selection strategies. For seeded arrays, materialize the inputs once, use ordered sampling, and bind the file through `invocation.input_bindings.seed_path`.
 
 ### Independent replicas
 

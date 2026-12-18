@@ -27,6 +27,7 @@ from data_designer.slurm.client.records import (
     ClientEnvironmentOutcome,
     ClientErrorCode,
     ClientOutcome,
+    ClientPluginEntryPoint,
     ClientProgress,
     ClientProgressPhase,
     ClientResult,
@@ -550,11 +551,17 @@ def test_retry_rejects_effective_resume_mode_drift(client_worker_case: ClientWor
     assert error.value.code is ClientErrorCode.OUTPUT_INVALID
 
 
-def test_if_possible_interruption_preserves_workspace_for_retry(client_worker_case: ClientWorkerCase) -> None:
+@pytest.mark.parametrize("precreated", [False, True])
+def test_if_possible_interruption_preserves_workspace_for_retry(
+    client_worker_case: ClientWorkerCase, precreated: bool
+) -> None:
     payload = client_worker_case.plan.model_dump(mode="json")
     payload["invocation"]["authored"]["resume"] = "if_possible"
     plan = ResolvedSlurmRunPlan.model_validate_json(json.dumps(payload))
     client_worker_case.plan_path.write_text(plan.serialize_json())
+    resume_path = Path(plan.shards[0].resume_workspace.path)
+    if precreated:
+        resume_path.mkdir()
     interrupted = ClientWorker(
         data_designer_factory=partial(FakeDataDesigner, create_error_after_batch=KeyboardInterrupt())
     )
@@ -573,7 +580,6 @@ def test_if_possible_interruption_preserves_workspace_for_retry(client_worker_ca
             plugins=(),
         )
 
-    resume_path = Path(plan.shards[0].resume_workspace.path)
     assert (resume_path / "parquet-files/batch_00000.parquet").is_file()
     attempt_dir = resume_path.parent / "attempts" / "attempt-0002"
     scratch_root = client_worker_case.scratch_root.parent / "retry-scratch"
@@ -603,6 +609,35 @@ def test_if_possible_interruption_preserves_workspace_for_retry(client_worker_ca
 
     assert result.effective_resume_mode == "always"
     assert result.dataset_path == resume_path.as_posix()
+
+
+@pytest.mark.parametrize("kind", [None, "processor", "column-generator"], ids=["missing", "wrong-kind", "unregistered"])
+def test_preflight_requires_registered_column_generator(client_worker_case: ClientWorkerCase, kind: str | None) -> None:
+    payload = client_worker_case.plan.model_dump(mode="json")
+    payload["array_tasks"]["shardable_plugin_column_types"] = ["example-plugin"]
+    client_worker_case.plan_path.write_text(json.dumps(payload))
+    plugins = (
+        ()
+        if kind is None
+        else (
+            ClientPluginEntryPoint(
+                entry_point="example",
+                value="example:plugin",
+                distribution="example",
+                distribution_version="1.0",
+                plugin_name="example-plugin",
+                plugin_type=kind,
+            ),
+        )
+    )
+    with pytest.raises(ClientWorkerError, match="example-plugin.*client.dependencies") as error:
+        ClientWorker(data_designer_factory=FakeDataDesigner).preflight(
+            client_worker_case.plan_path,
+            prepared=client_worker_case.prepared,
+            endpoints=client_worker_case.endpoints,
+            plugins=plugins,
+        )
+    assert error.value.code is ClientErrorCode.PLUGIN_LOAD_FAILED
 
 
 def test_preflight_rejects_builder_with_missing_plugin(client_worker_case: ClientWorkerCase) -> None:

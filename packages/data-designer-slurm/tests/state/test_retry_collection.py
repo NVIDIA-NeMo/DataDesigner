@@ -59,7 +59,7 @@ from data_designer.slurm.state import (
 )
 from data_designer.slurm.state.attempt_identity import require_attempt_scheduler_identity
 from data_designer.slurm.state.collection_inputs import CollectionInputResolver
-from data_designer.slurm.state.collection_schema import schemas_match_except_struct_order
+from data_designer.slurm.state.collection_schema import merge_candidate_schemas
 from data_designer.slurm.state.collection_storage import CollectionStorage
 from data_designer.slurm.state.collection_validation import validate_collection_inputs
 from data_designer.slurm.state.collection_worker import SlurmCollectionWorker
@@ -877,7 +877,7 @@ def test_collection_preserves_json_values_and_rejects_mixed_storage_contracts(
         ]
 
 
-def test_collection_merges_reordered_struct_fields_from_partial_winners(
+def test_collection_merges_null_fields_and_reordered_structs_from_partial_winners(
     tmp_path: Path,
     authored_run: DataDesignerSlurmConfig,
     multi_node_plan: ResolvedSlurmRunPlan,
@@ -904,6 +904,10 @@ def test_collection_merges_reordered_struct_fields_from_partial_winners(
     assert table.schema.field("editorial_assessment").type == lazy.pa.struct(
         [lazy.pa.field("needs_revision", lazy.pa.bool_()), lazy.pa.field("visible_item", lazy.pa.string())]
     )
+    first_count = case.shards[0].record_range.record_count - 9
+    assert table.column("label").to_pylist() == [None] * first_count + ["ok"] * (expected - first_count)
+    assert table.column("tags").to_pylist() == [["tag"]] * first_count + [None] * (expected - first_count)
+    assert table.column("reframings").to_pylist() == [[]] * first_count + [["id"]] * (expected - first_count)
     rows = table.select(["record_id", "editorial_assessment"]).to_pylist()
     assert all(row["editorial_assessment"]["visible_item"] == f"item-{row['record_id']}" for row in rows)
 
@@ -930,9 +934,47 @@ def test_collection_schema_reordering_does_not_hide_type_or_field_changes() -> N
         ]
     )
 
-    assert schemas_match_except_struct_order(reference, reordered)
-    assert not schemas_match_except_struct_order(reference, changed_type)
-    assert not schemas_match_except_struct_order(reference, added_field)
+    assert merge_candidate_schemas(reference, reordered) == reference
+    for incompatible in (changed_type, added_field):
+        with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+            merge_candidate_schemas(reference, incompatible)
+
+
+def test_collection_keeps_concrete_types_across_null_shards() -> None:
+    nulls = lazy.pa.schema([("optional", lazy.pa.null())])
+    strings = lazy.pa.schema([("optional", lazy.pa.string())])
+    assert merge_candidate_schemas(nulls, nulls) == nulls
+    resolved = merge_candidate_schemas(nulls, strings)
+    assert merge_candidate_schemas(resolved, nulls) == strings
+    with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+        merge_candidate_schemas(resolved, lazy.pa.schema([("optional", lazy.pa.float64())]))
+    for field in (
+        lazy.pa.field("optional", lazy.pa.string(), nullable=False),
+        lazy.pa.field("other", lazy.pa.string()),
+        lazy.pa.field("optional", lazy.pa.string(), metadata={b"key": b"value"}),
+    ):
+        with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+            merge_candidate_schemas(nulls, lazy.pa.schema([field]))
+
+
+@pytest.mark.parametrize("list_type", ["list_", "large_list"])
+def test_collection_resolves_null_list_elements_only(list_type: str) -> None:
+    make_list = getattr(lazy.pa, list_type)
+    empty = lazy.pa.schema([("tags", make_list(lazy.pa.null()))])
+    strings = lazy.pa.schema([("tags", make_list(lazy.pa.string()))])
+    assert merge_candidate_schemas(empty, strings) == strings
+    assert merge_candidate_schemas(strings, empty) == strings
+    assert merge_candidate_schemas(empty, empty) == empty
+    for incompatible in (
+        make_list(lazy.pa.field("item", lazy.pa.string(), nullable=False)),
+        make_list(lazy.pa.field("item", lazy.pa.string(), metadata={b"key": b"value"})),
+        lazy.pa.string(),
+        lazy.pa.list_(lazy.pa.string(), 2),
+    ):
+        with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+            merge_candidate_schemas(empty, lazy.pa.schema([("tags", incompatible)]))
+    with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+        merge_candidate_schemas(strings, lazy.pa.schema([("tags", make_list(lazy.pa.int64()))]))
 
 
 def test_collection_requires_stable_plan_provenance_across_distinct_shards(
@@ -2150,6 +2192,13 @@ def _publish_candidate(
             type=lazy.pa.struct(struct_fields),
         )
         table = table.append_column("editorial_assessment", assessment)
+        table = table.append_column("label", lazy.pa.array(["ok" if struct_fields_reversed else None] * actual_records))
+        table = table.append_column(
+            "tags", lazy.pa.array([None if struct_fields_reversed else ["tag"]] * actual_records)
+        )
+        table = table.append_column(
+            "reframings", lazy.pa.array([["id"] if struct_fields_reversed else []] * actual_records)
+        )
     if json_storage is not None:
         table = table.append_column(
             "json_value", lazy.pa.array([json.dumps({"id": index, "nested": [index, None]}) for index in values])
@@ -2184,7 +2233,7 @@ def _publish_candidate(
                 record_count=actual_records,
             ),
         ),
-        dataset_schema_digest=compute_candidate_schema_digest(table.schema),
+        dataset_schema_digest=compute_candidate_schema_digest(lazy.pq.read_schema(output_path)),
         provenance_digest=case.plan.compute_sha256(),
     )
     candidate_reference = ArtifactReference(path=candidate_path.as_posix(), sha256=candidate.compute_sha256())

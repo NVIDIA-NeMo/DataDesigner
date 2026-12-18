@@ -143,6 +143,10 @@ class RunConfig(ConfigBase):
     )
 
     # Output
+    normalize_plugin_outputs: bool = Field(
+        default=False,
+        description="Write omitted plugin side effects and all-NaN plugin outputs as Arrow null for sharded collection.",
+    )
     preserve_dropped_columns: bool = Field(
         default=True,
         description=(

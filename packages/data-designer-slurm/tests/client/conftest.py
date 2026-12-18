@@ -104,7 +104,8 @@ class FakeDataDesigner:
             raise self.create_error
         actual = num_records if self.actual_records is None else self.actual_records
         dataset_path = artifact_path / dataset_name
-        dataset_path.mkdir(parents=True, exist_ok=True)
+        resuming = resume is not ResumeMode.NEVER and dataset_path.is_dir() and any(dataset_path.iterdir())
+        dataset_path.mkdir(parents=True, exist_ok=resuming)
         dataset_path.chmod(0o700)
         batch_dir = dataset_path / "parquet-files"
         batch_dir.mkdir(exist_ok=True)

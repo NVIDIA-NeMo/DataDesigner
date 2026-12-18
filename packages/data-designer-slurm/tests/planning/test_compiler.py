@@ -15,6 +15,7 @@ from data_designer.config import (
     LLMTextColumnConfig,
     ModelConfig,
 )
+from data_designer.config.column_types import DataDesignerColumnType, is_plugin_column_type
 from data_designer.slurm.config import (
     BuilderInput,
     DataDesignerSlurmConfig,
@@ -22,6 +23,7 @@ from data_designer.slurm.config import (
     SlurmProfileCatalog,
     select_profile,
 )
+from data_designer.slurm.config.run import BUILTIN_COLUMN_TYPES
 from data_designer.slurm.contracts import compute_serialized_json_sha256
 from data_designer.slurm.planning import (
     ArtifactReference,
@@ -38,6 +40,12 @@ from data_designer.slurm.planning.resolution import EffectiveDataDesignerSlurmCo
 from data_designer.slurm.planning.validation import validate_resolved_plan
 
 GOLDEN_DIRECTORY = Path(__file__).parents[1] / "contracts" / "golden"
+
+
+def test_planner_knows_all_builtin_column_types() -> None:
+    assert BUILTIN_COLUMN_TYPES == {
+        column.value for column in DataDesignerColumnType if not is_plugin_column_type(column)
+    }
 
 
 def _resolve_fixture(
@@ -540,6 +548,7 @@ def test_resolution_rejects_unshardable_big_iron_fields(
     message: str,
 ) -> None:
     payload = authored_run.model_dump(mode="json")
+    payload["array_tasks"]["shardable_plugin_column_types"] = ["example-plugin"]
     payload["builder"]["inline"]["data_designer"].update(builder_update)
     authored = DataDesignerSlurmConfig.model_validate(payload)
 
@@ -616,6 +625,43 @@ def test_resolution_rejects_unportable_multi_shard_columns(
             multi_node_plan,
             builder_payload=builder_payload,
         )
+
+
+@pytest.mark.parametrize("sourced", [False, True], ids=["inline", "sourced"])
+def test_multi_shard_requires_opt_in_for_each_plugin_type(
+    authored_run: DataDesignerSlurmConfig,
+    dependency_lock: ResolvedDependencyLock,
+    multi_node_plan: ResolvedSlurmRunPlan,
+    sourced: bool,
+) -> None:
+    payload = authored_run.model_dump(mode="json")
+    builder = payload["builder"]["inline"]
+    builder["data_designer"]["columns"] = [
+        {"column_type": "generate-example", "name": "example"},
+        {"column_type": "score-example", "name": "score"},
+    ]
+    if sourced:
+        payload["builder"] = {"source": "builder.json"}
+    plugin_types = ["generate-example"]
+    payload["array_tasks"]["shardable_plugin_column_types"] = plugin_types
+    authored = DataDesignerSlurmConfig.model_validate(payload)
+    with pytest.raises(SlurmConfigResolutionError, match="array_tasks.shardable_plugin_column_types"):
+        _resolve_fixture(authored, dependency_lock, multi_node_plan, builder_payload=builder if sourced else None)
+
+    plugin_types.append("score-example")
+    authored = DataDesignerSlurmConfig.model_validate(payload)
+    effective = _resolve_fixture(
+        authored, dependency_lock, multi_node_plan, builder_payload=builder if sourced else None
+    )
+    plan = SlurmRunCompiler.compile(effective)
+    assert plan.array_tasks.shardable_plugin_column_types == plugin_types
+    assert plan.invocation.effective_run_config["normalize_plugin_outputs"] is True
+    assert len(plan.shards) == 2
+
+    plugin_types.append("unused")
+    authored = DataDesignerSlurmConfig.model_validate(payload)
+    with pytest.raises(SlurmConfigResolutionError, match="unused column types"):
+        _resolve_fixture(authored, dependency_lock, multi_node_plan, builder_payload=builder if sourced else None)
 
 
 def test_sharded_seed_binding_may_override_authored_source(

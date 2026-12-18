@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from conftest import FakeStateStore, RuntimeCase, relocate_plan
@@ -161,7 +162,8 @@ def test_client_phase_installs_and_runs_plugin_in_default_worker_process(
     assert result.candidate_output_manifest is not None
     assert result.candidate_output_manifest.sha256 == candidate.compute_sha256()
     assert state.attempt.candidate_output == result.candidate_output_manifest
-    assert set(dataset.column_names) == {"record_id", "custom"}
+    assert set(dataset.column_names) == {"record_id", "custom", "optional"}
+    assert dataset.schema.field("optional").type == pa.null()
     assert dataset.column("custom").to_pylist() == ["plugin-marker"] * case.context.shard.requested_records
 
 
@@ -323,6 +325,8 @@ def _prepare_plugin_runtime_case(
     payload = runtime_case.context.plan.model_dump(mode="json")
     _configure_identity_mount(payload, runtime_case.workspace)
     _configure_plugin_builder(payload)
+    payload["array_tasks"]["shardable_plugin_column_types"] = ["fake-slurm-column"]
+    payload["invocation"]["effective_run_config"]["normalize_plugin_outputs"] = True
     client = cast(dict[str, object], payload["client"])
     _configure_client_runtime(client, runtime_distributions)
     lock = _plugin_dependency_lock(client, runtime_distributions, wheel_path)

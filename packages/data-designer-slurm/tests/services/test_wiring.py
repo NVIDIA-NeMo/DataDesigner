@@ -760,6 +760,29 @@ def test_execute_rejects_invalid_builtin_builder_before_submission(
     assert not launcher.submissions
 
 
+def test_planning_defers_opted_in_plugin_to_shared_client_environment(
+    tmp_path: Path,
+    profile_catalog: SlurmProfileCatalog,
+    authored_run_single: DataDesignerSlurmConfig,
+    single_node_plan: ResolvedSlurmRunPlan,
+) -> None:
+    _register_images(tmp_path, authored_run_single, single_node_plan)
+    service = create_slurm_run_service(profile=_profile(tmp_path, profile_catalog), launcher=_Launcher())
+    payload = authored_run_single.model_dump(mode="json")
+    payload["array_tasks"] = {"count": 2, "shardable_plugin_column_types": ["example-plugin"]}
+    payload["builder"]["inline"]["data_designer"]["columns"] = [{"name": "example", "column_type": "example-plugin"}]
+    plan = service.plan(DataDesignerSlurmConfig.model_validate(payload), source_root=tmp_path)
+
+    assert len(plan.shards) == 2
+    assert plan.array_tasks.shardable_plugin_column_types == ["example-plugin"]
+
+    payload["array_tasks"]["count"] = 1
+    payload["builder"]["inline"]["data_designer"]["columns"].append({"name": "other", "column_type": "typo"})
+    with pytest.raises(SlurmServiceError) as error:
+        service.plan(DataDesignerSlurmConfig.model_validate(payload), source_root=tmp_path)
+    assert error.value.code is SlurmServiceErrorCode.INVALID_REQUEST
+
+
 def test_submit_validation_defers_overlay_plugin_components(
     authored_run_single: DataDesignerSlurmConfig,
 ) -> None:

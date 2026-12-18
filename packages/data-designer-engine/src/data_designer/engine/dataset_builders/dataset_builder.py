@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 import data_designer.lazy_heavy_imports as lazy
-from data_designer.config.column_types import ColumnConfigT, DataDesignerColumnType
+from data_designer.config.column_types import ColumnConfigT, DataDesignerColumnType, is_plugin_column_type
 from data_designer.config.config_builder import BuilderConfig
 from data_designer.config.data_designer_config import DataDesignerConfig
 from data_designer.config.processors import (
@@ -999,6 +999,7 @@ class DatasetBuilder:
         """
         strategies: dict[str, GenerationStrategy] = {}
         gen_map: dict[str, ColumnGenerator] = {}
+        plugin_columns: list[tuple[str, ...]] = []
         for gen in generators:
             if isinstance(gen.config, MultiColumnConfig):
                 for sub in gen.config.columns:
@@ -1007,6 +1008,11 @@ class DatasetBuilder:
             else:
                 strategies[gen.config.name] = gen.get_generation_strategy()
                 gen_map[gen.config.name] = gen
+                if (
+                    is_plugin_column_type(gen.config.column_type)
+                    and self._resource_provider.run_config.normalize_plugin_outputs
+                ):
+                    plugin_columns.append((gen.config.name, *gen.config.side_effect_columns))
 
         graph = ExecutionGraph.create(self._column_configs, strategies)
 
@@ -1021,6 +1027,7 @@ class DatasetBuilder:
         tracker = CompletionTracker.with_graph(graph, row_groups)
         buffer_manager = RowGroupBufferManager(
             self.artifact_storage,
+            plugin_columns=tuple(plugin_columns),
             initial_actual_num_records=initial_actual_num_records,
             initial_total_num_batches=initial_total_num_batches,
         )

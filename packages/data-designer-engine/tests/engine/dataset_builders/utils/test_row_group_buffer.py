@@ -140,6 +140,27 @@ def test_checkpoint_frees_memory() -> None:
     assert mgr.actual_num_records == 2
 
 
+def test_checkpoint_preserves_omitted_and_all_nan_plugin_outputs() -> None:
+    storage = _mock_artifact_storage()
+    mgr = RowGroupBufferManager(
+        storage, plugin_columns=(("score", "score"), ("dropped", "dropped", "missing", "optional"))
+    )
+    mgr.init_row_group(0, 2)
+    mgr.update_batch(0, "optional", [float("nan"), float("nan")])
+    mgr.update_batch(0, "score", [float("nan"), 0.5])
+    mgr.update_batch(0, "native", [float("nan"), float("nan")])
+
+    mgr.checkpoint_row_group(0)
+
+    frame = storage.write_batch_to_parquet_file.call_args.kwargs["dataframe"]
+    table = lazy.pa.Table.from_pandas(frame, preserve_index=False)
+    assert table.column_names == ["native", "score", "missing", "optional"]
+    assert table.column("missing").type == lazy.pa.null()
+    assert table.column("optional").type == lazy.pa.null()
+    assert table.column("score").to_pylist() == [None, 0.5]
+    assert table.column("native").type == lazy.pa.float64()
+
+
 def test_checkpoint_calls_on_complete() -> None:
     storage = _mock_artifact_storage()
     storage.write_batch_to_parquet_file.return_value = "/fake/path.parquet"

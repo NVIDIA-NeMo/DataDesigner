@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from pydantic import JsonValue, ValidationError
 
+import data_designer.config as dd
 from data_designer.config.default_model_settings import get_default_providers
 from data_designer.slurm._errors import format_validation_error
 from data_designer.slurm.benchmark.execution import SystemBenchmarkBackend
@@ -44,6 +45,7 @@ from data_designer.slurm.config import (
     load_builder_payload,
     resolve_profile,
 )
+from data_designer.slurm.config.run import BUILTIN_COLUMN_TYPES
 from data_designer.slurm.contracts import Identifier, ShardId, canonical_json
 from data_designer.slurm.images.errors import (
     ImageArtifactRemovalError,
@@ -1000,29 +1002,23 @@ def _validate_builder_for_submission(
     processors = data_designer.get("processors") if isinstance(data_designer, dict) else None
     seed_config = data_designer.get("seed_config") if isinstance(data_designer, dict) else None
     seed_source = seed_config.get("source") if isinstance(seed_config, dict) else None
-    builtin_columns = {
-        "custom",
-        "embedding",
-        "expression",
-        "image",
-        "llm-code",
-        "llm-judge",
-        "llm-structured",
-        "llm-text",
-        "sampler",
-        "seed-dataset",
-        "validation",
-    }
     builtin_processors = {"drop_columns", "schema_transform"}
 
-    def is_unrecognized_type(value: object, discriminator: str, known: set[str]) -> bool:
+    def is_unrecognized_type(value: object, discriminator: str, known: Collection[str]) -> bool:
         return (
             isinstance(value, dict) and isinstance(value.get(discriminator), str) and value[discriminator] not in known
         )
 
-    unknown_column = isinstance(columns, list) and any(
-        is_unrecognized_type(column, "column_type", builtin_columns) for column in columns
-    )
+    plugin_dependency = bool(authored.client.dependencies.requirements or authored.client.dependencies.lock_file)
+    local_types = {column.value for column in dd.DataDesignerColumnType}
+
+    def defer_column(column: object) -> bool:
+        if plugin_dependency:
+            return is_unrecognized_type(column, "column_type", BUILTIN_COLUMN_TYPES)
+        column_type = column.get("column_type") if isinstance(column, dict) else None
+        return column_type in authored.array_tasks.shardable_plugin_column_types and column_type not in local_types
+
+    defer_columns = isinstance(columns, list) and any(defer_column(column) for column in columns)
     unknown_processor = isinstance(processors, list) and any(
         is_unrecognized_type(processor, "processor_type", builtin_processors) for processor in processors
     )
@@ -1037,15 +1033,12 @@ def _validate_builder_for_submission(
         and isinstance(seed_source.get("path"), str)
         and seed_source["path"].lower().endswith(tuple(VALID_DATASET_FILE_EXTENSIONS))
     )
-    plugin_dependency = bool(authored.client.dependencies.requirements or authored.client.dependencies.lock_file)
-    if (plugin_dependency and (unknown_column or unknown_processor or unknown_seed_source)) or deferred_local_seed_path:
+    if defer_columns or (plugin_dependency and (unknown_processor or unknown_seed_source)) or deferred_local_seed_path:
         # Validate the complete built-in envelope while deferring plugin entries
         # and local seed path existence until the client reaches its allocation.
         data_designer = dict(data_designer)
-        if plugin_dependency and unknown_column:
-            data_designer["columns"] = [
-                column for column in columns if not is_unrecognized_type(column, "column_type", builtin_columns)
-            ]
+        if defer_columns:
+            data_designer["columns"] = [column for column in columns if not defer_column(column)]
         if plugin_dependency and unknown_processor:
             data_designer["processors"] = [
                 processor

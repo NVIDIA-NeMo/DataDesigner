@@ -34,11 +34,13 @@ class RowGroupBufferManager:
         artifact_storage: ArtifactStorage,
         initial_actual_num_records: int = 0,
         initial_total_num_batches: int = 0,
+        plugin_columns: tuple[tuple[str, ...], ...] = (),
     ) -> None:
         self._buffers: dict[int, list[dict]] = {}
         self._row_group_sizes: dict[int, int] = {}
         self._dropped: dict[int, set[int]] = {}
         self._artifact_storage = artifact_storage
+        self._plugin_columns = plugin_columns
         self._actual_num_records: int = initial_actual_num_records
         self._total_num_batches: int = initial_total_num_batches
 
@@ -125,6 +127,17 @@ class RowGroupBufferManager:
             # Runtime import: needed at call site; module-level would cause circular import
             from data_designer.engine.storage.artifact_storage import BatchStage
 
+            if self._plugin_columns:
+                # A plugin may omit an optional side effect on every row in a shard.
+                # Keep its declared position even when pandas never saw the key.
+                outputs = dict.fromkeys(
+                    name for group in self._plugin_columns for name in group if name != group[0] or name in df
+                )
+                other = [name for name in df if name not in outputs]
+                df = df.reindex(columns=[*other, *outputs])
+                for name in outputs:
+                    if df[name].dtype.kind == "f" and df[name].isna().all():
+                        df[name] = None
             self._artifact_storage.write_batch_to_parquet_file(
                 batch_number=row_group,
                 dataframe=df,

@@ -26,6 +26,7 @@ from data_designer.config import (
     ResumeMode,
     RunConfig,
 )
+from data_designer.config.column_types import is_plugin_column_type
 from data_designer.interface import DataDesigner
 from data_designer.slurm.client.environment import PreparedClientEnvironment
 from data_designer.slurm.client.errors import ClientWorkerError
@@ -217,6 +218,7 @@ class ClientWorker:
                 plan_path,
                 prepared=prepared,
                 endpoints=endpoints,
+                plugins=plugins,
                 retry_resume=retry_resume,
             )
             progress = _ProgressWriter(context, prepared, self._clock)
@@ -257,6 +259,7 @@ class ClientWorker:
                 plan_path,
                 prepared=prepared,
                 endpoints=endpoints,
+                plugins=plugins,
                 retry_resume=retry_resume,
             )
             progress = _ProgressWriter(context, prepared, self._clock, revision=2)
@@ -298,6 +301,7 @@ class ClientWorker:
         *,
         prepared: PreparedClientEnvironment,
         endpoints: Mapping[str, str],
+        plugins: tuple[ClientPluginEntryPoint, ...],
         retry_resume: ResumeMode | None = None,
     ) -> _ExecutionContext:
         try:
@@ -328,6 +332,14 @@ class ClientWorker:
             )
             if prepared.installed_distributions != expected_distributions:
                 raise ClientWorkerError(ClientErrorCode.DEPENDENCY_CONFLICT, "client environment differs from the lock")
+            discovered = {plugin.plugin_name for plugin in plugins if plugin.plugin_type == "column-generator"}
+            for column_type in plan.array_tasks.shardable_plugin_column_types:
+                if column_type not in discovered or not is_plugin_column_type(column_type):
+                    raise ClientWorkerError(
+                        ClientErrorCode.PLUGIN_LOAD_FAILED,
+                        f"No registered column-generator plugin for '{column_type}'. "
+                        "Check that plugins are enabled and install it in the client environment or via client.dependencies.",
+                    )
             builder_payload = self._load_builder(plan)
             builder = DataDesignerConfigBuilder.from_config(builder_payload)
             allocation_plan = resolve_allocation_plan(plan, self._environment)
@@ -563,16 +575,17 @@ class ClientWorker:
         execution_resume = context.requested_resume if context.retry_resume is None else context.retry_resume
         if execution_resume is not ResumeMode.NEVER:
             ensure_private_directory(context.dataset_path)
-        if execution_resume is ResumeMode.NEVER and (
-            context.dataset_path.exists() or context.dataset_path.is_symlink()
-        ):
+            if execution_resume is ResumeMode.ALWAYS or any(context.dataset_path.iterdir()):
+                return
+        if context.dataset_path.exists() or context.dataset_path.is_symlink():
             if (
                 context.dataset_path.is_symlink()
                 or not context.dataset_path.is_dir()
                 or any(context.dataset_path.iterdir())
             ):
                 raise ClientWorkerError(ClientErrorCode.OUTPUT_INVALID, "attempt dataset workspace is not empty")
-            # The state writer prepares an empty directory; DD must claim it exclusively.
+            # Fresh IF_POSSIBLE runs also claim the directory exclusively. A collision would
+            # put checkpoints in a suffixed directory that the retry cannot find.
             try:
                 context.dataset_path.rmdir()
             except OSError as error:
@@ -834,7 +847,7 @@ class ClientWorker:
         )
         replace_private_text(prepared.attempt_dir / "client-environment.json", manifest.serialize_json())
         try:
-            context = self._build_context(plan_path, prepared=prepared, endpoints=endpoints)
+            context = self._build_context(plan_path, prepared=prepared, endpoints=endpoints, plugins=plugins)
         except ClientWorkerError:
             return
         self._write_failure(context, prepared, error, progress=None)

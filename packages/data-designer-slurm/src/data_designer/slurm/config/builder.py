@@ -118,11 +118,18 @@ class DataDesignerSlurmConfigBuilder:
         *,
         count: int,
         max_concurrent: int | None = None,
+        shardable_plugin_column_types: Sequence[str] = (),
     ) -> DataDesignerSlurmConfigBuilder:
-        """Set deterministic horizontal sharding."""
+        """Set sharding and declare plugin types safe for independent execution and retries."""
+        if isinstance(shardable_plugin_column_types, str):
+            raise SlurmConfigBuilderError("shardable_plugin_column_types must be a sequence of column types")
         self._array_tasks = _validate_model(
             ArrayTasksConfig,
-            {"count": count, "max_concurrent": max_concurrent},
+            {
+                "count": count,
+                "max_concurrent": max_concurrent,
+                "shardable_plugin_column_types": list(shardable_plugin_column_types),
+            },
         )
         return self
 
