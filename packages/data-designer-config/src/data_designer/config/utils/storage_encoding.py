@@ -167,9 +167,12 @@ def _normalize_parquet_lists(array: pa.Array, dtype: pa.DataType) -> pa.Array:
     if array.type == dtype:
         return array
     if lazy.pa.types.is_struct(dtype):
-        # flatten() propagates the parent mask to children hidden by a null struct.
+        # Lists need the parent mask to compact hidden values. Applying it to
+        # unchanged siblings can introduce nulls into required fields.
+        flattened = array.flatten()
         children = [
-            _normalize_parquet_lists(child, field.type) for child, field in zip(array.flatten(), dtype, strict=True)
+            array.field(i) if flattened[i].type == field.type else _normalize_parquet_lists(flattened[i], field.type)
+            for i, field in enumerate(dtype)
         ]
         return lazy.pa.StructArray.from_arrays(children, type=dtype, mask=array.is_null())
 
