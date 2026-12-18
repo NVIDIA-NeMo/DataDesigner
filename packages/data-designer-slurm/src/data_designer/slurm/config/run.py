@@ -21,6 +21,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import MISSING
 
 from data_designer.config import RunConfig
 from data_designer.slurm.config.environment import (
@@ -329,6 +330,10 @@ class ArrayTasksConfig(AuthoredConfig):
 class SubmissionConfig(AuthoredConfig):
     account: Identifier | None = None
     partition: PartitionSelection | None = None
+    qos: Identifier | None | MISSING = Field(
+        default=MISSING,
+        description="Omit to inherit the profile QOS or set to null to use Slurm's default.",
+    )
     job_name: Identifier = "data-designer"
     time_limit: Annotated[str, StringConstraints(pattern=r"^(?:[0-9]+-)?[0-9]{2}:[0-9]{2}:[0-9]{2}$")] = "03:55:00"
     comment: Annotated[str, StringConstraints(max_length=256)] | None = None
@@ -337,6 +342,10 @@ class SubmissionConfig(AuthoredConfig):
         exclude_if=lambda value: value is None,
         description="Memory requested per allocated node, such as 16G; overrides profile mem_per_gpu.",
     )
+
+    def resolve_qos(self, profile_qos: Identifier | None) -> Identifier | None:
+        """Inherit the profile QOS only when the run omits the field."""
+        return profile_qos if self.qos is MISSING else self.qos
 
     @field_validator("time_limit")
     @classmethod
