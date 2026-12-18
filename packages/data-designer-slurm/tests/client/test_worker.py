@@ -357,8 +357,10 @@ def test_run_uses_batch_files_when_candidate_is_bounded(
         assert (client_worker_case.attempt_dir / "dataset/part-00000.parquet").is_file()
 
 
-def test_run_rejects_unreadable_fixed_size_list_export(client_worker_case: ClientWorkerCase, monkeypatch) -> None:
-    def export(self, path, *, format):
+def test_run_rejects_unreadable_fixed_size_list_export(
+    client_worker_case: ClientWorkerCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def export(self: FakeCreationResults, path: Path, *, format: str) -> Path:
         values = pa.array([None] * self.actual_num_records, type=pa.list_(pa.int64(), 2))
         pq.write_table(pa.table({"value": values}), path)
         return path

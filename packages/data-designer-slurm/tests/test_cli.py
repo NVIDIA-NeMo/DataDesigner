@@ -577,7 +577,7 @@ def test_retry_emits_deterministic_json_and_maps_task_ids(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("mode", ["always", "never"])
-def test_retry_auto_selects_tasks_and_confirms_submission(monkeypatch, mode: str) -> None:
+def test_retry_auto_selects_tasks_and_confirms_submission(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     service = _RunService()
     service.retry_mode = mode
     monkeypatch.setattr(cli_module, "create_slurm_run_service", lambda **_: service)
