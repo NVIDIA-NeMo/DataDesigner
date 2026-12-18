@@ -17,6 +17,8 @@ from data_designer.config.errors import InvalidConfigError
 JSON_STORAGE_KEY = "x-data-designer-storage"
 JSON_STORAGE_METADATA_KEY = b"data_designer.json_storage"
 JSON_STORAGE_RUN_KEY = "json_storage"
+# In-memory hints for native integer siblings of decoded JSON leaves.
+JSON_SEED_FIELD_TYPES_ATTR = "data_designer.json_seed_field_types"
 
 _SCHEMA_MAPS = {"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
 _SCHEMA_ARRAYS = {"anyOf", "oneOf", "allOf", "prefixItems"}

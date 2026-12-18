@@ -13,6 +13,7 @@ from data_designer.engine.column_generators.utils.errors import SeedDatasetError
 from data_designer.engine.context import current_row_group_start_offset, format_row_group_tag
 from data_designer.engine.dataset_builders.multi_column_configs import SeedDatasetMultiColumnConfig
 from data_designer.engine.processing.utils import concat_datasets
+from data_designer.engine.resources.seed_reader import seed_batch_to_dataframe
 from data_designer.logging import LOG_INDENT
 
 if TYPE_CHECKING:
@@ -135,8 +136,12 @@ class SeedDatasetColumnGenerator(FromScratchColumnGenerator[SeedDatasetMultiColu
 
         while len(df_sample) < num_records:
             try:
-                df_batch = self._batch_reader.read_next_batch().to_pandas()
-                df_sample = lazy.pd.concat([df_sample, df_batch], ignore_index=True)
+                df_batch = seed_batch_to_dataframe(self._batch_reader.read_next_batch())
+                df_sample = (
+                    df_batch.reset_index(drop=True)
+                    if df_sample.empty
+                    else lazy.pd.concat([df_sample, df_batch], ignore_index=True)
+                )
             except StopIteration:
                 self._reset_batch_reader(num_records)
 

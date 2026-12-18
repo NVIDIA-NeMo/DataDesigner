@@ -307,10 +307,7 @@ class ArtifactStorage(BaseModel):
         active = plan.restrict_to_columns(list(dataframe.columns))
         temporary_path = file_path.with_name(f".{file_path.name}.{uuid.uuid4().hex}.tmp")
         try:
-            if active.columns:
-                lazy.pq.write_table(encode_storage_table(dataframe, active), temporary_path)
-            else:
-                dataframe.to_parquet(temporary_path, index=False)
+            lazy.pq.write_table(encode_storage_table(dataframe, active), temporary_path)
             os.replace(temporary_path, file_path)
         except InvalidFileFormatError as exc:
             raise ArtifactStorageError(f"Cannot write artifact {file_path.name}: {exc}") from exc
