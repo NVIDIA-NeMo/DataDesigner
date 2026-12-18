@@ -18,6 +18,7 @@ from pathlib import Path
 import yaml
 from pydantic import PositiveInt, ValidationError
 
+from data_designer.slurm._errors import format_validation_error
 from data_designer.slurm.config import (
     DEFAULT_PROFILE_FILE_NAME,
     PROFILE_FILE_ENVIRONMENT,
@@ -121,17 +122,17 @@ class SlurmProfileService:
                 environ=self._environ,
                 home_directory=self._home_directory,
             )
-            payload = _starter_catalog_payload(
+            profile = _build_starter_profile(
                 workspace_root=Path(workspace_root).expanduser().resolve(),
                 image_build_partition=image_build_partition,
-                cluster=cluster,
                 account=account,
                 partition=partition,
                 qos=qos,
                 image_build_qos=image_build_qos,
                 host_patterns=host_patterns,
             )
-            SlurmProfileCatalog.model_validate(payload, strict=True)
+            catalog = SlurmProfileCatalog(schema_version=1, default_cluster=cluster, clusters={cluster: profile})
+            payload = catalog.model_dump(mode="json", exclude_none=True, exclude_unset=True)
             _create_profile_file(path, _serialize_catalog(payload, suffix=path.suffix))
         except FileExistsError:
             raise SlurmServiceError(
@@ -145,7 +146,10 @@ class SlurmProfileService:
                 operation,
                 "profile destination parent does not exist",
             ) from None
-        except (SlurmConfigLoadError, ValidationError, ValueError, TypeError):
+        except ValidationError as error:
+            message = format_validation_error(error, subject="profile", models=(SlurmProfile, SlurmProfileCatalog))
+            raise SlurmServiceError(SlurmServiceErrorCode.INVALID_REQUEST, operation, message[:512]) from None
+        except (SlurmConfigLoadError, ValueError, TypeError):
             raise SlurmServiceError(
                 SlurmServiceErrorCode.INVALID_REQUEST,
                 operation,
@@ -254,20 +258,16 @@ def create_slurm_profile_service(
     )
 
 
-def _starter_catalog_payload(
+def _build_starter_profile(
     *,
     workspace_root: Path,
     image_build_partition: str,
-    cluster: str,
     account: str | None,
     partition: str | None,
     qos: str | None,
     image_build_qos: str | None,
     host_patterns: tuple[str, ...],
-) -> dict[str, object]:
-    scheduler = {
-        key: value for key, value in (("account", account), ("partition", partition), ("qos", qos)) if value is not None
-    }
+) -> SlurmProfile:
     profile: dict[str, object] = {
         "schema_version": 1,
         "host_patterns": list(host_patterns),
@@ -275,20 +275,16 @@ def _starter_catalog_payload(
         "workspace_root": workspace_root.as_posix(),
         "image_build": {
             "partition": image_build_partition,
-            **({"qos": image_build_qos} if image_build_qos is not None else {}),
+            "qos": image_build_qos,
             "cpus_per_task": _IMAGE_BUILD_CPUS,
             "memory": _IMAGE_BUILD_MEMORY,
             "time_limit": _IMAGE_BUILD_TIME_LIMIT,
         },
         "gpu_request_mode": "gres",
     }
-    if scheduler:
-        profile["scheduler"] = scheduler
-    return {
-        "schema_version": 1,
-        "default_cluster": cluster,
-        "clusters": {cluster: profile},
-    }
+    if account is not None or partition is not None or qos is not None:
+        profile["scheduler"] = {"account": account, "partition": partition, "qos": qos}
+    return SlurmProfile.model_validate(profile)
 
 
 def _serialize_catalog(payload: dict[str, object], *, suffix: str) -> bytes:

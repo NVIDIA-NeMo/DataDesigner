@@ -78,13 +78,16 @@ def test_builder_requires_complete_authored_intent() -> None:
 
 
 @pytest.mark.parametrize("suffix", [".json", ".yaml", ".yml"])
-def test_builder_write_config_round_trips_supported_formats(tmp_path: Path, suffix: str) -> None:
-    builder = _config_builder()
+@pytest.mark.parametrize("qos", [None, "on"], ids=["unset", "yaml-boolean-name"])
+def test_builder_write_config_round_trips_supported_formats(tmp_path: Path, suffix: str, qos: str | None) -> None:
+    builder = _config_builder().with_submission(qos=qos)
     path = tmp_path / f"run{suffix}"
 
     builder.write_config(path)
 
-    assert load_run_config(path) == builder.build()
+    config = load_run_config(path)
+    assert config == builder.build()
+    assert config.submission.qos == qos
 
 
 def test_benchmark_loader_round_trips_strict_config(

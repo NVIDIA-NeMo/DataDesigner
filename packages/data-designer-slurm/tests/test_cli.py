@@ -903,7 +903,19 @@ def test_image_add_rejects_versioned_vllm_as_client() -> None:
     assert json.loads(result.stderr)["error"]["message"] == "versioned vLLM images require --kind serving"
 
 
-def test_profile_init_creates_starter_and_emits_validation_command(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("options", "scheduler_qos", "image_build_qos"),
+    [
+        ([], None, None),
+        (["--qos", "gpu-normal"], "gpu-normal", None),
+        (["--image-build-qos", "cpu-normal"], None, "cpu-normal"),
+        (["--qos", "gpu-normal", "--image-build-qos", "cpu-normal"], "gpu-normal", "cpu-normal"),
+    ],
+    ids=["defaults", "generation", "cpu", "both"],
+)
+def test_profile_init_creates_starter_and_emits_validation_command(
+    tmp_path: Path, options: list[str], scheduler_qos: str | None, image_build_qos: str | None
+) -> None:
     profile_file = tmp_path / "config" / "profile.yml"
     workspace = tmp_path / "workspace"
 
@@ -916,10 +928,7 @@ def test_profile_init_creates_starter_and_emits_validation_command(tmp_path: Pat
             str(workspace),
             "--image-build-partition",
             "cpu",
-            "--qos",
-            "gpu-normal",
-            "--image-build-qos",
-            "cpu-normal",
+            *options,
             "--profile-file",
             str(profile_file),
             "--host-pattern",
@@ -936,8 +945,36 @@ def test_profile_init_creates_starter_and_emits_validation_command(tmp_path: Pat
     assert profile_file.parent.is_dir()
     assert not workspace.exists()
     profile = load_profile_catalog(profile_file).clusters["default"]
-    assert profile.scheduler.qos == "gpu-normal"
-    assert profile.image_build.qos == "cpu-normal"
+    assert profile.scheduler.qos == scheduler_qos
+    assert profile.image_build.qos == image_build_qos
+
+
+@pytest.mark.parametrize(("option", "field"), [("--qos", "scheduler.qos"), ("--image-build-qos", "image_build.qos")])
+def test_profile_init_identifies_invalid_qos_without_echoing_input(tmp_path: Path, option: str, field: str) -> None:
+    profile_file = tmp_path / "profile.yml"
+    invalid_qos = "sensitive value"
+    result = CliRunner().invoke(
+        cli_module.create_cli(),
+        [
+            "profile",
+            "init",
+            "--workspace-root",
+            str(tmp_path),
+            "--image-build-partition",
+            "cpu",
+            "--profile-file",
+            str(profile_file),
+            option,
+            invalid_qos,
+        ],
+    )
+
+    assert result.exit_code == 2
+    error = json.loads(result.stderr)["error"]
+    assert error["code"] == "invalid_request"
+    assert field in error["message"]
+    assert invalid_qos not in result.output
+    assert not profile_file.exists()
 
 
 def test_profile_validate_emits_selected_effective_paths(tmp_path: Path) -> None:
