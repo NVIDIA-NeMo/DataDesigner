@@ -205,7 +205,9 @@ For opted-in arrays, Data Designer writes plugin columns after the other columns
 
 Collection rejects promotion to types containing fixed-size lists because Arrow may fail to read the resulting Parquet files. Concrete types must still agree, including nested types and numeric types such as `int64` and `double`.
 
-Multi-task runs still exclude global processors and profilers, image and custom columns, local-callable validators, shuffled seeds, and authored seed-selection strategies. For seeded arrays, materialize the inputs once, use ordered sampling, and bind the file through `invocation.input_bindings.seed_path`.
+Multi-task runs still exclude global processors and profilers, image and custom columns, local-callable validators, shuffled seeds, and authored seed-selection strategies.
+
+For seeded arrays, materialize exactly the rows you intend to process, use ordered sampling, and bind the file through `invocation.input_bindings.seed_path`. Keep the file unchanged throughout the run, including retries and requeues. Even with `--resume never`, the retried shard's output is merged with completed shards that used the original file.
 
 ### Independent replicas
 
