@@ -28,7 +28,7 @@ data-designer slurm profile init \
 
 Both quality of service (QOS) flags are optional. Omit them to let Slurm apply its defaults. Each flag accepts one name of up to 128 characters. Start with an ASCII letter or digit and use only ASCII letters, digits, periods, underscores, and hyphens.
 
-- `--qos` sets `scheduler.qos` for generation and retries. You can override it for [one run](/slurm/run-configuration) with `submission.qos`.
+- `--qos` sets `scheduler.qos` for generation and retries. For [one run](/slurm/run-configuration), set `submission.qos` to a different name or to `null` to use Slurm's default.
 - `--image-build-qos` sets `image_build.qos` for the CPU jobs that `slurm image add` and `slurm merge` submit. These jobs omit `#SBATCH --qos` when `image_build.qos` is unset, even if generation uses a QOS.
 
 Retries reuse the run's resolved QOS, and `merge` reads `image_build.qos` from the profile saved with the run. Editing the catalog later affects new runs.

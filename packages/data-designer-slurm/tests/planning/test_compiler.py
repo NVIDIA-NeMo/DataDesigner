@@ -162,8 +162,8 @@ def test_auto_gpu_resolution_is_explicit_and_scheduler_free(
 
 @pytest.mark.parametrize(
     ("submission", "expected_qos"),
-    [({}, "gpu-normal"), ({"qos": None}, "gpu-normal"), ({"qos": "short"}, "short")],
-    ids=["inherit", "null-inherits", "override"],
+    [({}, "gpu-normal"), ({"qos": None}, None), ({"qos": "short"}, "short")],
+    ids=["inherit", "null-clears", "override"],
 )
 def test_compiler_resolves_and_validates_submission_qos(
     authored_run_single: DataDesignerSlurmConfig,
@@ -171,7 +171,7 @@ def test_compiler_resolves_and_validates_submission_qos(
     single_node_plan: ResolvedSlurmRunPlan,
     profile_catalog: SlurmProfileCatalog,
     submission: dict[str, str | None],
-    expected_qos: str,
+    expected_qos: str | None,
 ) -> None:
     catalog = profile_catalog.model_dump(mode="json")
     catalog["clusters"]["primary"]["scheduler"]["qos"] = "gpu-normal"
@@ -185,8 +185,11 @@ def test_compiler_resolves_and_validates_submission_qos(
     )
 
     assert plan.submission.qos == expected_qos
-    assert ResolvedSlurmRunPlan.model_validate_json(plan.serialize_json()) == plan
-    altered = plan.model_copy(update={"submission": plan.submission.model_copy(update={"qos": "other"})})
+    saved_authored = DataDesignerSlurmConfig.model_validate_json(authored.serialize_json())
+    saved_plan = ResolvedSlurmRunPlan.model_validate_json(plan.serialize_json())
+    assert validate_resolved_plan(saved_authored, dependency_lock_single, saved_plan) == plan
+    wrong_qos = "gpu-normal" if expected_qos is None else None
+    altered = plan.model_copy(update={"submission": plan.submission.model_copy(update={"qos": wrong_qos})})
     with pytest.raises(SlurmPlanContractError, match="resolved qos"):
         validate_resolved_plan(authored, dependency_lock_single, altered)
 
