@@ -30,6 +30,7 @@ from data_designer.slurm.state import (
 )
 from data_designer.slurm.state.collection_storage import CollectionStorage
 from data_designer.slurm.state.destinations import CollectionDestinationResolver
+from data_designer.slurm.state.filesystem import has_resume_data
 from data_designer.slurm.state.outputs import RetryPlan
 from data_designer.slurm.state.storage import StateStorage
 
@@ -238,12 +239,12 @@ class RunRetryCollectionBackend:
         operation: SlurmServiceOperation,
     ) -> Literal["never", "always"]:
         workspaces = {shard.shard_id: Path(shard.resume_workspace.path) for shard in plan.shards}
-        availability = {_has_resume_data(workspaces[shard.shard_id]) for shard in retry_plan.planned_shards}
+        availability = {has_resume_data(workspaces[shard.shard_id]) for shard in retry_plan.planned_shards}
         if len(availability) != 1:
             raise SlurmServiceError(
                 SlurmServiceErrorCode.INVALID_REQUEST,
                 operation,
-                "retry selection mixes resumable and fresh shards; choose --resume never or --resume always",
+                "retry selection mixes resumable and fresh shards; retry each group separately with --task-id",
             )
         return "always" if availability.pop() else "never"
 
@@ -329,12 +330,6 @@ def _has_cause(error: BaseException, expected_type: type[BaseException]) -> bool
             return True
         cause = cause.__cause__
     return False
-
-
-def _has_resume_data(path: Path) -> bool:
-    # The engine writes builder_config.json before the first durable checkpoint.
-    metadata = path / "metadata.json"
-    return not path.is_symlink() and not metadata.is_symlink() and metadata.is_file()
 
 
 __all__ = ["RunRetryCollectionBackend"]

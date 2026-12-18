@@ -13,9 +13,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from conftest import ClientWorkerCase, FakeDataDesigner
+from conftest import ClientWorkerCase, FakeCreationResults, FakeDataDesigner
 
 import data_designer.slurm.client.execution as execution_module
 import data_designer.slurm.client.worker as worker_module
@@ -332,6 +333,22 @@ def test_run_uses_batch_files_when_candidate_is_bounded(
         assert (client_worker_case.attempt_dir / "dataset/part-00000.parquet").is_file()
 
 
+def test_run_rejects_unreadable_fixed_size_list_export(client_worker_case: ClientWorkerCase, monkeypatch) -> None:
+    def export(self, path, *, format):
+        values = pa.array([None] * self.actual_num_records, type=pa.list_(pa.int64(), 2))
+        pq.write_table(pa.table({"value": values}), path)
+        return path
+
+    monkeypatch.setattr(FakeCreationResults, "export", export)
+    worker = ClientWorker(data_designer_factory=partial(FakeDataDesigner, batch_count=2, mixed_batch_schemas=True))
+    case = client_worker_case
+    worker.preflight(case.plan_path, prepared=case.prepared, endpoints=case.endpoints, plugins=())
+    with pytest.raises(ClientWorkerError) as error:
+        worker.run(case.plan_path, prepared=case.prepared, endpoints=case.endpoints, plugins=())
+    assert error.value.code is ClientErrorCode.OUTPUT_INVALID
+    assert not (case.attempt_dir / "output-manifest.json").exists()
+
+
 def test_run_exports_batches_with_different_schemas(client_worker_case: ClientWorkerCase) -> None:
     worker = ClientWorker(data_designer_factory=partial(FakeDataDesigner, batch_count=2, mixed_batch_schemas=True))
     worker.preflight(
@@ -410,11 +427,18 @@ def test_run_rejects_overcount_as_invalid_output(client_worker_case: ClientWorke
     assert persisted.error_code == ClientErrorCode.OUTPUT_INVALID.value
 
 
-def test_preflight_rejects_required_resume_without_workspace(client_worker_case: ClientWorkerCase) -> None:
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_preflight_rejects_required_resume_without_checkpoint(
+    client_worker_case: ClientWorkerCase, interrupted: bool
+) -> None:
     payload = client_worker_case.plan.model_dump(mode="json")
-    payload["invocation"]["authored"]["resume"] = "always"
+    payload["invocation"]["authored"]["resume"] = "if_possible" if interrupted else "always"
     plan = ResolvedSlurmRunPlan.model_validate_json(json.dumps(payload))
     client_worker_case.plan_path.write_text(plan.serialize_json())
+    if interrupted:
+        workspace = Path(plan.shards[0].resume_workspace.path)
+        workspace.mkdir()
+        (workspace / "builder_config.json").touch()
 
     with pytest.raises(ClientWorkerError) as error:
         ClientWorker(data_designer_factory=FakeDataDesigner).preflight(
@@ -422,6 +446,7 @@ def test_preflight_rejects_required_resume_without_workspace(client_worker_case:
             prepared=client_worker_case.prepared,
             endpoints=client_worker_case.endpoints,
             plugins=(),
+            retry_resume=ResumeMode.ALWAYS if interrupted else None,
         )
 
     assert error.value.code is ClientErrorCode.CONFIG_INVALID
@@ -434,7 +459,7 @@ def test_run_relocates_completed_resume_downgrade(client_worker_case: ClientWork
     client_worker_case.plan_path.write_text(plan.serialize_json())
     resume_path = Path(plan.shards[0].resume_workspace.path)
     resume_path.mkdir()
-    (resume_path / "partial").touch()
+    (resume_path / "metadata.json").touch()
     worker = ClientWorker(data_designer_factory=FakeDataDesigner)
     worker.preflight(
         client_worker_case.plan_path,
@@ -492,7 +517,7 @@ def test_retry_resume_mode_controls_if_possible_generation(
     if retry_resume is ResumeMode.ALWAYS:
         resume_path = Path(plan.shards[0].resume_workspace.path)
         resume_path.mkdir()
-        (resume_path / "partial").touch()
+        (resume_path / "metadata.json").touch()
     worker = ClientWorker(
         data_designer_factory=partial(FakeDataDesigner, effective_resume=retry_resume),
     )
@@ -529,7 +554,7 @@ def test_retry_rejects_effective_resume_mode_drift(client_worker_case: ClientWor
     client_worker_case.plan_path.write_text(plan.serialize_json())
     resume_path = Path(plan.shards[0].resume_workspace.path)
     resume_path.mkdir()
-    (resume_path / "partial").touch()
+    (resume_path / "metadata.json").touch()
     worker = ClientWorker(data_designer_factory=FakeDataDesigner)
     worker.preflight(
         client_worker_case.plan_path,

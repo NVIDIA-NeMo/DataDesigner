@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.errors import InvalidFileFormatError
 from data_designer.config.utils.storage_encoding import read_storage_plan
@@ -80,6 +82,15 @@ def _contains_fixed_size_list(dtype: object) -> bool:
     )
 
 
+def verify_fixed_size_list_export(path: Path) -> None:
+    """Check for unreadable null lists introduced when unifying batches within a shard."""
+    with lazy.pq.ParquetFile(path) as parquet:
+        columns = [field.name for field in parquet.schema_arrow if _contains_fixed_size_list(field.type)]
+        if columns:
+            for _ in parquet.iter_batches(columns=columns):
+                pass
+
+
 def _same_field_attributes(left: object, right: object) -> bool:
     return left.name == right.name and left.nullable == right.nullable and left.metadata == right.metadata
 
@@ -113,4 +124,4 @@ def _types_match(left: object, right: object) -> bool:
     return left.equals(right)
 
 
-__all__ = ["merge_candidate_schemas", "require_compatible_candidate_schemas"]
+__all__ = ["merge_candidate_schemas", "require_compatible_candidate_schemas", "verify_fixed_size_list_export"]

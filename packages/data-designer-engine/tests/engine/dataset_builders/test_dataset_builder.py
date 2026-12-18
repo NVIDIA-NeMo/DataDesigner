@@ -1625,7 +1625,9 @@ def test_plugin_output_normalization_respects_processor_drops(stub_resource_prov
 
     output = builder.build(num_records=2)
 
-    assert lazy.pq.read_table(output).column_names == ["id", "missing"]
+    table = lazy.pq.read_table(output)
+    assert table.column_names == ["id", "missing"]
+    assert table.schema.field("missing").type == lazy.pa.null()
 
 
 @pytest.mark.parametrize("resume", [ResumeMode.ALWAYS, ResumeMode.IF_POSSIBLE])

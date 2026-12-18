@@ -421,6 +421,12 @@ def _repair_interrupted_publication(
     return repaired
 
 
+def has_resume_data(path: Path) -> bool:
+    # The engine writes builder_config.json before the first durable checkpoint.
+    metadata = path / "metadata.json"
+    return not path.is_symlink() and not metadata.is_symlink() and metadata.is_file()
+
+
 def _is_restrictive_regular(status: os.stat_result) -> bool:
     return stat.S_ISREG(status.st_mode) and status.st_nlink == 1 and not status.st_mode & 0o077
 

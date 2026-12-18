@@ -60,6 +60,8 @@ from data_designer.slurm.state import (
     CandidateOutputManifest,
     compute_candidate_schema_digest,
 )
+from data_designer.slurm.state.collection_schema import verify_fixed_size_list_export
+from data_designer.slurm.state.filesystem import has_resume_data
 
 Clock = Callable[[], datetime]
 DataDesignerFactory = Callable[..., DataDesigner]
@@ -563,7 +565,7 @@ class ClientWorker:
         resume_path = Path(shard.resume_workspace.path)
         if resume_path.is_symlink():
             raise ClientWorkerError(ClientErrorCode.CONFIG_INVALID, "resume workspace is invalid")
-        if resume is ResumeMode.ALWAYS and (not resume_path.is_dir() or not any(resume_path.iterdir())):
+        if resume is ResumeMode.ALWAYS and not has_resume_data(resume_path):
             raise ClientWorkerError(ClientErrorCode.CONFIG_INVALID, "required resume workspace is unavailable")
         if resume is ResumeMode.NEVER:
             return prepared.attempt_dir / "dataset"
@@ -718,7 +720,9 @@ class ClientWorker:
                 return batches
         # The export keeps the candidate bounded when there are many batches and
         # unifies schemas when batch column types differ.
-        return (results.export(creation.dataset_path / "part-00000.parquet", format="parquet"),)
+        exported = results.export(creation.dataset_path / "part-00000.parquet", format="parquet")
+        verify_fixed_size_list_export(exported)
+        return (exported,)
 
     def _build_candidate_manifest(
         self,

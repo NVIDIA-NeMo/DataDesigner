@@ -197,7 +197,7 @@ The opt-in covers every use of that column type in this run. Only opt in if each
 
 Set `invocation.resume: if_possible` to reuse completed checkpoints on retry. An unfinished row group can run again. If a plugin starts an external session, the plugin or service must handle repeated requests and clean up abandoned sessions.
 
-For opted-in arrays, Data Designer writes plugin columns in the order declared in the builder. It writes all-NaN plugin outputs and omitted side-effect columns declared by the plugin as Arrow `null`. During collection, a top-level `null` field can adopt the nullable type from another shard. A list with a `null` element type can also adopt a matching list's nullable element type. Empty lists stay empty and nulls stay null.
+For opted-in arrays, Data Designer writes plugin columns after the other columns, in the order declared in the builder. It writes all-NaN plugin outputs and omitted side-effect columns declared by the plugin as Arrow `null`. During collection, a top-level `null` field can adopt the nullable type from another shard. A list with a `null` element type can also adopt a matching list's nullable element type. Empty lists stay empty and nulls stay null.
 
 Collection rejects promotion to types containing fixed-size lists because Arrow may fail to read the resulting Parquet files. Concrete types must still agree, including nested types and numeric types such as `int64` and `double`.
 

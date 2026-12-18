@@ -760,6 +760,7 @@ def test_execute_rejects_invalid_builtin_builder_before_submission(
     assert not launcher.submissions
 
 
+@pytest.mark.parametrize("overlay", [False, True])
 @pytest.mark.parametrize("declared", [[], ["example-plugin", "unused"]])
 def test_plan_reports_plugin_opt_in_errors(
     tmp_path: Path,
@@ -767,12 +768,14 @@ def test_plan_reports_plugin_opt_in_errors(
     authored_run_single: DataDesignerSlurmConfig,
     single_node_plan: ResolvedSlurmRunPlan,
     declared: list[str],
+    overlay: bool,
 ) -> None:
     _register_images(tmp_path, authored_run_single, single_node_plan)
     service = create_slurm_run_service(profile=_profile(tmp_path, profile_catalog), launcher=_Launcher())
     payload = authored_run_single.model_dump(mode="json")
     payload["array_tasks"] = {"count": 2, "shardable_plugin_column_types": declared}
-    payload["client"]["dependencies"]["requirements"] = ["example-plugin==1.0.0"]
+    if overlay:
+        payload["client"]["dependencies"]["requirements"] = ["example-plugin==1.0.0"]
     payload["builder"]["inline"]["data_designer"]["columns"] = [{"name": "example", "column_type": "example-plugin"}]
     with pytest.raises(SlurmServiceError, match="array_tasks.shardable_plugin_column_types"):
         service.plan(DataDesignerSlurmConfig.model_validate(payload), source_root=tmp_path)
