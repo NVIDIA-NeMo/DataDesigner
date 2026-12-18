@@ -185,7 +185,9 @@ data-designer slurm status <run-id>
 data-designer slurm retry <run-id> --task-id 2 --dry-run
 ```
 
-Single-task runs can use plugin columns directly and ignore `shardable_plugin_column_types`. For multiple tasks, list each plugin column type used by the builder. Planning rejects missing or unused entries.
+Single-task runs ignore `shardable_plugin_column_types`. Install the plugin in both the environment that submits the run and the client environment that generates the data. Alternatively, declare the plugin in `client.dependencies` so the worker installs and validates it. Installing the plugin only in the shared client environment can cause single-task submission to fail.
+
+For multiple tasks, list each plugin column type used by the builder. Planning rejects missing or unused entries.
 
 For example, this builder uses only the conversation simulator.
 

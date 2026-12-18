@@ -10,6 +10,7 @@ source "${DD_RUNTIME_DIR}/step_runner.sh"
 source "${DD_RUNTIME_DIR}/cleanup.sh"
 
 DD_RUNTIME_PREPARED=0
+DD_RUNTIME_INTERRUPTED=0
 DD_RUNTIME_FINALIZED=0
 DD_RUNTIME_PHASE=initialization
 DD_RUNTIME_RETRY_ARGUMENTS=()
@@ -37,7 +38,7 @@ dd_slurm_run_allocation() {
         )
     fi
     trap dd_runtime_exit EXIT
-    trap 'exit 130' INT TERM
+    trap 'DD_RUNTIME_INTERRUPTED=1; exit 130' INT TERM
     DD_RUNTIME_PHASE=read_control_plan
     dd_read_control_plan "${DD_PLAN_PATH}"
     DD_RUNTIME_PHASE=read_plan_secrets
@@ -301,7 +302,9 @@ dd_runtime_exit() {
         printf 'allocation runtime failed: phase=%s status=%d\n' "${DD_RUNTIME_PHASE}" "${status}" >&2
     fi
     dd_cleanup_steps
-    if ((DD_RUNTIME_PREPARED == 1 && DD_RUNTIME_FINALIZED == 0)); then
+    # Slurm can requeue a signalled retry. Let scheduler reconciliation distinguish it from cancellation.
+    local interrupted_retry=$((DD_RUNTIME_INTERRUPTED && ${#DD_RUNTIME_RETRY_ARGUMENTS[@]}))
+    if ((DD_RUNTIME_PREPARED && !DD_RUNTIME_FINALIZED && !interrupted_retry)); then
         dd_run_bound_control_phase fail >/dev/null
     fi
     dd_cleanup_allocation_scratch >/dev/null 2>&1 || true

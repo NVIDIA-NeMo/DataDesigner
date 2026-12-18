@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 from pydantic import JsonValue
@@ -1654,6 +1655,76 @@ def test_fresh_retry_archives_invalid_checkpoint_entry(
         assert not path.exists()
         archived = workspace.parent / "dataset.before-attempt-0002/metadata.json"
         assert archived.is_symlink() if symlink else archived.is_dir()
+
+
+@pytest.mark.parametrize("mode", ["never", "always", "if_possible"])
+def test_requeue_preserves_uncommitted_outputs_and_honors_resume_mode(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["never", "always", "if_possible"],
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    if mode == "always":
+        (workspace / "metadata.json").touch()
+    service.retry("run-wired", resume=mode)
+    attempt = writer.load_attempts("shard-00000")[-1]
+    writer.update_attempt(attempt.model_copy(update={"state": AttemptLifecycleState.RUNNING}))
+    directory = workspace.parent / "attempts" / attempt.attempt_id
+    with writer.acquire_dataset_workspace(attempt.shard_id, attempt.attempt_id, mode) as path:
+        path.mkdir(exist_ok=True)
+        (path / "metadata.json").write_text("checkpoint")
+        (directory / "client-result.json").write_text("failed")
+        (directory / "output-manifest.json").write_text("uncommitted")
+        if mode == "if_possible":
+            path.rename(directory / "dataset")
+
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    with writer.acquire_dataset_workspace(attempt.shard_id, attempt.attempt_id, mode) as path:
+        archived = directory / "before-restart-1"
+        assert (archived / "client-result.json").read_text() == "failed"
+        assert (archived / "output-manifest.json").read_text() == "uncommitted"
+        assert not (directory / "client-result.json").exists()
+        assert not (directory / "output-manifest.json").exists()
+        if mode == "never":
+            assert not any(path.iterdir())
+            assert (archived / "dataset/metadata.json").read_text() == "checkpoint"
+            assert (workspace / "builder_config.json").exists()
+        else:
+            assert path == workspace
+            assert (path / "metadata.json").read_text() == "checkpoint"
+            assert not (directory / "dataset").exists()
+
+
+@pytest.mark.parametrize("collision", ["dataset", "archive"])
+def test_requeue_never_overwrites_an_existing_destination(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    collision: str,
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    service.retry("run-wired")
+    attempt = writer.load_attempts("shard-00000")[-1]
+    writer.update_attempt(attempt.model_copy(update={"state": AttemptLifecycleState.RUNNING}))
+    directory = workspace.parent / "attempts" / attempt.attempt_id
+    with writer.acquire_dataset_workspace(attempt.shard_id, attempt.attempt_id, "if_possible") as path:
+        path.mkdir()
+        (path / "metadata.json").write_text("checkpoint")
+        (directory / "client-result.json").write_text("interrupted")
+    if collision == "dataset":
+        existing = directory / "dataset"
+        existing.mkdir()
+    else:
+        existing = directory / "before-restart-1/client-result.json"
+        existing.parent.mkdir()
+        existing.write_text("previous")
+
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    with pytest.raises(StateConflictError, match="datasets exist|archive already exists"):
+        with writer.acquire_dataset_workspace(attempt.shard_id, attempt.attempt_id, "if_possible"):
+            pytest.fail("unexpected workspace")
+    assert (workspace / "metadata.json").read_text() == "checkpoint"
+    assert (directory / "client-result.json").read_text() == "interrupted"
+    assert existing.is_dir() if collision == "dataset" else existing.read_text() == "previous"
 
 
 @pytest.mark.parametrize("prior_dataset", [True, False])

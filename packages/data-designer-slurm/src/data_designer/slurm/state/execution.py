@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 from datetime import datetime
 from enum import Enum
 
@@ -86,6 +88,13 @@ class AttemptManifest(StateRecord):
     updated_at: datetime
 
     _timestamps_are_utc = field_validator("created_at", "updated_at")(validate_utc_timestamp)
+
+    def active_restart_count(self) -> str | None:
+        """Identify a requeued execution before its output has been committed."""
+        if self.state is not AttemptLifecycleState.RUNNING or self.candidate_output is not None:
+            return None
+        count = os.environ.get("SLURM_RESTART_COUNT", "")
+        return count if re.fullmatch(r"[1-9][0-9]*", count) else None
 
     @model_validator(mode="after")
     def validate_lifecycle(self) -> AttemptManifest:

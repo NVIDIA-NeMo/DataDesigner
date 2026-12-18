@@ -293,9 +293,17 @@ class WinnerFinalizer:
             attempt = self._reader.get_attempt(attempts, attempt_id)
             self.require_no_winner(run, plan, shard, attempts)
             self._validate_workspace_mode(plan, attempt, resume_mode)
+            if attempt.attempt_ordinal > 1:
+                restart = attempt.active_restart_count()
+                if resume_mode == "if_possible":
+                    self._storage.archive_uncheckpointed_dataset(
+                        shard_id, attempt_id, restore_placed=restart is not None
+                    )
+                if restart is not None:
+                    self._storage.archive_uncommitted_outputs(
+                        shard_id, attempt_id, restart, include_dataset=resume_mode == "never"
+                    )
             if resume_mode == "if_possible":
-                if attempt.attempt_ordinal > 1:
-                    self._storage.archive_uncheckpointed_dataset(shard_id, attempt_id)
                 return self._storage.get_local_path(shard.resume_workspace.path)
             dataset_path = self._storage.ensure_dataset_directory(shard_id, attempt_id, resume_mode)
             expected_path = (

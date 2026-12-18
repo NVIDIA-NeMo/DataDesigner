@@ -381,7 +381,29 @@ class StateStorage:
         with self.open_attempt_directory(shard_id, attempt_id) as attempt_descriptor:
             sync_directory(attempt_descriptor)
 
-    def archive_uncheckpointed_dataset(self, shard_id: ShardId, attempt_id: AttemptId) -> None:
+    def archive_uncommitted_outputs(
+        self, shard_id: ShardId, attempt_id: AttemptId, restart: str, *, include_dataset: bool
+    ) -> None:
+        """Preserve uncommitted files under the workspace and shard locks."""
+        directory = self.get_attempt_path(shard_id, attempt_id)
+        with self.open_attempt_directory(shard_id, attempt_id) as attempt:
+            entries = set(os.listdir(attempt))
+            stale = entries.intersection({_CLIENT_RESULT_FILENAME, _CANDIDATE_OUTPUT_FILENAME})
+            if include_dataset and _DATASET_DIRECTORY_NAME in entries:
+                stale.add(_DATASET_DIRECTORY_NAME)
+            if not stale:
+                return
+            archive = f"before-restart-{restart}"
+            ensure_private_child_directory(attempt, archive, directory / archive)
+            with open_verified_child_directory(attempt, archive, directory / archive) as previous:
+                if stale.intersection(os.listdir(previous)):
+                    raise StateConflictError("prior execution archive already exists")
+                for name in stale:
+                    os.rename(name, name, src_dir_fd=attempt, dst_dir_fd=previous)
+                sync_directory(previous)
+                sync_directory(attempt)
+
+    def archive_uncheckpointed_dataset(self, shard_id: ShardId, attempt_id: AttemptId, *, restore_placed: bool) -> None:
         """Claim the shared workspace once and keep this attempt's checkpoints on requeue."""
         dataset = self.get_shard_path(shard_id) / _DATASET_DIRECTORY_NAME
         marker = self.get_attempt_path(shard_id, attempt_id) / "workspace-ready"
@@ -393,6 +415,16 @@ class StateStorage:
             if owner is not None and owner != attempt_id:
                 raise StateConflictError("invalid dataset workspace owner")
             entries = os.listdir(shard)
+            # The client can be interrupted after placing the dataset but before publishing its result.
+            if restore_placed and owner is not None and dataset.name in os.listdir(attempt):
+                if dataset.name in entries:
+                    raise StateConflictError("both shared and placed datasets exist")
+                placed = marker.parent / dataset.name
+                with open_verified_child_directory(attempt, dataset.name, placed, require_private=False):
+                    os.rename(dataset.name, dataset.name, src_dir_fd=attempt, dst_dir_fd=shard)
+                    sync_directory(shard)
+                    sync_directory(attempt)
+                entries.append(dataset.name)
             if dataset.name in entries:
                 with open_verified_child_directory(shard, dataset.name, dataset, require_private=False) as workspace:
                     if has_resume_data(workspace):
