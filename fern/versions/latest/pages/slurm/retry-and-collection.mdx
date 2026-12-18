@@ -12,7 +12,9 @@ By default, retry selects failed or incomplete shards and resolves `--resume if_
 
 For runs submitted with `invocation.resume: if_possible`, a shard needs checkpoint metadata in its shared workspace to resume. If some shards have checkpoints and others do not, retry the two groups separately with `--task-id`.
 
-If a shard stops before its first checkpoint, an automatic retry starts fresh (`effective_resume_mode: never`) and saves checkpoints in the shared workspace. If it stops again after saving a checkpoint, the next automatic retry can resume from it. Explicit `--resume never` keeps the retry's output in its own attempt directory.
+If a shard stops before its first checkpoint, an automatic retry starts fresh (`effective_resume_mode: never`) and saves checkpoints in the shared workspace. Confirming the preview keeps `if_possible` active. If the shard stops again after saving a checkpoint, the next automatic retry can resume from it.
+
+Explicit `--resume never` keeps the retry's output in its own attempt directory. Runs created with older runtimes that lack shared checkpoints for fresh retries also use an attempt directory when starting fresh.
 
 Select specific zero-based array tasks when needed:
 

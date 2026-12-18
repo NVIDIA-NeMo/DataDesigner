@@ -46,6 +46,8 @@ class _RunService:
     def __init__(self) -> None:
         self.calls: list[tuple[DataDesignerSlurmConfig, Path, bool]] = []
         self.retry_calls: list[tuple[str, tuple[str, ...] | None, str, bool]] = []
+        self.retry_mode = "always"
+        self.confirmed_resume_mode: str | None = None
         self.collection_calls: list[tuple[str | Path, Path | None, int | None]] = []
 
     def execute(
@@ -72,7 +74,9 @@ class _RunService:
         shard_ids: tuple[str, ...] | None,
         resume: str,
         dry_run: bool,
+        confirmed_resume_mode: str | None = None,
     ) -> SlurmRetryExecution:
+        self.confirmed_resume_mode = confirmed_resume_mode
         self.retry_calls.append((run_or_job_id, shard_ids, resume, dry_run))
         selected = ("shard-00000",) if shard_ids is None else shard_ids
         return SlurmRetryExecution(
@@ -80,7 +84,7 @@ class _RunService:
             state="dry_run" if dry_run else "submitted",
             shard_ids=selected,
             attempt_ids=tuple("attempt-0002" for _ in selected),
-            effective_resume_mode="always",
+            effective_resume_mode=self.retry_mode,
             job_id=None if dry_run else 43,
             batch_script="#!/bin/bash\n" if dry_run else None,
         )
@@ -571,8 +575,10 @@ def test_retry_emits_deterministic_json_and_maps_task_ids(monkeypatch) -> None:
     assert service.retry_calls == [("42", ("shard-00001", "shard-00003"), "always", True)]
 
 
-def test_retry_auto_selects_tasks_and_confirms_submission(monkeypatch) -> None:
+@pytest.mark.parametrize("mode", ["always", "never"])
+def test_retry_auto_selects_tasks_and_confirms_submission(monkeypatch, mode: str) -> None:
     service = _RunService()
+    service.retry_mode = mode
     monkeypatch.setattr(cli_module, "create_slurm_run_service", lambda **_: service)
 
     result = CliRunner().invoke(cli_module.create_cli(), ["retry", "42"], input="y\n")
@@ -581,17 +587,18 @@ def test_retry_auto_selects_tasks_and_confirms_submission(monkeypatch) -> None:
     assert json.loads(result.stdout.splitlines()[-1]) == {
         "attempt_ids": ["attempt-0002"],
         "batch_script": None,
-        "effective_resume_mode": "always",
+        "effective_resume_mode": mode,
         "job_id": 43,
         "run_id": "run-0001",
         "shard_ids": ["shard-00000"],
         "state": "submitted",
     }
     assert "Submit this retry?" in result.stderr
-    assert "Retry shard-00000 with resume=always" in result.stderr
+    assert f"Retry shard-00000 with resume={mode}" in result.stderr
+    assert service.confirmed_resume_mode == mode
     assert service.retry_calls == [
         ("42", None, "if_possible", True),
-        ("42", ("shard-00000",), "always", False),
+        ("42", ("shard-00000",), "if_possible", False),
     ]
 
 

@@ -1606,13 +1606,68 @@ def test_production_retry_if_possible_requires_checkpoint_metadata(
     assert (workspace / "builder_config.json").exists()
 
 
+def test_retry_rejects_mode_change_after_confirmation(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+) -> None:
+    service, launcher, _, workspace = interrupted_run
+    preview = service.retry("run-wired", dry_run=True)
+    (workspace / "metadata.json").touch()
+
+    with pytest.raises(SlurmServiceError, match="resume mode changed") as error:
+        service.retry("run-wired", shard_ids=preview.shard_ids, confirmed_resume_mode=preview.effective_resume_mode)
+    assert error.value.code is SlurmServiceErrorCode.CONFLICT
+    assert len(launcher.submissions) == 1
+
+
+def test_automatic_retry_recovers_pending_explicit_fresh_submission(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+) -> None:
+    service, launcher, writer, _ = interrupted_run
+    launcher.submission_error = SlurmSubmissionError("lost receipt", may_have_succeeded=True)
+    with pytest.raises(SlurmServiceError) as error:
+        service.retry("run-wired", resume="never")
+    assert error.value.code is SlurmServiceErrorCode.UNAVAILABLE
+    launcher.submission_error = None
+    plan = writer.load_retry_plan("retry-0001")
+    launcher.submission_matches = (
+        SlurmSubmissionMatch(job_id=43, job_name=plan.submission_job_name, array_task_ids=(0,)),
+    )
+
+    assert service.retry("run-wired").job_id == 43
+    assert len(launcher.submissions) == 2
+
+
+@pytest.mark.parametrize("symlink", [True, False])
+def test_fresh_retry_archives_invalid_checkpoint_entry(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path], symlink: bool
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    metadata = workspace / "metadata.json"
+    if symlink:
+        metadata.symlink_to("builder_config.json")
+    else:
+        metadata.mkdir()
+
+    retry = service.retry("run-wired")
+    assert retry.effective_resume_mode == "never"
+    with writer.acquire_dataset_workspace("shard-00000", retry.attempt_ids[0], "if_possible") as path:
+        assert not path.exists()
+        archived = workspace.parent / "dataset.before-attempt-0002/metadata.json"
+        assert archived.is_symlink() if symlink else archived.is_dir()
+
+
 @pytest.mark.parametrize("automatic", [True, False])
 def test_retry_after_interrupted_fresh_retry(
     interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path], automatic: bool
 ) -> None:
     service, launcher, writer, workspace = interrupted_run
-    retry = service.retry("run-wired", resume="if_possible" if automatic else "never")
+    retry = service.retry("run-wired", resume="if_possible" if automatic else "never", confirmed_resume_mode="never")
     assert retry.effective_resume_mode == "never"
+    assert service.retry("run-wired", confirmed_resume_mode="never") == retry
+    if automatic:
+        with pytest.raises(SlurmServiceError) as error:
+            service.retry("run-wired", resume="never")
+        assert error.value.code is SlurmServiceErrorCode.CONFLICT
     plan = writer.load_resolved_plan()
     attempt = writer.load_attempts("shard-00000")[-1]
     directory = workspace.parent / "attempts" / attempt.attempt_id

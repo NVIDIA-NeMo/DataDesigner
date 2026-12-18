@@ -163,6 +163,7 @@ def retry_command(
         lambda: create_slurm_run_service(profile_file=profile_file, cluster=cluster),
     )
 
+    confirmed_resume_mode = None
     if not dry_run and not force:
         planned = _invoke(
             operation,
@@ -193,7 +194,7 @@ def retry_command(
             _emit_value({"operation": operation.value, "state": "declined"})
             return
         shard_ids = planned.shard_ids
-        resume = _RetryResumeMode(planned.effective_resume_mode)
+        confirmed_resume_mode = planned.effective_resume_mode
     if not dry_run:
         _emit_progress("Preparing and submitting retry...")
     result = _invoke(
@@ -204,6 +205,7 @@ def retry_command(
             shard_ids=shard_ids,
             resume=resume.value,
             dry_run=dry_run,
+            confirmed_resume_mode=confirmed_resume_mode,
         ),
     )
     _emit_result(result)

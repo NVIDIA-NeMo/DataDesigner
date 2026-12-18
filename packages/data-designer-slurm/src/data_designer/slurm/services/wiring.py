@@ -729,12 +729,14 @@ class _SystemRunBackend:
         shard_ids: tuple[ShardId, ...] | None,
         resume: Literal["never", "always", "if_possible"],
         dry_run: bool,
+        confirmed_resume_mode: Literal["never", "always"] | None = None,
     ) -> SlurmRetryExecution:
         return self._retry_collection.retry(
             run_or_job_id,
             shard_ids=shard_ids,
             resume=resume,
             dry_run=dry_run,
+            confirmed_resume_mode=confirmed_resume_mode,
         )
 
     def collect(

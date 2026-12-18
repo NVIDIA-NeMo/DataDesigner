@@ -441,6 +441,7 @@ class ResolvedSlurmRunPlan(ContractRecord):
     submission: ResolvedSubmission
     container_mounts: tuple[ContainerMount, ...] = ()
     runtime_bundle: ArtifactReference
+    supports_checkpoint_fresh_retry: bool = Field(default=False, exclude_if=lambda value: not value)
     hosted_model_providers: tuple[dict[str, JsonValue], ...] = Field(default=(), exclude_if=lambda value: not value)
 
     @field_validator("hosted_model_providers", mode="before")

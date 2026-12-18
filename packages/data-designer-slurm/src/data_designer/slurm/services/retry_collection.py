@@ -60,6 +60,7 @@ class RunRetryCollectionBackend:
         shard_ids: tuple[ShardId, ...] | None,
         resume: Literal["never", "always", "if_possible"],
         dry_run: bool,
+        confirmed_resume_mode: Literal["never", "always"] | None = None,
     ) -> SlurmRetryExecution:
         """Render or submit one sparse retry from persisted run state."""
         operation = SlurmServiceOperation.RETRY_RUN
@@ -99,6 +100,8 @@ class RunRetryCollectionBackend:
                 effective_resume_mode = self._resolve_if_possible_resume_mode(resolved_plan, preview[0], operation)
                 checkpoint_fresh_retry = effective_resume_mode == "never"
                 shard_ids = tuple(shard.shard_id for shard in preview[0].planned_shards)
+            if confirmed_resume_mode is not None and effective_resume_mode != confirmed_resume_mode:
+                raise StateConflictError("resume mode changed after confirmation; preview the retry again")
             if dry_run:
                 if preview is None or preview[0].effective_resume_mode != effective_resume_mode:
                     preview = coordinator.preview(

@@ -250,7 +250,8 @@ class SlurmRetryCoordinator:
                 for shard_status in selected
             ),
             effective_resume_mode=effective_resume_mode,
-            checkpoint_fresh_retry=checkpoint_fresh_retry,
+            # Older pinned runtimes reject unknown fields in retry plans.
+            checkpoint_fresh_retry=checkpoint_fresh_retry and plan.supports_checkpoint_fresh_retry,
         )
 
     def _load_active_retry(
@@ -272,9 +273,11 @@ class SlurmRetryCoordinator:
             _is_retryable(shard) and shard.shard.shard_id not in planned_ids for shard in status.shards
         ):
             return None
+        # Automatic requests can recover an isolated retry settled after preview.
+        # An explicit never request must still match an isolated attempt.
         if (
             retry_plan.effective_resume_mode != effective_resume_mode
-            or retry_plan.checkpoint_fresh_retry != checkpoint_fresh_retry
+            or (retry_plan.checkpoint_fresh_retry and not checkpoint_fresh_retry)
             or not self._matches_requested_shards(requested_shard_ids, planned_ids)
         ):
             return None

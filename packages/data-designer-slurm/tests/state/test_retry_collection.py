@@ -248,11 +248,17 @@ def test_retry_accepts_unknown_after_bounded_accounting_lag(
     assert attempts[0].scheduler == SchedulerIdentity(array_job_id=4201, array_task_id=0)
 
 
+@pytest.mark.parametrize("legacy", [True, False])
 def test_retry_submits_only_the_failed_sparse_array_task(
     tmp_path: Path,
     authored_run: DataDesignerSlurmConfig,
     multi_node_plan: ResolvedSlurmRunPlan,
+    legacy: bool,
 ) -> None:
+    if legacy:
+        payload = multi_node_plan.model_dump(mode="json", exclude={"supports_checkpoint_fresh_retry"})
+        multi_node_plan = ResolvedSlurmRunPlan.model_validate_json(json.dumps(payload))
+        assert "supports_checkpoint_fresh_retry" not in multi_node_plan.serialize_json()
     case = _initialize_run(tmp_path, authored_run, multi_node_plan)
     initial_tasks = tuple(
         FakeSlurmTask(SchedulerIdentity(array_job_id=4101, array_task_id=shard.shard_index)) for shard in case.shards
@@ -278,9 +284,12 @@ def test_retry_submits_only_the_failed_sparse_array_task(
 
     attempts = SlurmRetryCoordinator(case.workspace, case.plan.run_id, scheduler).retry(
         effective_resume_mode="never",
+        checkpoint_fresh_retry=True,
         observed_at=case.created_at + timedelta(minutes=5),
     )
 
+    plan = case.writer.load_retry_plan("retry-0001")
+    assert ("checkpoint_fresh_retry" in plan.serialize_json()) is not legacy
     assert tuple(attempt.shard_id for attempt in attempts) == ("shard-00001",)
     assert attempts[0].scheduler == SchedulerIdentity(array_job_id=4201, array_task_id=1)
     assert "#SBATCH --array=1%2" in cast(str, runner.inputs[-1])

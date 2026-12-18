@@ -421,10 +421,18 @@ def _repair_interrupted_publication(
     return repaired
 
 
-def has_resume_data(path: Path) -> bool:
+def has_resume_data(workspace: Path | int) -> bool:
     # The engine writes builder_config.json before the first durable checkpoint.
-    metadata = path / "metadata.json"
-    return not path.is_symlink() and not metadata.is_symlink() and metadata.is_file()
+    try:
+        if isinstance(workspace, Path):
+            if workspace.is_symlink():
+                return False
+            metadata = (workspace / "metadata.json").lstat()
+        else:
+            metadata = os.stat("metadata.json", dir_fd=workspace, follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISREG(metadata.st_mode)
 
 
 def _is_restrictive_regular(status: os.stat_result) -> bool:

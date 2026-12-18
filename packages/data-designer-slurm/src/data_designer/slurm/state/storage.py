@@ -29,6 +29,7 @@ from data_designer.slurm.state.execution import AttemptManifest, RunManifest, Sh
 from data_designer.slurm.state.filesystem import (
     acquire_file_lock,
     ensure_private_child_directory,
+    has_resume_data,
     is_state_temporary_name,
     open_verified_child_directory,
     open_verified_directory,
@@ -389,7 +390,7 @@ class StateStorage:
             if dataset.name not in entries:
                 return
             with open_verified_child_directory(shard, dataset.name, dataset, require_private=False) as workspace:
-                if "metadata.json" in os.listdir(workspace):
+                if has_resume_data(workspace):
                     raise StateConflictError("a checkpoint appeared after retry planning")
                 if archive in entries:
                     raise StateConflictError("prior dataset archive already exists")
