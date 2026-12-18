@@ -95,6 +95,30 @@ def test_preflight_rejects_missing_managed_assets(client_worker_case: ClientWork
     assert manifest.outcome is ClientEnvironmentOutcome.FAILED
 
 
+@pytest.mark.parametrize("previous_result", [False, True])
+def test_preflight_reports_validation_error_on_restart(
+    client_worker_case: ClientWorkerCase, monkeypatch: pytest.MonkeyPatch, previous_result: bool
+) -> None:
+    case = client_worker_case
+    result = case.attempt_dir / "client-result.json"
+    if previous_result:
+        result.write_text("previous execution")
+    monkeypatch.setattr(FakeDataDesigner, "validate", Mock(side_effect=ValueError("invalid config")))
+
+    with pytest.raises(ClientWorkerError, match="Data Designer configuration is invalid") as error:
+        ClientWorker(data_designer_factory=FakeDataDesigner).preflight(
+            case.plan_path, prepared=case.prepared, endpoints=case.endpoints, plugins=()
+        )
+
+    assert error.value.code is ClientErrorCode.CONFIG_INVALID
+    progress = ClientProgress.model_validate_json((case.attempt_dir / "client-progress.json").read_text())
+    assert progress.error_code == ClientErrorCode.CONFIG_INVALID
+    if previous_result:
+        assert result.read_text() == "previous execution"
+    else:
+        assert ClientResult.model_validate_json(result.read_text()).error_code == ClientErrorCode.CONFIG_INVALID.value
+
+
 def test_preflight_normalizes_context_construction_failure(client_worker_case: ClientWorkerCase) -> None:
     def factory(**_: object) -> FakeDataDesigner:
         raise RuntimeError("credential=do-not-persist")

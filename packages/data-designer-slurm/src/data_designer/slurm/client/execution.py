@@ -886,7 +886,11 @@ class ClientWorker:
             error_code=error.code.value,
             redacted_message=error.redacted_message,
         )
-        publish_private_text(prepared.attempt_dir / "client-result.json", result.serialize_json())
+        # Preflight can fail before a requeue archives the previous execution's immutable result.
+        try:
+            publish_private_text(prepared.attempt_dir / "client-result.json", result.serialize_json())
+        except (ClientWorkerError, OSError):
+            logger.warning("Could not persist client failure result")
         progress = progress or _ProgressWriter(context, prepared, self._clock, revision=2)
         progress.best_effort(ClientProgressPhase.FAILED, error_code=error.code)
 

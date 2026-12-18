@@ -14,7 +14,7 @@ For runs submitted with `invocation.resume: if_possible`, a shard needs checkpoi
 
 If a shard stops before its first checkpoint, an automatic retry starts fresh (`effective_resume_mode: never`) and saves checkpoints in the shared workspace. Confirming the preview keeps `if_possible` active. Once the retry saves a checkpoint, both a Slurm requeue of the same attempt and a new automatic retry can resume from it.
 
-Explicit `--resume never` keeps the retry's output in its own attempt directory. If Slurm requeues it, the previous execution's partial dataset is archived and generation starts over. Runs created with older runtimes that lack shared checkpoints for fresh retries also use an attempt directory when starting fresh.
+Explicit `--resume never` keeps the retry's output in its own attempt directory. If Slurm requeues it, Data Designer moves the partial dataset to `before-restart-<n>/` inside that directory and starts over. Each restart can retain another partial dataset, so allow extra disk space for repeated requeues. Runs created with older runtimes that lack shared checkpoints for fresh retries also use an attempt directory when starting fresh.
 
 Select specific zero-based array tasks when needed:
 
@@ -37,6 +37,8 @@ Interactive use asks for confirmation. Add `--force` to skip that prompt in auto
 You may pass a managed Slurm job ID instead of a run ID when the package can resolve it unambiguously. Prefer the run ID in scripts.
 
 Retries create new attempts. The original attempt records remain durable, and each shard publishes at most one winner. Status shows the complete attempt history.
+
+If Slurm reports `PREEMPTED` and the job is absent from the queue, Data Designer allows five minutes from the first observation for it to reappear. If the job is still preempted and absent at the next check after that window, Data Designer marks the attempt as failed.
 
 ## Collect winners
 
