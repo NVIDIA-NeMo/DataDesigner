@@ -10,6 +10,8 @@ data-designer slurm retry <run-id> --dry-run
 
 By default, retry selects failed or incomplete shards and resolves `--resume if_possible` to either `always` or `never` from persisted compatibility evidence. The response includes selected shard IDs, new attempt IDs, effective resume mode, and a batch script.
 
+For runs submitted with `invocation.resume: if_possible`, a shard needs checkpoint metadata in its shared workspace to resume. If some shards have checkpoints and others do not, retry the two groups separately with `--task-id`. A fresh retry uses an attempt-specific workspace. If that retry is interrupted, a subsequent retry starts over because it only checks the shared workspace.
+
 Select specific zero-based array tasks when needed:
 
 ```bash
