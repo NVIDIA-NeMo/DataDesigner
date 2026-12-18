@@ -19,7 +19,7 @@ All commands live under the `data-designer agent` group:
 | `data-designer agent context` | Full context dump: version, paths, type catalogs, model aliases, persona state, available operations |
 | `data-designer agent types [family]` | Type catalog for one or all families, with descriptions and source file locations |
 | `data-designer agent state model-aliases` | Configured model aliases with usability status (missing provider, missing API key, etc.) |
-| `data-designer agent state persona-datasets` | Available persona datasets with download status per locale |
+| `data-designer agent state persona-datasets` | Managed persona datasets with download estimates and installation status per locale and domain |
 
 ### FamilySpec
 
@@ -45,7 +45,16 @@ Maps a **family name** to a **discriminated union type** and its **discriminator
 
 Reuse the CLI's repository stack:
 - **Model aliases**: `ModelRepository` + `ProviderRepository` + `get_providers_with_missing_api_keys` to report usability status (configured, missing provider, missing API key)
-- **Personas**: `PersonaRepository` + `DownloadService` for locale availability and download status
+- **Personas**: `PersonaRepository` reads each locale and domain from the catalog. `DownloadService` checks the corresponding Parquet file under the configured managed-assets root.
+
+`agent state persona-datasets` and the **Persona Datasets** section of `agent context` use the same inventory. For example, when only the general Japanese file is installed, the two Japanese entries look like this. An empty domain denotes the general dataset.
+
+| locale | domain | size | installed |
+| --- | --- | --- | --- |
+| ja_JP | | 1.76 GiB | True |
+| ja_JP | finance | 2.58 GiB | False |
+
+The size estimates come from the NGC releases recorded in the catalog and are available offline. The two statuses are independent because the local files are `ja_JP.parquet` and `ja_JP_finance.parquet`.
 
 ### Error Handling
 

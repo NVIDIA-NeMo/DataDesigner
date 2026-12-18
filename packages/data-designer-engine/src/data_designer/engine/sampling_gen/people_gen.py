@@ -6,18 +6,18 @@ from __future__ import annotations
 import random
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, TypeAlias
+from inspect import signature
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.utils.constants import DEFAULT_AGE_RANGE
 from data_designer.engine.processing.utils import dataframe_to_records
 from data_designer.engine.resources.managed_dataset_generator import ManagedDatasetGenerator
-from data_designer.engine.sampling_gen.entities.dataset_based_person_fields import PERSONA_FIELDS, PII_FIELDS
 from data_designer.engine.sampling_gen.entities.person import (
     convert_age_to_birth_date,
     generate_and_insert_derived_fields,
+    get_person_field_groups,
 )
 from data_designer.engine.sampling_gen.errors import ManagedDatasetGeneratorError
 from data_designer.engine.sampling_gen.person_constants import faker_constants
@@ -26,11 +26,23 @@ if TYPE_CHECKING:
     import faker
     import pandas as pd
 
+    from data_designer.config.sampler_params import PersonSamplerParams
     from data_designer.engine.sampling_gen.schema import DataSchema
 
     EngineT: TypeAlias = faker.Faker | ManagedDatasetGenerator
 else:
     EngineT: TypeAlias = Any
+
+
+class LocalePersonGeneratorLoader(Protocol):
+    def __call__(self, *, locale: str) -> ManagedDatasetGenerator: ...
+
+
+class DomainPersonGeneratorLoader(Protocol):
+    def __call__(self, *, locale: str, domain: str) -> ManagedDatasetGenerator: ...
+
+
+PersonGeneratorLoader: TypeAlias = LocalePersonGeneratorLoader | DomainPersonGeneratorLoader
 
 
 class PeopleGen(ABC):
@@ -122,15 +134,26 @@ class PeopleGenFaker(PeopleGen):
 
 
 class PeopleGenFromDataset(PeopleGen):
-    def _get_ages(self, age_range: tuple[int, int]) -> list[int]:
-        return list(range(age_range[0], age_range[1] + 1))
+    def __init__(self, engine: ManagedDatasetGenerator, locale: str, domain: str | None = None) -> None:
+        super().__init__(engine, locale)
+        self._default_fields, self._persona_fields = get_person_field_groups(locale, domain)
+
+    def _get_ages(self, age_range: tuple[int, int], selected: list[str] | None) -> list[int]:
+        ages = range(age_range[0], age_range[1] + 1)
+        if not selected:
+            return list(ages)
+        selected_ages = set(selected)
+        return [age for age in ages if str(age) in selected_ages]
 
     def _generate_from_dataset(self, n: int, **kwargs) -> pd.DataFrame:
         kw = deepcopy(kwargs)
         with_synthetic_personas = kw.pop("with_synthetic_personas", False)
-        kw["age"] = self._get_ages(kw.pop("age_range", DEFAULT_AGE_RANGE))
+        kw["age"] = self._get_ages(kw.pop("age_range", DEFAULT_AGE_RANGE), kw.get("age"))
+        if not kw["age"]:
+            # The reader treats empty evidence as an omitted filter.
+            return lazy.pd.DataFrame()
 
-        fields = PII_FIELDS + PERSONA_FIELDS if with_synthetic_personas else PII_FIELDS
+        fields = self._default_fields + self._persona_fields if with_synthetic_personas else self._default_fields
         # Injected generators may implement the original (size, evidence) sampling interface.
         if type(self._engine) is ManagedDatasetGenerator:
             df = self._engine.generate_samples(size=n, evidence=kw, columns=fields)
@@ -144,21 +167,48 @@ class PeopleGenFromDataset(PeopleGen):
         return df[[field for field in fields if field in df.columns]]
 
     def generate(self, n: int, **kwargs) -> list[dict[str, Any]]:
+        default_fields = frozenset(self._default_fields)
+        persona_fields = frozenset(self._persona_fields)
         return [
-            generate_and_insert_derived_fields(p)
+            generate_and_insert_derived_fields(p, default_fields=default_fields, persona_fields=persona_fields)
             for p in dataframe_to_records(self._generate_from_dataset(n, **kwargs))
         ]
 
 
+def _load_person_generator(loader: PersonGeneratorLoader | None, params: PersonSamplerParams) -> PeopleGenFromDataset:
+    if loader is None:
+        raise ManagedDatasetGeneratorError("A person generator loader is required for managed person sampling.")
+    kwargs = {"locale": params.locale}
+    if params.domain is not None:
+        kwargs["domain"] = params.domain
+    try:
+        if params.domain is None:
+            engine = cast(LocalePersonGeneratorLoader, loader)(locale=params.locale)
+        else:
+            engine = cast(DomainPersonGeneratorLoader, loader)(locale=params.locale, domain=params.domain)
+    except Exception as exc:
+        if params.domain is not None and isinstance(exc, TypeError):
+            try:
+                signature(loader).bind(**kwargs)
+            except TypeError:
+                raise ManagedDatasetGeneratorError(
+                    f"Dataset {params.locale}/{params.domain} requires a domain-aware loader accepting locale= and domain=."
+                ) from exc
+            except ValueError:
+                pass  # Some native callables do not expose a signature.
+        raise ManagedDatasetGeneratorError(f"Failed to load person dataset with {kwargs}: {exc}") from exc
+    return PeopleGenFromDataset(engine, params.locale, params.domain)
+
+
 def create_people_gen_resource(
     schema: DataSchema,
-    person_generator_loader: Callable[[bool], ManagedDatasetGenerator] | None = None,
+    person_generator_loader: PersonGeneratorLoader | None = None,
 ) -> dict[str, PeopleGen]:
     """Creates resource of unique people generators needed to generate the dataset.
 
     The resource is a dictionary of person generators, where the keys are the following:
-        - {locale} for dataset-based person generators
-        - {locale}_with_personas for dataset-based person generators with synthetic personas
+        - The dataset identifier (e.g. ja_JP or ja_JP_finance) for managed datasets
+        - The identifier with _with_personas appended for opt-in narrative fields
         - {locale}_faker for faker-based person generators
 
     Args:
@@ -177,16 +227,7 @@ def create_people_gen_resource(
     for column in schema.get_columns_by_sampler_type("person"):
         for params in [column.params, *list(column.conditional_params.values())]:
             if params.people_gen_key not in people_gen_resource:
-                try:
-                    engine = person_generator_loader(locale=params.locale)
-                    people_gen_resource[params.people_gen_key] = PeopleGenFromDataset(
-                        engine=engine, locale=params.locale
-                    )
-                except Exception as e:
-                    raise ManagedDatasetGeneratorError(
-                        f"🛑 Failed to load dataset-based person generator for locale {params.locale}. "
-                        "Please check if you have access to person data for this locale. "
-                    ) from e
+                people_gen_resource[params.people_gen_key] = _load_person_generator(person_generator_loader, params)
 
     # ------------------------------------------------------------
     # Preload faker-based person generators

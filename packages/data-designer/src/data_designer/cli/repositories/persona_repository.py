@@ -5,10 +5,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel
 
-from data_designer.config.utils.constants import (
-    NEMOTRON_PERSONAS_DATASET_PREFIX,
-    NEMOTRON_PERSONAS_DATASET_SIZES,
-)
+from data_designer.config.persona_datasets import list_persona_datasets
+from data_designer.config.utils.constants import NEMOTRON_PERSONAS_DATASET_PREFIX
 
 
 class PersonaLocale(BaseModel):
@@ -17,6 +15,7 @@ class PersonaLocale(BaseModel):
     code: str
     size: str
     dataset_name: str
+    domain: str | None = None
 
 
 class PersonaLocaleRegistry(BaseModel):
@@ -42,29 +41,23 @@ class PersonaRepository:
         """Initialize registry from constants."""
         locales = [
             PersonaLocale(
-                code=code,
-                size=size,
-                dataset_name=f"{NEMOTRON_PERSONAS_DATASET_PREFIX}{code.lower()}",
+                code=dataset.locale,
+                size=dataset.size,
+                dataset_name=dataset.resource_name,
+                domain=dataset.domain,
             )
-            for code, size in NEMOTRON_PERSONAS_DATASET_SIZES.items()
+            for dataset in list_persona_datasets()
         ]
         return PersonaLocaleRegistry(locales=locales)
 
-    def list_all(self) -> list[PersonaLocale]:
-        """Get all available persona locales.
+    def list_all(self, domain: str | None = None) -> list[PersonaLocale]:
+        """List the locales available for this domain, or the general datasets by default."""
+        return [entry for entry in self._registry.locales if entry.domain == domain]
 
-        Returns:
-            List of all available persona locales
-        """
+    def list_pairs(self) -> list[PersonaLocale]:
+        """Return the general and domain-specific datasets for agent inventory."""
         return list(self._registry.locales)
 
-    def get_by_code(self, code: str) -> PersonaLocale | None:
-        """Get a specific locale by code.
-
-        Args:
-            code: Locale code (e.g., 'en_US', 'ja_JP')
-
-        Returns:
-            PersonaLocale if found, None otherwise
-        """
-        return next((locale for locale in self._registry.locales if locale.code == code), None)
+    def get_by_code(self, code: str, domain: str | None = None) -> PersonaLocale | None:
+        """Look up a published locale and domain pair."""
+        return next((entry for entry in self.list_all(domain) if entry.code == code), None)

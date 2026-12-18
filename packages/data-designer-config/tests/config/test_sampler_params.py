@@ -208,3 +208,17 @@ def test_person_sampler_uk_germany_locales(locale: str, with_synthetic_personas:
 
     assert restored == params
     assert params.people_gen_key == (f"{locale}_with_personas" if with_synthetic_personas else locale)
+
+
+@pytest.mark.parametrize("narratives, suffix", [(False, ""), (True, "_with_personas")])
+def test_person_finance_selection_round_trip(narratives: bool, suffix: str) -> None:
+    params = PersonSamplerParams(locale="ja_JP", domain="finance", with_synthetic_personas=narratives)
+    assert PersonSamplerParams.model_validate_json(params.model_dump_json()) == params
+    assert params.people_gen_key == f"ja_JP_finance{suffix}"
+    assert "domain" not in params.generator_kwargs
+
+
+@pytest.mark.parametrize("locale, domain", [("en_US", "finance"), ("ja_JP", "unknown"), ("ja_JP", "")])
+def test_unpublished_person_domain_rejected(locale: str, domain: str) -> None:
+    with pytest.raises(ValidationError, match=f"locale {locale!r} and domain {domain!r}"):
+        PersonSamplerParams(locale=locale, domain=domain)

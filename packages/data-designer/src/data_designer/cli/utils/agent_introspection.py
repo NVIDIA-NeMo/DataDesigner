@@ -213,11 +213,12 @@ def get_persona_datasets_state(config_dir: Path) -> dict[str, Any]:
         "items": [
             {
                 "locale": loc.code,
+                "domain": loc.domain,
                 "dataset_name": loc.dataset_name,
                 "size": loc.size,
-                "installed": download_svc.is_locale_downloaded(loc.code),
+                "installed": download_svc.is_locale_downloaded(loc.code, loc.domain),
             }
-            for loc in sorted(persona_repo.list_all(), key=lambda loc: loc.code)
+            for loc in sorted(persona_repo.list_pairs(), key=lambda loc: (loc.code, loc.domain or ""))
         ],
     }
 

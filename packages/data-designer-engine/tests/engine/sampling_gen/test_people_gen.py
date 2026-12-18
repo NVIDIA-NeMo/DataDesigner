@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from unittest.mock import Mock, call, patch
 
 import pytest
 from faker import Faker
@@ -13,10 +15,15 @@ from faker.config import AVAILABLE_LOCALES as FAKER_AVAILABLE_LOCALES
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.sampler_params import PersonSamplerParams
 from data_designer.config.utils.constants import AVAILABLE_LOCALES
+from data_designer.engine.resources.managed_dataset_generator import ManagedDatasetGenerator
 from data_designer.engine.resources.person_reader import LocalPersonReader
+from data_designer.engine.sampling_gen.data_sources.errors import PersonSamplerConstraintsError
 from data_designer.engine.sampling_gen.data_sources.sources import PersonSampler
 from data_designer.engine.sampling_gen.entities.person import load_person_data_sampler
+from data_designer.engine.sampling_gen.errors import ManagedDatasetGeneratorError
+from data_designer.engine.sampling_gen.generator import DatasetGenerator
 from data_designer.engine.sampling_gen.people_gen import PeopleGenFaker, PeopleGenFromDataset
+from data_designer.engine.sampling_gen.schema import DataSchema
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -235,3 +242,171 @@ def test_managed_sampling_gives_none_for_a_value_only_some_people_have(tmp_path:
         assert person["middle_name"] == expected[person["first_name"]]["middle_name"]
         assert person["industry"] == expected[person["first_name"]]["industry"]
         assert person["email_address"]
+
+
+@pytest.mark.parametrize("with_narratives", [False, True])
+def test_general_and_finance_persons_in_one_recipe(tmp_path: Path, with_narratives: bool) -> None:
+    assets = tmp_path / "publisher's assets"
+    dataset_dir = assets / "datasets"
+    dataset_dir.mkdir(parents=True)
+    general = {"first_name": "Hana", "last_name": "Sato", "age": 35, "sex": "女"}
+    finance = {
+        **general,
+        "sex": "女性",
+        "first_name": "Aiko",
+        "personal_income": "50万円未満",
+        "household_financial_assets": "500万円以上",
+        "family_type": "夫婦",
+        "financial_concerns_persona": "老後の備え",
+        "financial_plan": None,
+    }
+    lazy.pd.DataFrame([general]).to_parquet(dataset_dir / "ja_JP.parquet")
+    lazy.pd.DataFrame(
+        [
+            finance,
+            {**finance, "first_name": "Other income", "personal_income": "別の収入"},
+            {**finance, "first_name": "Other narrative", "financial_concerns_persona": "別の関心"},
+        ]
+    ).to_parquet(dataset_dir / "ja_JP_finance.parquet")
+    general_params = {"locale": "ja_JP", "sex": "Female"}
+    finance_params = {
+        **general_params,
+        "domain": "finance",
+        "select_field_values": {"personal_income": ["50万円未満"], "financial_concerns_persona": ["老後の備え"]},
+        "with_synthetic_personas": with_narratives,
+    }
+    schema = DataSchema.model_validate(
+        {
+            "columns": [
+                {"name": "general", "sampler_type": "person", "params": general_params},
+                {"name": "finance", "sampler_type": "person", "params": finance_params},
+                {
+                    "name": "conditional",
+                    "sampler_type": "person",
+                    "params": general_params,
+                    "conditional_params": {"general.age >= 18": finance_params},
+                },
+            ]
+        }
+    )
+    reader = LocalPersonReader(assets)
+    loader = Mock(wraps=partial(load_person_data_sampler, reader))
+    generator = DatasetGenerator(None, schema=schema, person_generator_loader=loader)
+    assert loader.call_args_list == [call(locale="ja_JP"), call(locale="ja_JP", domain="finance")]
+    with patch.object(reader, "get_dataset_uri", wraps=reader.get_dataset_uri) as resolve:
+        row = generator.generate(1).iloc[0]
+    assert resolve.call_args_list.count(call("ja_JP")) == 1
+    assert resolve.call_args_list.count(call("ja_JP_finance")) == 2
+
+    assert row["general"]["first_name"] == "Hana"
+    assert row["general"]["locale"] == "ja_JP"
+    assert row["general"]["sex"] == "Female"
+    assert "household_financial_assets" not in row["general"]
+    for person in [row["finance"], row["conditional"]]:
+        assert person["first_name"] == "Aiko"
+        assert person["locale"] == "ja_JP"
+        assert person["sex"] == "Female"
+        assert person["household_financial_assets"] == "500万円以上"
+        assert person["family_type"] == "夫婦"
+        assert ("financial_concerns_persona" in person) == with_narratives
+        assert "financial_plan" not in person
+
+
+@pytest.mark.parametrize(
+    ("params", "field", "identifier"),
+    [
+        ({"locale": "ja_JP"}, "personal_income", "ja_JP"),
+        ({"locale": "ja_JP", "domain": "finance"}, "blood_pressure_status", "ja_JP_finance"),
+    ],
+)
+def test_person_filters_validate_conditional_fields_before_reading(
+    params: dict[str, str], field: str, identifier: str
+) -> None:
+    with pytest.raises(ValueError, match=f"{field}.*{identifier}"):
+        DataSchema.model_validate(
+            {
+                "columns": [
+                    {
+                        "name": "person",
+                        "sampler_type": "person",
+                        "params": {"locale": "ja_JP"},
+                        "conditional_params": {"true": {**params, "select_field_values": {field: ["example"]}}},
+                    }
+                ]
+            }
+        )
+
+
+def test_legacy_loader_and_generator_still_serve_serialized_general_person(tmp_path: Path) -> None:
+    class LegacyGenerator(ManagedDatasetGenerator):
+        def generate_samples(self, size: int, evidence: dict[str, Any]) -> pd.DataFrame:
+            assert size == 1
+            assert set(evidence) == {"age"}
+            return lazy.pd.DataFrame([{"first_name": "Aiko", "last_name": "Sato", "age": 32}])
+
+    def loader(*, locale: str) -> ManagedDatasetGenerator:
+        return LegacyGenerator(LocalPersonReader(tmp_path), locale)
+
+    schema = DataSchema.model_validate_json(
+        '{"columns":[{"name":"person","sampler_type":"person","params":{"locale":"ja_JP"}}]}'
+    )
+    generator = DatasetGenerator(None, schema=schema, person_generator_loader=loader)
+    assert generator.generate(1).iloc[0]["person"]["locale"] == "ja_JP"
+    finance_schema = DataSchema.model_validate(
+        {
+            "columns": [
+                {
+                    "name": "person",
+                    "sampler_type": "person",
+                    "params": {"locale": "ja_JP", "domain": "finance"},
+                }
+            ]
+        }
+    )
+    with pytest.raises(ManagedDatasetGeneratorError, match="domain-aware loader") as failure:
+        DatasetGenerator(None, schema=finance_schema, person_generator_loader=loader)
+    assert isinstance(failure.value.__cause__, TypeError)
+
+
+def test_domain_loader_preserves_internal_type_error() -> None:
+    cause = TypeError("custom reader setup failed")
+
+    def loader(*, locale: str, domain: str) -> ManagedDatasetGenerator:
+        raise cause
+
+    schema = DataSchema.model_validate(
+        {
+            "columns": [
+                {
+                    "name": "person",
+                    "sampler_type": "person",
+                    "params": {"locale": "ja_JP", "domain": "finance"},
+                }
+            ]
+        }
+    )
+    with pytest.raises(ManagedDatasetGeneratorError, match="custom reader setup failed") as failure:
+        DatasetGenerator(None, schema=schema, person_generator_loader=loader)
+    assert failure.value.__cause__ is cause
+
+
+def test_finance_age_filter_intersects_the_age_range(tmp_path: Path) -> None:
+    datasets = tmp_path / "datasets"
+    datasets.mkdir()
+    rows = [{"first_name": "Aiko", "last_name": "Sato", "age": age} for age in [30, 31, 60]]
+    lazy.pd.DataFrame(rows).to_parquet(datasets / "ja_JP_finance.parquet")
+    params = PersonSamplerParams(
+        locale="ja_JP", domain="finance", age_range=[18, 40], select_field_values={"age": ["30", "60"]}
+    )
+    engine = load_person_data_sampler(LocalPersonReader(tmp_path), params.locale, params.domain)
+    generator = PeopleGenFromDataset(engine, params.locale, params.domain)
+    sampler = PersonSampler(params, people_gen_resource={params.people_gen_key: generator})
+
+    assert sampler.sample(1)[0]["age"] == 30
+    with pytest.raises(PersonSamplerConstraintsError, match="Only 1 samples"):
+        sampler.sample(2)
+
+    disjoint = params.model_copy(update={"select_field_values": {"age": ["60"]}})
+    sampler = PersonSampler(disjoint, people_gen_resource={disjoint.people_gen_key: generator})
+    with pytest.raises(PersonSamplerConstraintsError, match="Only 0 samples"):
+        sampler.sample(1)

@@ -2,10 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-This file contains all possible fields that:
-
-    1. Exist in a managed PII + persona dataset
-    2. Are included in the final generated dataset
+Common output fields for managed person datasets, including locale-specific fields.
+Domain-specific additions are declared in the persona dataset catalog.
 
 Do not add any other code or logic in this file.
 """

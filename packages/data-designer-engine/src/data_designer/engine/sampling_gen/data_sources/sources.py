@@ -7,6 +7,7 @@ import uuid
 from typing import TYPE_CHECKING
 
 import data_designer.lazy_heavy_imports as lazy
+from data_designer.config.persona_datasets import get_persona_dataset
 from data_designer.config.sampler_params import (
     BernoulliMixtureSamplerParams,
     BernoulliSamplerParams,
@@ -155,11 +156,13 @@ class PersonSampler(PassthroughMixin, Sampler[PersonSamplerParams]):
             if getattr(self.params, field) is not None:
                 attr = getattr(self.params, field)
                 if field == "select_field_values":
+                    dataset = get_persona_dataset(self.params.locale, self.params.domain)
+                    fields = dataset.filterable_fields if self.params.domain else PII_FIELDS + PERSONA_FIELDS
                     for key, value in attr.items():
                         if key == "state" and self.params.locale == "en_US":
                             key = "region"  # This is the field name in the census-based person dataset.
-                        if key not in PII_FIELDS + PERSONA_FIELDS:
-                            raise ValueError(f"Invalid field name: {key}")
+                        if key not in fields:
+                            raise ValueError(f"Invalid field name: {key!r} for person dataset {dataset.identifier!r}.")
                         self._fixed_kwargs[key] = value
                 else:
                     self._fixed_kwargs[field] = attr

@@ -164,7 +164,7 @@ def test_run_personas_interactive_selection(
     mock_confirm.assert_called_once()
 
     # Verify selected locale was downloaded
-    mock_download.assert_called_once_with("en_US")
+    mock_download.assert_called_once_with("en_US", None)
 
 
 @patch("data_designer.cli.controllers.download_controller.select_multiple_with_arrows", return_value=None)
@@ -266,7 +266,7 @@ def test_determine_locales_with_invalid_locale_flags(controller: DownloadControl
     """Test _determine_locales with invalid locale flags."""
     result = controller._determine_locales(locales=["invalid", "en_US"], all_locales=False)
 
-    assert result == []
+    assert result is None
 
 
 @patch("data_designer.cli.controllers.download_controller.select_multiple_with_arrows", return_value=["en_US"])
@@ -366,7 +366,7 @@ def test_run_personas_shows_existing_status(
     controller_with_datasets.run_personas(locales=["en_US"], all_locales=False)
 
     # Verify download was attempted (it would show the "already exists" message)
-    mock_download.assert_called_once_with("en_US")
+    mock_download.assert_called_once_with("en_US", None)
 
 
 @patch.object(DownloadController, "_download_locale")

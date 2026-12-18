@@ -37,10 +37,11 @@ Set `with_synthetic_personas=True` when the dataset benefits from personality tr
 
 ## Person Object Schema
 
-Fields vary by locale. Always run the following script to get the exact schema for the locale you are using (script path is relative to this skill's directory):
+Check `data-designer agent state persona-datasets` for the installation status of the requested locale and domain. Omitting `domain` from `PersonSamplerParams` selects the general dataset. To inspect the installed Parquet schema, run the helper from this skill's directory.
 
 ```bash
-python scripts/get_person_object_schema.py <locale>
+python scripts/get_person_object_schema.py ja_JP
+python scripts/get_person_object_schema.py ja_JP --domain finance
 ```
 
-This prints the PII fields (always included) and synthetic persona fields (only included when `with_synthetic_personas=True`) available for that locale.
+The helper lists source fields in the default output and in the additional output enabled by `with_synthetic_personas=True`. For Japanese finance, for example, `household_financial_assets` is a default field and `financial_concerns_persona` is an optional narrative. Use the installed file's field names and the source language's category labels in `select_field_values`.

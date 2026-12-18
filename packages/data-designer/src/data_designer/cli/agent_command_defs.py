@@ -40,7 +40,7 @@ AGENT_COMMANDS: tuple[AgentCommandDef, ...] = (
     AgentCommandDef(
         name="state.persona-datasets",
         attr="state_persona_datasets_command",
-        help="Persona locales and install status.",
+        help="Persona locales, domains, download estimates and install status.",
         command_pattern="data-designer agent state persona-datasets",
         returns="agent_state_persona_datasets",
     ),

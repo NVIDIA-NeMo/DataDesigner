@@ -10,9 +10,9 @@ import pytest
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.engine.resources.managed_dataset_generator import ManagedDatasetGenerator
-from data_designer.engine.resources.person_reader import LocalPersonReader, PersonReader
+from data_designer.engine.resources.person_reader import LocalPersonReader, PersonReader, create_person_reader
 from data_designer.engine.sampling_gen.entities.person import load_person_data_sampler
-from data_designer.engine.sampling_gen.errors import DatasetNotAvailableForLocaleError
+from data_designer.engine.sampling_gen.errors import DatasetNotAvailableForLocaleError, ManagedDatasetGeneratorError
 
 
 @pytest.fixture
@@ -128,6 +128,7 @@ def test_load_person_data_sampler_invalid_locale() -> None:
         ("de_DE", ["Weiblich", "Männlich"]),
         ("es_SV", ["Femenino", "Masculino"]),
         ("ja_JP", ["女", "男"]),
+        ("ja_JP", ["女性", "男性"]),
         ("pt_BR", ["Feminino", "Masculino"]),
         ("vi_VN", ["Nữ", "Nam"]),
         ("en_IN", ["Female", "Male"]),
@@ -170,3 +171,27 @@ def test_project_available_columns_and_filter_on_omitted_column(tmp_path: Path) 
     result = generator.generate_samples(size=2, evidence={"persona": "A"}, columns=["age", "İD", "middle_name"])
 
     assert result.to_dict(orient="list") == {"AGE": [30], "İD": [1]}
+
+
+@pytest.mark.parametrize("root_exists", [True, False])
+def test_missing_local_finance_dataset_reports_selected_download(tmp_path: Path, root_exists: bool) -> None:
+    asset_root = tmp_path / "managed-assets"
+    if root_exists:
+        asset_root.mkdir()
+    reader = create_person_reader(str(asset_root))
+    generator = load_person_data_sampler(reader, "ja_JP", "finance")
+    with pytest.raises(ManagedDatasetGeneratorError) as failure:
+        generator.generate_samples()
+    assert str(asset_root / "datasets" / "ja_JP_finance.parquet") in str(failure.value)
+    assert "data-designer download personas --locale ja_JP --domain finance" in str(failure.value)
+    assert asset_root.exists() is root_exists
+
+
+def test_custom_reader_error_preserves_original_cause(stub_reader: Mock) -> None:
+    cause = OSError("storage query failed")
+    stub_reader.execute.side_effect = cause
+    generator = load_person_data_sampler(stub_reader, "ja_JP", "finance")
+    with pytest.raises(OSError) as failure:
+        generator.generate_samples()
+    stub_reader.get_dataset_uri.assert_called_once_with("ja_JP_finance")
+    assert failure.value is cause

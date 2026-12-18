@@ -43,10 +43,17 @@ conversion follows rounding. Constraints that become unsatisfiable after roundin
 `PeopleGen` (abstract) → `PeopleGenFaker` (Faker-based) provides locale-aware person data:
 
 - **Faker integration** — generates names, addresses, and base attributes by locale
-- **Managed datasets** — for locales in `LOCALES_WITH_MANAGED_DATASETS`, uses pre-built datasets via `ManagedDatasetGenerator` for higher quality and consistency
+- **Managed datasets** — the persona catalog in `data-designer-config` resolves a locale and optional domain to one dataset. `ManagedDatasetGenerator` samples its rows.
 - **Derived fields** — `Person` entity computes birth dates, emails, phone numbers, national IDs with locale-specific behavior (e.g., US-only SSN format)
 
-`PersonReader` on `ResourceProvider` loads managed person datasets when person samplers are used.
+Default and conditional person parameters resolve their datasets independently. The cache key includes the dataset identifier and `with_synthetic_personas`, so two columns can sample different Japanese populations in one recipe. The sampler retains the original `ja_JP` locale for Japanese value normalization and for the returned record.
+
+| Person parameters | Call to the injected loader | Call from the built-in loader to the configured `PersonReader` |
+| --- | --- | --- |
+| `locale="ja_JP"` | `loader(locale="ja_JP")` | `reader.get_dataset_uri("ja_JP")` |
+| `locale="ja_JP", domain="finance"` | `loader(locale="ja_JP", domain="finance")` | `reader.get_dataset_uri("ja_JP_finance")` |
+
+The default local reader resolves each identifier to `datasets/<identifier>.parquet` under the managed-assets root. Injected generators receive `generate_samples(size, evidence)`. Evidence contains row filters such as age or income. Dataset selection happens before this call. The sampler projects the default fields and the requested narratives into the output. Filters can also reference an available source field omitted from that projection.
 
 ### SamplerColumnGenerator
 

@@ -5,23 +5,22 @@ from __future__ import annotations
 
 import logging
 import random
-from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING
 
-from data_designer.config.utils.constants import LOCALES_WITH_MANAGED_DATASETS
 from data_designer.engine.column_generators.generators.base import FromScratchColumnGenerator, GenerationStrategy
 from data_designer.engine.context import format_row_group_tag
 from data_designer.engine.dataset_builders.multi_column_configs import SamplerMultiColumnConfig
 from data_designer.engine.errors import DataDesignerRuntimeError
 from data_designer.engine.processing.utils import concat_datasets
-from data_designer.engine.resources.managed_dataset_generator import ManagedDatasetGenerator
 from data_designer.engine.sampling_gen.data_sources.sources import SamplerType
 from data_designer.engine.sampling_gen.entities.person import load_person_data_sampler
 from data_designer.engine.sampling_gen.generator import DatasetGenerator as SamplingDatasetGenerator
 
 if TYPE_CHECKING:
     import pandas as pd
+
+    from data_designer.engine.sampling_gen.people_gen import PersonGeneratorLoader
 
 logger = logging.getLogger(__name__)
 
@@ -41,11 +40,10 @@ class SamplerColumnGenerator(FromScratchColumnGenerator[SamplerMultiColumnConfig
 
     @property
     def _needs_person_generator(self) -> bool:
-        columns = [c for c in self.config.columns if c.sampler_type == SamplerType.PERSON]
-        return any(c.params.locale in LOCALES_WITH_MANAGED_DATASETS for c in columns)
+        return any(column.sampler_type == SamplerType.PERSON for column in self.config.columns)
 
     @property
-    def _person_generator_loader(self) -> Callable[[bool], ManagedDatasetGenerator]:
+    def _person_generator_loader(self) -> PersonGeneratorLoader:
         if (person_reader := self.resource_provider.person_reader) is None:
             raise DataDesignerRuntimeError(
                 "Cannot perform person generation because no PersonReader has been configured. "

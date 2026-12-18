@@ -27,30 +27,40 @@ NGC_CLI_INSTALL_URL = "https://org.ngc.nvidia.com/setup/installers/cli"
 class DownloadController:
     """Controller for asset download workflows."""
 
-    def __init__(self, config_dir: Path):
+    def __init__(self, config_dir: Path) -> None:
         self.config_dir = config_dir
         self.persona_repository = PersonaRepository()
         self.service = DownloadService(config_dir, self.persona_repository)
 
-    def list_personas(self) -> None:
+    def list_personas(self, domain: str | None = None) -> bool:
         """List available persona datasets and their sizes."""
         print_header("Available Nemotron-Persona Datasets")
         console.print()
 
-        available_locales = self.persona_repository.list_all()
+        available_locales = self.persona_repository.list_all(domain)
 
-        print_text("📦 Available locales:")
+        if not available_locales:
+            print_error(f"No persona datasets are published for domain {domain!r}")
+            return False
+        print_text(f"📦 Available locales for {domain}:" if domain else "📦 Available locales:")
         console.print()
 
         for locale in available_locales:
-            already_downloaded = self.service.is_locale_downloaded(locale.code)
+            already_downloaded = self.service.is_locale_downloaded(locale.code, domain)
             status = " (downloaded)" if already_downloaded else ""
             print_text(f"  • {locale.code}: {locale.size}{status}")
 
         console.print()
         print_info(f"Total: {len(available_locales)} datasets available")
+        if domain is None:
+            for name in sorted({entry.domain for entry in self.persona_repository.list_pairs() if entry.domain}):
+                print_info(f"Try: data-designer download personas --list --domain {name}")
 
-    def run_personas(self, locales: list[str] | None, all_locales: bool, dry_run: bool = False) -> None:
+        return True
+
+    def run_personas(
+        self, locales: list[str] | None, all_locales: bool, dry_run: bool = False, domain: str | None = None
+    ) -> bool:
         """Main entry point for persona dataset downloads.
 
         Args:
@@ -65,44 +75,47 @@ class DownloadController:
 
         # Check NGC CLI availability (skip checking in dry run mode)
         if not dry_run and not check_ngc_cli_with_instructions():
-            return
+            return False
 
         if not dry_run:
             try:
                 self.service.ensure_ngc_config_exists()
             except NgcConfigError as e:
                 print_error(str(e))
-                return
+                return False
 
         # Determine which locales to download
-        selected_locales = self._determine_locales(locales, all_locales)
+        selected_locales = self._determine_locales(locales, all_locales, domain)
 
+        if selected_locales is None:
+            return False
         if not selected_locales:
             print_info("No locales selected")
-            return
+            return True
 
         # Show what will be downloaded
         console.print()
         action = "Would download" if dry_run else "Will download"
         print_text(f"📦 {action} {len(selected_locales)} Nemotron-Persona dataset(s):")
         for locale_code in selected_locales:
-            locale = self.persona_repository.get_by_code(locale_code)
-            already_downloaded = self.service.is_locale_downloaded(locale_code)
+            locale = self.persona_repository.get_by_code(locale_code, domain)
+            already_downloaded = self.service.is_locale_downloaded(locale_code, domain)
             status = " - already exists, will update" if already_downloaded else ""
             size = locale.size if locale else "unknown"
-            print_text(f"  • {locale_code} ({size}){status}")
+            label = f"{locale_code} / {domain}" if domain else locale_code
+            print_text(f"  • {label} ({size}){status}")
 
         console.print()
 
         # In dry run mode, exit here
         if dry_run:
             print_info("Dry run complete - no files were downloaded")
-            return
+            return True
 
         # Confirm download
         if not confirm_action("Proceed with download?", default=True):
             print_info("Download cancelled")
-            return
+            return True
 
         # Download each locale
         console.print()
@@ -110,10 +123,11 @@ class DownloadController:
         failed = []
 
         for locale in selected_locales:
-            if self._download_locale(locale):
-                successful.append(locale)
+            label = f"{locale} / {domain}" if domain else locale
+            if self._download_locale(locale, domain):
+                successful.append(label)
             else:
-                failed.append(locale)
+                failed.append(label)
 
         # Summary
         console.print()
@@ -124,7 +138,11 @@ class DownloadController:
         if failed:
             print_error(f"Failed to download {len(failed)} dataset(s): {', '.join(failed)}")
 
-    def _determine_locales(self, locales: list[str] | None, all_locales: bool) -> list[str]:
+        return not failed
+
+    def _determine_locales(
+        self, locales: list[str] | None, all_locales: bool, domain: str | None = None
+    ) -> list[str] | None:
         """Determine which locales to download based on user input.
 
         Args:
@@ -134,25 +152,28 @@ class DownloadController:
         Returns:
             List of locale codes to download
         """
-        available_locales = self.service.get_available_locales()
-
-        # If --all flag is set, return all locales
-        if all_locales:
-            return list(available_locales.keys())
+        available_locales = self.service.get_available_locales(domain)
+        if not available_locales:
+            print_error(f"No persona datasets are published for domain {domain!r}")
+            return None
 
         # If locales specified via flags, validate and return them
         if locales:
             invalid_locales = [loc for loc in locales if loc not in available_locales]
             if invalid_locales:
-                print_error(f"Invalid locale(s): {', '.join(invalid_locales)}")
+                scope = f" for domain {domain!r}" if domain else ""
+                print_error(f"Invalid locale(s){scope}: {', '.join(invalid_locales)}")
                 print_info(f"Available locales: {', '.join(available_locales.keys())}")
-                return []
-            return locales
+                return None
+            if not all_locales:
+                return locales
+        if all_locales:
+            return list(available_locales)
 
         # Interactive multi-select
-        return self._select_locales_interactive(available_locales)
+        return self._select_locales_interactive(available_locales, domain)
 
-    def _select_locales_interactive(self, available_locales: dict[str, str]) -> list[str]:
+    def _select_locales_interactive(self, available_locales: dict[str, str], domain: str | None = None) -> list[str]:
         """Interactive multi-select for locales.
 
         Args:
@@ -162,7 +183,8 @@ class DownloadController:
             List of selected locale codes
         """
         console.print()
-        print_text("Select locales you want to download:")
+        scope = f" for domain {domain!r}" if domain else ""
+        print_text(f"Select locales you want to download{scope}:")
         console.print()
 
         selected = select_multiple_with_arrows(
@@ -174,7 +196,7 @@ class DownloadController:
 
         return selected if selected else []
 
-    def _download_locale(self, locale: str) -> bool:
+    def _download_locale(self, locale: str, domain: str | None = None) -> bool:
         """Download a single locale using NGC CLI.
 
         Args:
@@ -184,30 +206,31 @@ class DownloadController:
             True if download succeeded, False otherwise
         """
         # Print header before download (NGC CLI will show its own progress)
-        print_text(f"📦 Downloading Nemotron-Persona dataset for {locale}...")
+        label = f"{locale} / {domain}" if domain else locale
+        print_text(f"📦 Downloading Nemotron-Persona dataset for {label}...")
         console.print()
 
         try:
-            self.service.download_persona_dataset(locale)
+            self.service.download_persona_dataset(locale, domain)
             console.print()
-            print_success(f"✓ Downloaded Nemotron-Persona dataset for {locale}")
+            print_success(f"✓ Downloaded Nemotron-Persona dataset for {label}")
             return True
 
         except subprocess.CalledProcessError as e:
             console.print()
-            print_error(f"✗ Failed to download Nemotron-Persona dataset for {locale}")
+            print_error(f"✗ Failed to download Nemotron-Persona dataset for {label}")
             print_error(f"NGC CLI error: {e}")
             return False
 
         except NgcConfigError as e:
             console.print()
-            print_error(f"✗ Failed to download Nemotron-Persona dataset for {locale}")
+            print_error(f"✗ Failed to download Nemotron-Persona dataset for {label}")
             print_error(str(e))
             return False
 
         except Exception as e:
             console.print()
-            print_error(f"✗ Failed to download Nemotron-Persona dataset for {locale}")
+            print_error(f"✗ Failed to download Nemotron-Persona dataset for {label}")
             print_error(f"Unexpected error: {e}")
             return False
 

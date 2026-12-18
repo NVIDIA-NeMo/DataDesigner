@@ -611,3 +611,40 @@ def test_closure_captured_state_is_a_known_limitation() -> None:
     assert fn_a.__qualname__ == fn_b.__qualname__
 
     assert _compute_hash(_make_custom_config(fn_a)) == _compute_hash(_make_custom_config(fn_b))
+
+
+@pytest.mark.parametrize("default", [{}, {"domain": None}])
+@pytest.mark.parametrize("conditional", [{}, {"domain": None}])
+def test_person_unset_domain_preserves_historical_hash(
+    default: dict[str, str | None], conditional: dict[str, str | None]
+) -> None:
+    config = _person_domain_recipe(default, conditional)
+    # Version 2 fingerprint captured before PersonSamplerParams supported a domain.
+    assert config.fingerprint() == {
+        "config_hash": "sha256:b67eb094d6e2b7adb5638d81af3dc16fea43c009379d312fe64997443139c0cb",
+        "config_hash_algo": "sha256",
+        "config_hash_version": 2,
+    }
+
+
+def test_selected_person_domain_affects_fingerprint_in_each_branch() -> None:
+    configs = [
+        _person_domain_recipe({}, {}),
+        _person_domain_recipe({"domain": "finance"}, {}),
+        _person_domain_recipe({}, {"domain": "finance"}),
+    ]
+    assert len({_compute_hash(config) for config in configs}) == 3
+
+
+def _person_domain_recipe(default: dict[str, str | None], conditional: dict[str, str | None]) -> DataDesignerConfig:
+    return DataDesignerConfig(
+        columns=[
+            SamplerColumnConfig(name="population", sampler_type="category", params={"values": ["local", "visitor"]}),
+            SamplerColumnConfig(
+                name="person",
+                sampler_type="person",
+                params={"locale": "ja_JP", **default},
+                conditional_params={'population == "visitor"': {"locale": "ja_JP", "sex": "Female", **conditional}},
+            ),
+        ]
+    )

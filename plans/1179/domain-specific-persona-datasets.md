@@ -1,7 +1,7 @@
 ---
 date: 2026-12-09
 issue: 1179
-status: proposal
+status: in-progress
 ---
 
 # Plan: Domain-specific persona datasets
@@ -83,6 +83,10 @@ Have `agent state persona-datasets` and `agent context` report the domain and in
 - Add the finance download example to `data-designer download personas --help`. Document `domain` on `PersonSamplerParams`, including that omitting it selects the general dataset. [CLI command](../../packages/data-designer/src/data_designer/cli/commands/download.py) · [Sampler parameter reference](../../packages/data-designer-config/src/data_designer/config/sampler_params.py)
 - Update the dataset-building skill’s person-sampling reference with the domain-aware schema inspection command so recipe authors can see the fields available in the selected file. [Skill reference](../../skills/data-designer/references/person-sampling.md)
 - Document dataset selection and the loader/reader contract in the sampling architecture guide. Update the agent introspection guide with a general and finance row, showing the domain, download estimate and independent installation status in `agent state persona-datasets` and `agent context`. [Sampling architecture](../../architecture/sampling.md) · [Agent introspection architecture](../../architecture/agent-introspection.md)
+
+## Implementation status
+
+The implementation uses the catalog's filename stem throughout installation, sampling and discovery. Local Parquet fixtures cover both install orders and a recipe that samples general and finance Japanese people together. The finance example in the Person Sampling guide also runs against a local fixture. The release checklist below tracks verification against the publisher's first renamed file. [Reviewed plan PR](https://github.com/NVIDIA-NeMo/DataDesigner/pull/1213)
 
 ## NGC release coordination
 

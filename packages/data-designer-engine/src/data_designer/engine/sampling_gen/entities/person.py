@@ -7,7 +7,7 @@ import random
 from datetime import date, timedelta
 from typing import Any, Literal, TypeAlias
 
-from data_designer.config.utils.constants import LOCALES_WITH_MANAGED_DATASETS
+from data_designer.config.persona_datasets import get_persona_dataset
 from data_designer.engine.resources.managed_dataset_generator import ManagedDatasetGenerator
 from data_designer.engine.resources.person_reader import PersonReader
 from data_designer.engine.sampling_gen.entities.dataset_based_person_fields import (
@@ -89,7 +89,20 @@ def generate_phone_number(locale: str, age: int, postcode: str | None, style: st
     return PhoneNumber.generate().format(style=style)
 
 
-def generate_and_insert_derived_fields(person_record: dict[str, Any]) -> dict[str, str | None]:
+def get_person_field_groups(locale: str, domain: str | None = None) -> tuple[list[str], list[str]]:
+    """Return the default and opt-in output fields for a managed person dataset."""
+    dataset = get_persona_dataset(locale, domain)
+    default_fields = list(dict.fromkeys([*PII_FIELDS, *dataset.default_fields]))
+    persona_fields = list(dict.fromkeys([*PERSONA_FIELDS, *dataset.persona_fields]))
+    return default_fields, persona_fields
+
+
+def generate_and_insert_derived_fields(
+    person_record: dict[str, Any],
+    *,
+    default_fields: frozenset[str] = frozenset(PII_FIELDS),
+    persona_fields: frozenset[str] = frozenset(PERSONA_FIELDS),
+) -> dict[str, Any]:
     _verify_required_fields(person_record)
     birth_date = convert_age_to_birth_date(person_record.get("age"))
     person_record.update(
@@ -120,17 +133,21 @@ def generate_and_insert_derived_fields(person_record: dict[str, Any]) -> dict[st
         person_record.update({"state": state})
 
     return {
-        **{k: v for k, v in person_record.items() if k in PII_FIELDS},
-        **{k: v for k, v in person_record.items() if k in ["state", "phone_number", "email_address", "national_id"]},
-        **{k: v for k, v in person_record.items() if k in PERSONA_FIELDS},
+        **{key: value for key, value in person_record.items() if key in default_fields},
+        **{key: value for key, value in person_record.items() if key in persona_fields},
     }
 
 
-def load_person_data_sampler(reader: PersonReader, locale: str) -> ManagedDatasetGenerator:
-    if locale not in LOCALES_WITH_MANAGED_DATASETS:
-        raise DatasetNotAvailableForLocaleError(f"Locale {locale} is not supported by the managed dataset generator.")
-
-    return ManagedDatasetGenerator(reader=reader, locale=locale)
+def load_person_data_sampler(reader: PersonReader, locale: str, domain: str | None = None) -> ManagedDatasetGenerator:
+    try:
+        dataset = get_persona_dataset(locale, domain)
+    except ValueError as exc:
+        if domain is None:
+            raise DatasetNotAvailableForLocaleError(
+                f"Locale {locale} is not supported by the managed dataset generator."
+            ) from exc
+        raise DatasetNotAvailableForLocaleError(str(exc)) from exc
+    return ManagedDatasetGenerator(reader=reader, locale=locale, dataset=dataset)
 
 
 def _verify_required_fields(person_record: dict[str, Any]) -> None:
