@@ -1614,7 +1614,7 @@ def test_build_if_possible_starts_fresh_when_keep_template_scalar_strings_change
 
 
 @pytest.mark.parametrize("preserve", [False, True])
-def test_plugin_output_normalization_respects_processor_drops(stub_resource_provider, preserve):
+def test_plugin_output_normalization_respects_processor_drops(stub_resource_provider: Mock, preserve: bool) -> None:
     config = DataDesignerConfigBuilder()
     for name in ("id", "optional"):
         config.add_column(SamplerColumnConfig(name=name, sampler_type="uuid", params=UUIDSamplerParams()))
@@ -1633,8 +1633,12 @@ def test_plugin_output_normalization_respects_processor_drops(stub_resource_prov
 @pytest.mark.parametrize("resume", [ResumeMode.ALWAYS, ResumeMode.IF_POSSIBLE])
 @pytest.mark.parametrize("initially_sharded", [False, True])
 def test_resume_checks_sharded_plugin_columns(
-    stub_resource_provider, simple_builder, tmp_path, resume, initially_sharded
-):
+    stub_resource_provider: Mock,
+    simple_builder: DatasetBuilder,
+    tmp_path: Path,
+    resume: ResumeMode,
+    initially_sharded: bool,
+) -> None:
     columns = (("id", "optional"),)
     stub_resource_provider.run_config._sharded_plugin_columns = columns if initially_sharded else ()
     original = simple_builder.build(num_records=2)

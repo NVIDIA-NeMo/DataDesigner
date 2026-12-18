@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from datetime import datetime
 from decimal import Decimal
@@ -96,6 +97,23 @@ def test_nested_null_side_effect_survives_parquet_read(tmp_path: Path, counts: t
     assert restored.attrs[JSON_STORAGE_RUN_KEY] == plan.model_dump()
     assert list(restored.columns) == list(frame.columns)
     assert original["side_effect"].to_pylist() == values
+
+
+@pytest.mark.parametrize("list_type", [pa.list_, pa.large_list])
+def test_parquet_normalizes_fixed_size_lists_with_and_without_nulls(list_type: Callable) -> None:
+    pair = pa.list_(pa.uint64(), 2)
+    dtype = list_type(pa.struct([("ids", pair), ("other", pair)]))
+    values = [[{"ids": [2**64 - 1, None], "other": [1, None]}, {"ids": None, "other": [2, 3]}], []]
+    frame = pd.DataFrame({"records": pd.array(values, dtype=pd.ArrowDtype(dtype))})
+
+    table = encode_storage_table(frame, JsonStoragePlan())
+
+    stored = pa.list_(pa.uint64())
+    assert table.schema.field("records").type == list_type(pa.struct([("ids", stored), ("other", stored)]))
+    stream = io.BytesIO()
+    pq.write_table(table, stream)
+    assert pq.read_table(stream)["records"].to_pylist() == values
+    assert frame["records"].dtype == pd.ArrowDtype(dtype)
 
 
 def test_multiple_nested_fields_round_trip_without_mutation() -> None:
@@ -559,6 +577,22 @@ def test_native_nan_siblings_keep_pandas_null_semantics(mixed: bool) -> None:
         expected.append({"arguments": {"x": 2}, "native": 1.0})
     assert restored == expected
     assert pd.isna(frame.iloc[0]["payload"]["native"])
+
+
+def test_editing_a_native_sibling_keeps_new_fields_and_fractional_values() -> None:
+    plan = JsonStoragePlan(columns={"record": [["tag"]]})
+    source = pa.table(
+        {
+            "record": pa.array(
+                [{"id": 2**64 - 1, "tag": '"ok"'}], type=pa.struct([("id", pa.uint64()), ("tag", pa.string())])
+            )
+        }
+    ).replace_schema_metadata({JSON_STORAGE_METADATA_KEY: plan.model_dump_json().encode()})
+    logical = decode_storage_table(source)
+    logical.at[0, "record"] = {"id": 2.5, "tag": {"ok": True}, "added": "new"}
+    encoded = encode_storage_table(logical, plan)
+    assert encoded.schema.field("record").type.field("id").type == pa.float64()
+    assert decode_storage_table(encoded).to_dict("records") == logical.to_dict("records")
 
 
 def test_native_null_normalization_does_not_relax_annotated_json_values() -> None:

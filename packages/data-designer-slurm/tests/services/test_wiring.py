@@ -423,14 +423,20 @@ def test_production_wiring_dry_run_resolves_and_renders_without_submission(
 
 
 @pytest.mark.parametrize("external_run", ("hosted-only",), indirect=True)
-def test_hosted_only_planning_needs_no_gpu_discovery_or_registered_images(
+@pytest.mark.parametrize("qos", ["cpu-short", None], ids=["override", "clear"])
+def test_hosted_only_cpu_run_and_retry_use_submission_qos(
     hosted_settings: Path,
     tmp_path: Path,
     profile_catalog: SlurmProfileCatalog,
     external_run: DataDesignerSlurmConfig,
+    qos: str | None,
 ) -> None:
-    profile = _profile(tmp_path, profile_catalog).model_copy(update={"gpus_per_node": "auto"})
-    launcher = _Launcher()
+    profile = _profile(tmp_path, profile_catalog)
+    scheduler = profile.scheduler.model_copy(update={"qos": "gpu-normal"})
+    profile = profile.model_copy(update={"gpus_per_node": "auto", "scheduler": scheduler})
+    submission = external_run.submission.model_copy(update={"partition": "cpu", "qos": qos})
+    external_run = external_run.model_copy(update={"submission": submission})
+    launcher = _Launcher(submission_job_ids=(42, 43))
     service = create_slurm_run_service(
         profile=profile,
         launcher=launcher,
@@ -441,8 +447,26 @@ def test_hosted_only_planning_needs_no_gpu_discovery_or_registered_images(
     assert plan.resolved_gpus_per_node == 0
     assert plan.deployments == ()
     result = service.execute(external_run, source_root=tmp_path, dry_run=True)
-    assert "#SBATCH --gres=none" in result.batch_script
     assert launcher.submissions == []
+
+    service.execute(external_run, source_root=tmp_path)
+    launcher.accounting_entries = (
+        SlurmAccountingEntry(
+            job_identity=SchedulerIdentity(array_job_id=42, array_task_id=0),
+            state=SchedulerState.FAILED,
+            process_exit_code=SlurmProcessExitCode(exit_status=1, termination_signal=0),
+        ),
+    )
+    preview = service.retry("run-hosted", resume="if_possible", dry_run=True)
+    service.retry("run-hosted", resume="if_possible")
+
+    assert len(launcher.submissions) == 2
+    for script in (result.batch_script, preview.batch_script, *launcher.submissions):
+        assert script is not None
+        assert "#SBATCH --gres=none" in script
+        assert "#SBATCH --partition=cpu\n" in script
+        qos_directives = [line for line in script.splitlines() if line.startswith("#SBATCH --qos")]
+        assert qos_directives == ([] if qos is None else [f"#SBATCH --qos={qos}"])
 
 
 def test_missing_srun_fails_before_submission(
@@ -1390,6 +1414,7 @@ def test_production_retry_dry_run_and_submission_are_sparse_and_idempotent(
         update={
             "array_tasks": authored_run_single.array_tasks.model_copy(update={"count": 2}),
             "invocation": authored_run_single.invocation.model_copy(update={"resume": "if_possible"}),
+            "submission": authored_run_single.submission.model_copy(update={"qos": "short"}),
         }
     )
     _register_images(tmp_path, authored, single_node_plan)
@@ -1430,11 +1455,13 @@ def test_production_retry_dry_run_and_submission_are_sparse_and_idempotent(
     assert preview.effective_resume_mode == "never"
     assert preview.batch_script is not None
     assert "#SBATCH --array=0" in preview.batch_script
+    assert "#SBATCH --qos=short\n" in preview.batch_script
     assert submitted.state == "submitted"
     assert submitted.job_id == 43
     assert submitted.shard_ids == ("shard-00000",)
     assert repeated == submitted
     assert len(launcher.submissions) == 2
+    assert all("#SBATCH --qos=short\n" in script for script in launcher.submissions)
     assert launcher.exported_environments == [
         {"SLURM_EXPORT_ENV": "ALL", "NEMO_DEPLOYMENT_TYPE": expected_deployment_type},
         {"SLURM_EXPORT_ENV": "ALL", "NEMO_DEPLOYMENT_TYPE": expected_deployment_type},

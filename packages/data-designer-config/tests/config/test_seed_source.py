@@ -67,6 +67,24 @@ def test_local_source_from_dataframe(tmp_path: Path) -> None:
     lazy.pd.testing.assert_frame_equal(df, lazy.pd.read_parquet(filepath))
 
 
+def test_local_source_preserves_required_sibling_of_nested_fixed_size_lists(tmp_path: Path) -> None:
+    dtype = lazy.pa.struct(
+        [
+            lazy.pa.field("pairs", lazy.pa.list_(lazy.pa.list_(lazy.pa.int64(), 2))),
+            lazy.pa.field("label", lazy.pa.string(), nullable=False),
+        ]
+    )
+    rows = [{"pairs": [[2**53 + 1, 2]], "label": "a"}, None]
+    frame = lazy.pd.DataFrame({"record": lazy.pd.array(rows, dtype=lazy.pd.ArrowDtype(dtype))})
+    path = tmp_path / "seed.parquet"
+
+    LocalFileSeedSource.from_dataframe(frame, str(path))
+
+    table = lazy.pq.read_table(path)
+    assert table["record"].to_pylist() == rows
+    assert not table.schema.field("record").type.field("label").nullable
+
+
 def test_local_seed_source_caches_runtime_path_across_cwd_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

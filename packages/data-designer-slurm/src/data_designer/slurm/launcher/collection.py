@@ -32,13 +32,15 @@ def render_collection_script(
         collection_plan.collection_id,
     )
     collection_plan_path = posixpath.join(collection_root, "plan.json")
+    image_build = resolved_plan.selected_profile.profile.image_build
     memory = resolved_plan.submission.memory
     memory_directives = () if memory is None else (("mem", memory),)
     directives = render_batch_directives(
         (
             ("job-name", collection_plan.submission_job_name),
             ("account", resolved_plan.submission.account),
-            ("partition", resolved_plan.selected_profile.profile.image_build.partition),
+            ("partition", image_build.partition),
+            ("qos", image_build.qos),
             ("nodes", "1"),
             ("ntasks", "1"),
             ("cpus-per-task", str(resolved_plan.client.authored.cpus)),

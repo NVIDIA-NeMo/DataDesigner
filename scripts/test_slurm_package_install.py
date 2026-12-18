@@ -367,6 +367,7 @@ with TemporaryDirectory() as temporary_directory:
             result = service.execute(load_run_config(examples / name), source_root=examples, dry_run=True)
             assert result.state == "dry_run"
             assert result.batch_script is not None
+            assert "#SBATCH --qos=gpu-normal" in result.batch_script.splitlines()
     assert launcher.method_calls == []
     profile_file = root / "profile.yml"
     profile_init_result = CliRunner().invoke(

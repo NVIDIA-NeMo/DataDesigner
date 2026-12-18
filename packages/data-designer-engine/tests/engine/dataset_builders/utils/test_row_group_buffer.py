@@ -63,6 +63,18 @@ def test_update_batch() -> None:
     assert mgr.get_row(0, 2) == {"col_a": "z"}
 
 
+def test_typed_seed_column_follows_row_selection_and_processor_replacement(tmp_path: Path) -> None:
+    manager = RowGroupBufferManager(ArtifactStorage(artifact_path=tmp_path))
+    manager.init_row_group(0, 3)
+    manager.update_batch(0, "id", [2**63 + 1, None, 1], dtype=lazy.pd.ArrowDtype(lazy.pa.uint64()))
+    frame = manager.get_dataframe(0, row_indices=[1, 0])
+    assert frame.to_dict("records") == [{"id": None}, {"id": 2**63 + 1}]
+    assert frame.index.tolist() == [1, 0]
+
+    manager.replace_dataframe(0, lazy.pd.DataFrame({"id": ["updated", "by", "processor"]}))
+    assert manager.get_dataframe(0)["id"].tolist() == ["updated", "by", "processor"]
+
+
 def test_get_dataframe_excludes_dropped() -> None:
     mgr = RowGroupBufferManager(_mock_artifact_storage())
     mgr.init_row_group(0, 3)
@@ -146,6 +158,7 @@ def test_checkpoint_preserves_omitted_and_all_nan_plugin_outputs() -> None:
         storage, plugin_columns=(("score", "score"), ("dropped", "dropped", "missing", "optional"))
     )
     mgr.init_row_group(0, 2)
+    mgr.update_batch(0, "id", [2**63 + 1, None], dtype=lazy.pd.ArrowDtype(lazy.pa.uint64()))
     mgr.update_batch(0, "optional", [float("nan"), float("nan")])
     mgr.update_batch(0, "score", [float("nan"), 0.5])
     mgr.update_batch(0, "native", [float("nan"), float("nan")])
@@ -154,7 +167,8 @@ def test_checkpoint_preserves_omitted_and_all_nan_plugin_outputs() -> None:
 
     frame = storage.write_batch_to_parquet_file.call_args.kwargs["dataframe"]
     table = lazy.pa.Table.from_pandas(frame, preserve_index=False)
-    assert table.column_names == ["native", "score", "missing", "optional"]
+    assert table.column_names == ["id", "native", "score", "missing", "optional"]
+    assert table.column("id").to_pylist() == [2**63 + 1, None]
     assert table.column("missing").type == lazy.pa.null()
     assert table.column("optional").type == lazy.pa.null()
     assert table.column("score").to_pylist() == [None, 0.5]

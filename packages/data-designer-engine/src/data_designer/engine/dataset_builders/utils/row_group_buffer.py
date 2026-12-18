@@ -7,7 +7,9 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+import data_designer.lazy_heavy_imports as lazy
 from data_designer.config.utils.storage_encoding import create_logical_dataframe
+from data_designer.config.utils.storage_schema import JSON_SEED_FIELD_TYPES_ATTR
 from data_designer.engine.dataset_builders.utils.skip_tracker import strip_skip_metadata_from_records
 from data_designer.engine.processing.utils import dataframe_to_records
 
@@ -37,6 +39,8 @@ class RowGroupBufferManager:
         plugin_columns: tuple[tuple[str, ...], ...] = (),
     ) -> None:
         self._buffers: dict[int, list[dict]] = {}
+        self._column_dtypes: dict[int, dict[str, pd.ArrowDtype]] = {}
+        self._json_seed_field_types: dict[int, dict[str, str]] = {}
         self._row_group_sizes: dict[int, int] = {}
         self._dropped: dict[int, set[int]] = {}
         self._artifact_storage = artifact_storage
@@ -48,19 +52,37 @@ class RowGroupBufferManager:
         """Allocate a buffer for *row_group* with *size* empty rows."""
         self._buffers[row_group] = [{} for _ in range(size)]
         self._row_group_sizes[row_group] = size
+        self._column_dtypes[row_group] = {}
+        self._json_seed_field_types[row_group] = {}
         self._dropped.setdefault(row_group, set())
 
     def update_cell(self, row_group: int, row_index: int, column: str, value: Any) -> None:
         """Write a single cell value. Thread-safe within the asyncio event loop."""
         self._buffers[row_group][row_index][column] = value
 
-    def update_batch(self, row_group: int, column: str, values: list[Any]) -> None:
+    def update_batch(
+        self,
+        row_group: int,
+        column: str,
+        values: list[Any],
+        *,
+        dtype: object = None,
+        json_seed_field_type: str | None = None,
+    ) -> None:
         """Write a full column for all rows in a row group."""
         buf = self._buffers[row_group]
         if len(values) != len(buf):
             raise ValueError(
                 f"update_batch received {len(values)} values but row group {row_group} has {len(buf)} rows."
             )
+        if isinstance(dtype, lazy.pd.ArrowDtype):
+            self._column_dtypes[row_group][column] = dtype
+        else:
+            self._column_dtypes[row_group].pop(column, None)
+        if json_seed_field_type:
+            self._json_seed_field_types[row_group][column] = json_seed_field_type
+        else:
+            self._json_seed_field_types[row_group].pop(column, None)
         for ri, val in enumerate(values):
             buf[ri][column] = val
 
@@ -84,20 +106,25 @@ class RowGroupBufferManager:
             rows = [row for i, row in enumerate(buffer) if i not in dropped]
         else:
             rows = [buffer[i] for i in row_indices]
-        df = create_logical_dataframe(
-            strip_skip_metadata_from_records(rows), list(self._artifact_storage.json_storage.columns), index=row_indices
+        frame = create_logical_dataframe(
+            strip_skip_metadata_from_records(rows),
+            list(self._artifact_storage.json_storage.columns),
+            index=row_indices,
+            column_dtypes=self._column_dtypes[row_group],
         )
-        if plugin_columns and len(df):
+        if plugin_columns and len(frame):
             # A plugin may omit an optional side effect on every row in a shard.
             outputs = dict.fromkeys(
-                name for group in plugin_columns for name in group if name != group[0] or name in df
+                name for group in plugin_columns for name in group if name != group[0] or name in frame
             )
-            other = [name for name in df if name not in outputs]
-            df = df.reindex(columns=[*other, *outputs])
+            other = [name for name in frame if name not in outputs]
+            frame = frame.reindex(columns=[*other, *outputs])
             for name in outputs:
-                if df[name].dtype.kind == "f" and df[name].isna().all():
-                    df[name] = None
-        return df
+                if frame[name].dtype.kind == "f" and frame[name].isna().all():
+                    frame[name] = None
+        if field_types := self._json_seed_field_types[row_group]:
+            frame.attrs[JSON_SEED_FIELD_TYPES_ATTR] = field_types.copy()
+        return frame
 
     def replace_dataframe(self, row_group: int, df: pd.DataFrame) -> None:
         """Replace the buffer for a row group from a DataFrame (non-dropped rows only).
@@ -106,6 +133,12 @@ class RowGroupBufferManager:
         """
         dropped = self._dropped.get(row_group, set())
         records = dataframe_to_records(df)
+        self._json_seed_field_types[row_group] = {
+            name: fields for name, fields in df.attrs.get(JSON_SEED_FIELD_TYPES_ATTR, {}).items() if name in df
+        }
+        self._column_dtypes[row_group] = {
+            col: dtype for col, dtype in df.dtypes.items() if isinstance(dtype, lazy.pd.ArrowDtype)
+        }
         buf_idx = 0
         for ri in range(self._row_group_sizes[row_group]):
             if ri in dropped:
@@ -127,6 +160,8 @@ class RowGroupBufferManager:
         self._buffers.pop(row_group, None)
         self._dropped.pop(row_group, None)
         self._row_group_sizes.pop(row_group, None)
+        self._column_dtypes.pop(row_group, None)
+        self._json_seed_field_types.pop(row_group, None)
 
     def checkpoint_row_group(
         self,

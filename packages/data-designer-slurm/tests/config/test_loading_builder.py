@@ -78,13 +78,32 @@ def test_builder_requires_complete_authored_intent() -> None:
 
 
 @pytest.mark.parametrize("suffix", [".json", ".yaml", ".yml"])
-def test_builder_write_config_round_trips_supported_formats(tmp_path: Path, suffix: str) -> None:
-    builder = _config_builder().with_array_tasks(count=2, shardable_plugin_column_types=["example-plugin"])
+@pytest.mark.parametrize(
+    "submission", [{}, {"qos": None}, {"qos": "on"}], ids=["inherit", "clear", "yaml-boolean-name"]
+)
+def test_builder_write_config_round_trips_supported_formats(
+    tmp_path: Path, suffix: str, submission: dict[str, str | None]
+) -> None:
+    builder = (
+        _config_builder()
+        .with_submission(**submission)
+        .with_array_tasks(count=2, shardable_plugin_column_types=["example-plugin"])
+    )
     path = tmp_path / f"run{suffix}"
 
     builder.write_config(path)
 
-    assert load_run_config(path) == builder.build()
+    config = load_run_config(path)
+    assert config == builder.build()
+    assert config.submission.model_dump(include={"qos"}) == submission
+
+
+def test_clearing_qos_changes_the_authored_digest() -> None:
+    builder = _config_builder()
+    inherited = builder.build()
+    cleared = builder.with_submission(qos=None).build()
+
+    assert cleared.compute_sha256() != inherited.compute_sha256()
 
 
 def test_benchmark_loader_round_trips_strict_config(

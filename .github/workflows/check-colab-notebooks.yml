@@ -5,10 +5,18 @@ on:
     branches: [ main ]
     paths:
       - 'docs/notebook_source/*.py'
+      - 'docs/scripts/generate_colab_notebooks.py'
+      - 'docs/scripts/tests/test_generate_colab_notebooks.py'
+      - '.github/workflows/check-colab-notebooks.yml'
+      - 'Makefile'
   pull_request:
     branches: [ main ]
     paths:
       - 'docs/notebook_source/*.py'
+      - 'docs/scripts/generate_colab_notebooks.py'
+      - 'docs/scripts/tests/test_generate_colab_notebooks.py'
+      - '.github/workflows/check-colab-notebooks.yml'
+      - 'Makefile'
   workflow_dispatch:
 
 permissions: {}
@@ -33,6 +41,9 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --frozen --only-group docs
+
+      - name: Test Colab notebook generation
+        run: make test-colab-notebooks
 
       - name: Get changed notebook sources
         id: changed
@@ -69,9 +80,8 @@ jobs:
 
       - name: Check for differences
         run: |
-          # Jupytext assigns random cell IDs, so ignore ID-only changes.
           git add -N docs/colab_notebooks/
-          MEANINGFUL_DIFF=$(git diff docs/colab_notebooks/ | grep -E '^[+-]' | grep -v '^---' | grep -v '^+++' | grep -vE '^[+-]\s*"id": "[0-9a-fA-F]+",?$' || true)
+          MEANINGFUL_DIFF=$(git diff docs/colab_notebooks/)
 
           if [ -n "$MEANINGFUL_DIFF" ]; then
             echo "❌ Colab notebooks are out of sync with source files"

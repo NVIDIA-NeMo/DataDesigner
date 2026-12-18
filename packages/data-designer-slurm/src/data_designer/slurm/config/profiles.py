@@ -32,6 +32,7 @@ class GpuRequestMode(str, Enum):
 class SchedulerProfile(AuthoredConfig):
     account: Identifier | None = None
     partition: PartitionSelection | None = None
+    qos: Identifier | None = Field(default=None, exclude_if=lambda value: value is None)
     mem_per_gpu: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*(?:K|M|G|T)$")] | None = None
     bin_path: str | None = None
 
@@ -48,6 +49,7 @@ class SchedulerProfile(AuthoredConfig):
 
 class ImageBuildProfile(AuthoredConfig):
     partition: Identifier
+    qos: Identifier | None = Field(default=None, exclude_if=lambda value: value is None)
     cpus_per_task: PositiveInt
     memory: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*(?:K|M|G|T)$")]
     time_limit: Annotated[str, StringConstraints(pattern=r"^[0-9]+:[0-5][0-9]:[0-5][0-9]$")]
