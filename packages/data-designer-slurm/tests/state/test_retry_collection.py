@@ -145,6 +145,37 @@ def test_retry_refreshes_failed_shard_and_publishes_exact_next_attempt(
     assert sum(Path(call[0]).name == "sbatch" for call in runner.calls) == 2
 
 
+def test_running_attempt_requires_same_scheduler_and_positive_restart_count(
+    tmp_path: Path,
+    authored_run_single: DataDesignerSlurmConfig,
+    single_node_plan: ResolvedSlurmRunPlan,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _initialize_run(tmp_path, authored_run_single, single_node_plan)
+    shard = case.shards[0]
+    scheduler = SchedulerIdentity(array_job_id=4101, array_task_id=0)
+    attempt = _submitted_attempt(case, shard, scheduler=scheduler)
+    case.writer.create_attempt(attempt)
+    running = case.writer.update_attempt(
+        _copy_attempt(attempt, state=AttemptLifecycleState.RUNNING, updated_at=case.created_at + timedelta(minutes=2))
+    )
+    identity = (case.workspace, case.run.run_id, shard.shard_id, attempt.attempt_id)
+    for count in ("", "0", "-1", "invalid"):
+        monkeypatch.setenv("SLURM_RESTART_COUNT", count)
+        with pytest.raises(StateConflictError, match="requeued"):
+            require_attempt_scheduler_identity(*identity, scheduler)
+
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "2")
+    require_attempt_scheduler_identity(*identity, scheduler)
+    with pytest.raises(StateConflictError, match="scheduler identity"):
+        require_attempt_scheduler_identity(*identity, SchedulerIdentity(array_job_id=4102, array_task_id=0))
+
+    with case.writer.acquire_dataset_workspace(shard.shard_id, attempt.attempt_id, "never") as path:
+        _publish_candidate(case, shard, running, path)
+    with pytest.raises(StateConflictError, match="requeued"):
+        require_attempt_scheduler_identity(*identity, scheduler)
+
+
 def test_active_retry_preview_ignores_statusless_journal_tail(
     tmp_path: Path,
     authored_run_single: DataDesignerSlurmConfig,

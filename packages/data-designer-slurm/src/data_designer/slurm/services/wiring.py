@@ -1018,12 +1018,7 @@ def _validate_builder_for_submission(
     def defer_column(column: object) -> bool:
         if plugin_dependency:
             return is_unrecognized_type(column, "column_type", BUILTIN_COLUMN_TYPES)
-        column_type = column.get("column_type") if isinstance(column, dict) else None
-        return (
-            isinstance(column_type, str)
-            and column_type not in local_types
-            and (authored.array_tasks.count > 1 or column_type in authored.array_tasks.shardable_plugin_column_types)
-        )
+        return authored.array_tasks.count > 1 and is_unrecognized_type(column, "column_type", local_types)
 
     defer_columns = isinstance(columns, list) and any(defer_column(column) for column in columns)
     unknown_processor = isinstance(processors, list) and any(

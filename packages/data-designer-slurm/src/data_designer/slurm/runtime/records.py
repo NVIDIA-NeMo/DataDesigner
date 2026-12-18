@@ -38,6 +38,12 @@ def load_nonempty_client_candidate(
             SlurmRuntimeErrorCode.CLIENT_FAILED,
             f"client generation finished with outcome {client_result.outcome.value!r}",
         )
+    retry_mode = context.client_resume_mode
+    if retry_mode is not None and client_result.effective_resume_mode != retry_mode:
+        raise SlurmRuntimeError(
+            SlurmRuntimeErrorCode.FINALIZATION_FAILED,
+            "client effective resume mode differs from the persisted retry plan",
+        )
     candidate = _read_record(record_directory, _CANDIDATE_NAME, CandidateOutputManifest)
     try:
         PlanStateValidator(context.plan).validate_client_candidate(

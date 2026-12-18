@@ -652,7 +652,19 @@ def test_if_possible_interruption_preserves_workspace_for_retry(
 @pytest.mark.parametrize("kind", [None, "processor", "column-generator"], ids=["missing", "wrong-kind", "unregistered"])
 def test_preflight_requires_registered_column_generator(client_worker_case: ClientWorkerCase, kind: str | None) -> None:
     payload = client_worker_case.plan.model_dump(mode="json")
-    payload["array_tasks"]["shardable_plugin_column_types"] = ["example-plugin"]
+    payload["array_tasks"].update(count=2, shardable_plugin_column_types=["example-plugin"])
+    first = payload["shards"][0]
+    first["record_range"]["end_index_exclusive"] = 4
+    payload["shards"].append(
+        dict(
+            first,
+            array_task_index=1,
+            shard_index=1,
+            shard_id="shard-00001",
+            record_range={"start_index": 4, "end_index_exclusive": 8},
+            resume_workspace={"path": first["resume_workspace"]["path"].replace("shard-00000", "shard-00001")},
+        )
+    )
     client_worker_case.plan_path.write_text(json.dumps(payload))
     plugins = (
         ()
@@ -676,6 +688,18 @@ def test_preflight_requires_registered_column_generator(client_worker_case: Clie
             plugins=plugins,
         )
     assert error.value.code is ClientErrorCode.PLUGIN_LOAD_FAILED
+
+
+def test_single_task_preflight_ignores_unused_plugin_opt_in(client_worker_case: ClientWorkerCase) -> None:
+    payload = client_worker_case.plan.model_dump(mode="json")
+    payload["array_tasks"]["shardable_plugin_column_types"] = ["missing-plugin"]
+    client_worker_case.plan_path.write_text(json.dumps(payload))
+    ClientWorker(data_designer_factory=FakeDataDesigner).preflight(
+        client_worker_case.plan_path,
+        prepared=client_worker_case.prepared,
+        endpoints=client_worker_case.endpoints,
+        plugins=(),
+    )
 
 
 def test_preflight_rejects_builder_with_missing_plugin(client_worker_case: ClientWorkerCase) -> None:

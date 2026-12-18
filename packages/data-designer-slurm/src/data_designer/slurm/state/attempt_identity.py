@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import re
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -44,8 +46,16 @@ def require_attempt_scheduler_identity(
     attempt = reader.get_attempt(attempts, normalized_attempt_id)
     if attempt.scheduler != scheduler:
         raise StateConflictError("retry allocation does not match the persisted attempt scheduler identity")
-    if attempt.state is not AttemptLifecycleState.SUBMITTED:
-        raise StateConflictError("retry allocation requires an unstarted persisted attempt")
+    if attempt.state is AttemptLifecycleState.SUBMITTED:
+        return
+    # Slurm restarts a requeued task with the same job, task and attempt IDs.
+    if (
+        attempt.state is AttemptLifecycleState.RUNNING
+        and attempt.candidate_output is None
+        and re.fullmatch(r"[1-9][0-9]*", os.environ.get("SLURM_RESTART_COUNT", ""))
+    ):
+        return
+    raise StateConflictError("retry allocation requires an unstarted attempt or a requeued running attempt")
 
 
 def _validate_identity(

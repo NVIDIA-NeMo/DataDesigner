@@ -185,12 +185,14 @@ data-designer slurm status <run-id>
 data-designer slurm retry <run-id> --task-id 2 --dry-run
 ```
 
-Single-task runs can use plugin columns directly. For multiple tasks, list each plugin's `column_type` in the run config. For example, a run using two independent plugins could use
+Single-task runs can use plugin columns directly and ignore `shardable_plugin_column_types`. For multiple tasks, list each plugin column type used by the builder. Planning rejects missing or unused entries.
+
+For example, this builder uses only the conversation simulator.
 
 ```yaml
 array_tasks:
   count: 2
-  shardable_plugin_column_types: [conversation-simulator, trajectory-evaluator]
+  shardable_plugin_column_types: [conversation-simulator]
 ```
 
 The opt-in covers every use of that column type in this run. Only opt in if each shard can run independently and retry unfinished rows safely, including any external side effects. The worker checks that each type is registered as a column generator in the shared client environment or installed via `client.dependencies`. It cannot verify retry safety.

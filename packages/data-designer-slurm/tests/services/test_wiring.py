@@ -800,7 +800,7 @@ def test_planning_defers_opted_in_plugin_to_shared_client_environment(
     assert plan.array_tasks.shardable_plugin_column_types == ["example-plugin"]
 
     payload["array_tasks"]["count"] = 1
-    payload["builder"]["inline"]["data_designer"]["columns"].append({"name": "other", "column_type": "typo"})
+    # A leftover opt-in must not defer an unknown column for a single task.
     with pytest.raises(SlurmServiceError) as error:
         service.plan(DataDesignerSlurmConfig.model_validate(payload), source_root=tmp_path)
     assert error.value.code is SlurmServiceErrorCode.INVALID_REQUEST
@@ -1654,6 +1654,43 @@ def test_fresh_retry_archives_invalid_checkpoint_entry(
         assert not path.exists()
         archived = workspace.parent / "dataset.before-attempt-0002/metadata.json"
         assert archived.is_symlink() if symlink else archived.is_dir()
+
+
+@pytest.mark.parametrize("prior_dataset", [True, False])
+def test_requeued_fresh_retry_uses_its_own_checkpoint(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path], prior_dataset: bool
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    if not prior_dataset:
+        (workspace / "builder_config.json").unlink()
+        workspace.rmdir()
+    attempt_id = service.retry("run-wired").attempt_ids[0]
+    for _ in range(2):
+        with writer.acquire_dataset_workspace("shard-00000", attempt_id, "if_possible") as path:
+            assert path == workspace
+            path.mkdir()
+            (path / "builder_config.json").write_text("partial")
+    (workspace / "metadata.json").write_text("checkpoint")
+    with writer.acquire_dataset_workspace("shard-00000", attempt_id, "if_possible") as path:
+        assert (path / "metadata.json").read_text() == "checkpoint"
+    archives = sorted(workspace.parent.glob("dataset.before-attempt-0002*"))
+    assert len(archives) == 1 + prior_dataset
+    assert (archives[-1] / "builder_config.json").read_text() == "partial"
+
+
+def test_requeued_fresh_retry_rejects_wrong_workspace_owner(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    attempt_id = service.retry("run-wired").attempt_ids[0]
+    with writer.acquire_dataset_workspace("shard-00000", attempt_id, "if_possible") as path:
+        path.mkdir()
+        (path / "metadata.json").touch()
+    (workspace.parent / "attempts" / attempt_id / "workspace-ready").write_text("attempt-0001")
+    with pytest.raises(StateConflictError, match="workspace owner"):
+        with writer.acquire_dataset_workspace("shard-00000", attempt_id, "if_possible"):
+            pytest.fail("unexpected workspace")
+    assert (workspace / "metadata.json").is_file()
 
 
 @pytest.mark.parametrize("automatic", [True, False])

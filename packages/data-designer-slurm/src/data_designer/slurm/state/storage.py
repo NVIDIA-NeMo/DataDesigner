@@ -382,20 +382,35 @@ class StateStorage:
             sync_directory(attempt_descriptor)
 
     def archive_uncheckpointed_dataset(self, shard_id: ShardId, attempt_id: AttemptId) -> None:
-        """Free the shared name so a fresh generation won't create a suffixed dataset."""
+        """Claim the shared workspace once and keep this attempt's checkpoints on requeue."""
         dataset = self.get_shard_path(shard_id) / _DATASET_DIRECTORY_NAME
-        archive = f"{_DATASET_DIRECTORY_NAME}.before-{attempt_id}"
-        with self.open_shard_directory(shard_id) as shard:
+        marker = self.get_attempt_path(shard_id, attempt_id) / "workspace-ready"
+        with self.open_attempt_directory(shard_id, attempt_id) as attempt, self.open_shard_directory(shard_id) as shard:
+            try:
+                owner = read_regular_text(attempt, marker.name, marker, maximum_size=_MAXIMUM_RECORD_SIZE)
+            except FileNotFoundError:
+                owner = None
+            if owner is not None and owner != attempt_id:
+                raise StateConflictError("invalid dataset workspace owner")
             entries = os.listdir(shard)
-            if dataset.name not in entries:
-                return
-            with open_verified_child_directory(shard, dataset.name, dataset, require_private=False) as workspace:
-                if has_resume_data(workspace):
-                    raise StateConflictError("a checkpoint appeared after retry planning")
-                if archive in entries:
-                    raise StateConflictError("prior dataset archive already exists")
-                os.rename(dataset.name, archive, src_dir_fd=shard, dst_dir_fd=shard)
-                sync_directory(shard)
+            if dataset.name in entries:
+                with open_verified_child_directory(shard, dataset.name, dataset, require_private=False) as workspace:
+                    if has_resume_data(workspace):
+                        if owner is None:
+                            raise StateConflictError("a checkpoint appeared after retry planning")
+                        return
+                    archive = f"{dataset.name}.before-{attempt_id}"
+                    if archive in entries and owner is None:
+                        raise StateConflictError("prior dataset archive already exists")
+                    # A requeue before the first checkpoint can leave another partial dataset.
+                    suffix = 0
+                    while archive in entries:
+                        suffix += 1
+                        archive = f"{dataset.name}.before-{attempt_id}.{suffix}"
+                    os.rename(dataset.name, archive, src_dir_fd=shard, dst_dir_fd=shard)
+                    sync_directory(shard)
+            if owner is None:
+                publish_immutable_text(attempt, marker.name, attempt_id, marker, maximum_size=_MAXIMUM_RECORD_SIZE)
 
     def ensure_dataset_directory(
         self,

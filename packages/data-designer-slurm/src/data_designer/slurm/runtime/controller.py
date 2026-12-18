@@ -366,12 +366,6 @@ class OneNodeAllocationController:
             self._supervisor.wait(self._supervisor.start(generation), required=required_processes)
             self._supervisor.require_running(required_processes)
             client_result, candidate = load_nonempty_client_candidate(self._context, self._attempt)
-            retry_plan = self._context.retry_plan
-            if retry_plan is not None and client_result.effective_resume_mode != retry_plan.effective_resume_mode:
-                raise SlurmRuntimeError(
-                    SlurmRuntimeErrorCode.FINALIZATION_FAILED,
-                    "client effective resume mode differs from the persisted retry plan",
-                )
             self._validate_client_timestamps(candidate.created_at, client_result.completed_at, generation_started_at)
             candidate_reference = client_result.candidate_output_manifest
             if candidate_reference is None:  # pragma: no cover - nonempty results require this reference

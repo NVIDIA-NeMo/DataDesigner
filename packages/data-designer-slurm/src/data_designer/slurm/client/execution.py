@@ -334,8 +334,9 @@ class ClientWorker:
             )
             if prepared.installed_distributions != expected_distributions:
                 raise ClientWorkerError(ClientErrorCode.DEPENDENCY_CONFLICT, "client environment differs from the lock")
+            plugin_types = plan.array_tasks.shardable_plugin_column_types if plan.array_tasks.count > 1 else []
             discovered = {plugin.plugin_name for plugin in plugins if plugin.plugin_type == "column-generator"}
-            for column_type in plan.array_tasks.shardable_plugin_column_types:
+            for column_type in plugin_types:
                 if column_type not in discovered or not is_plugin_column_type(column_type):
                     raise ClientWorkerError(
                         ClientErrorCode.PLUGIN_LOAD_FAILED,
@@ -367,12 +368,12 @@ class ClientWorker:
                 auto_configure_logging=False,
             )
             run_config = RunConfig.model_validate(plan.invocation.effective_run_config)
-            if plan.array_tasks.count > 1 and plan.array_tasks.shardable_plugin_column_types:
+            if plugin_types:
                 # Siblings can execute in different orders on different workers.
                 run_config._sharded_plugin_columns = tuple(
                     (column.name, *column.side_effect_columns)
                     for column in builder.get_column_configs()
-                    if column.column_type in plan.array_tasks.shardable_plugin_column_types
+                    if column.column_type in plugin_types
                 )
             designer.set_run_config(run_config)
             return _ExecutionContext(plan, shard, builder, designer, requested_resume, retry_resume, dataset_path)
