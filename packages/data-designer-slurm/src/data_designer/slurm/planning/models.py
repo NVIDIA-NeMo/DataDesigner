@@ -412,6 +412,7 @@ class PlannedShard(ContractValue):
 class ResolvedSubmission(ContractValue):
     account: Identifier | None = None
     partition: PartitionSelection | None = None
+    qos: Identifier | None = Field(default=None, exclude_if=lambda value: value is None)
     job_name: Identifier
     time_limit: str
     comment: str | None = None

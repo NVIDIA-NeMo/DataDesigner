@@ -8,11 +8,13 @@ clusters:
     scheduler:
       account: research
       partition: gpu
+      qos: gpu-normal
       mem_per_gpu: 80G
     gpus_per_node: 8
     workspace_root: /workspace/alice/data-designer-slurm
     image_build:
       partition: cpu
+      qos: cpu-normal
       cpus_per_task: 2
       memory: 8G
       time_limit: "04:00:00"

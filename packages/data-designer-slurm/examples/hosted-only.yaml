@@ -22,4 +22,5 @@ client:
 deployments: []
 submission:
   partition: cpu
+  qos: cpu-normal
   memory: 16G
