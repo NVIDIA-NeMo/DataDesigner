@@ -58,6 +58,7 @@ help:
 	@echo ""
 	@echo "🧪 Testing (all packages):"
 	@echo "  test                      - Run all unit tests"
+	@echo "  test-colab-notebooks      - Test Colab notebook generation"
 	@echo "  test-graphify             - Run Graphify CLI compatibility tests"
 	@echo "  coverage                  - Run tests with coverage report"
 	@echo "  test-e2e                  - Run e2e plugin tests"
@@ -216,6 +217,10 @@ install-dev-recipes:
 
 test: test-config test-engine test-interface test-slurm
 	@echo "✅ All package tests complete!"
+
+test-colab-notebooks:
+	uv run --frozen --only-group docs --with pytest pytest -c /dev/null --rootdir=. \
+		docs/scripts/tests/test_generate_colab_notebooks.py
 
 test-config:
 	@echo "🧪 Testing data-designer-config..."
@@ -922,7 +927,7 @@ clean-test-coverage:
         lint lint-config lint-engine lint-fix lint-fix-config lint-fix-engine lint-fix-interface lint-fix-slurm lint-interface lint-slurm lock-graphify \
         perf-import perf-import-runtime prepare-fern-docs prepare-fern-release publish kitmaker-portal kitmaker-prepare kitmaker-status kitmaker-release kitmaker-retry kitmaker-recover serve-fern-docs-dev serve-fern-docs-local-theme serve-fern-docs-locally show-versions \
         health-checks \
-        test test-config test-config-isolated test-e2e test-engine test-engine-isolated \
+        test test-colab-notebooks test-config test-config-isolated test-e2e test-engine test-engine-isolated \
         test-graphify test-interface test-interface-isolated test-isolated test-slurm test-slurm-wheel-install \
         test-run-all-examples test-run-recipes test-run-tutorials \
         update-license-headers verify-imports update-security-constraints check-security-constraints check-vulnerabilities

@@ -8,6 +8,7 @@ on:
       - 'docs/scripts/generate_colab_notebooks.py'
       - 'docs/scripts/tests/test_generate_colab_notebooks.py'
       - '.github/workflows/check-colab-notebooks.yml'
+      - 'Makefile'
   pull_request:
     branches: [ main ]
     paths:
@@ -15,6 +16,7 @@ on:
       - 'docs/scripts/generate_colab_notebooks.py'
       - 'docs/scripts/tests/test_generate_colab_notebooks.py'
       - '.github/workflows/check-colab-notebooks.yml'
+      - 'Makefile'
   workflow_dispatch:
 
 permissions: {}
@@ -41,9 +43,7 @@ jobs:
         run: uv sync --frozen --only-group docs
 
       - name: Test Colab notebook generation
-        run: |
-          uv run --no-sync --with pytest pytest -c /dev/null --rootdir=. \
-            docs/scripts/tests/test_generate_colab_notebooks.py
+        run: make test-colab-notebooks
 
       - name: Get changed notebook sources
         id: changed
