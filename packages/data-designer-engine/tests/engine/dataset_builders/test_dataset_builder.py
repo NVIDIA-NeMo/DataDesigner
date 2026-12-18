@@ -1613,6 +1613,49 @@ def test_build_if_possible_starts_fresh_when_keep_template_scalar_strings_change
     assert final_path != dataset_dir / "parquet-files"
 
 
+@pytest.mark.parametrize("preserve", [False, True])
+def test_plugin_output_normalization_respects_processor_drops(stub_resource_provider: Mock, preserve: bool) -> None:
+    config = DataDesignerConfigBuilder()
+    for name in ("id", "optional"):
+        config.add_column(SamplerColumnConfig(name=name, sampler_type="uuid", params=UUIDSamplerParams()))
+    config.add_processor(DropColumnsProcessorConfig(name="drop", column_names=["optional"]))
+    stub_resource_provider.run_config.preserve_dropped_columns = preserve
+    stub_resource_provider.run_config._sharded_plugin_columns = (("id", "optional", "missing"),)
+    builder = DatasetBuilder(config.build(), stub_resource_provider)
+
+    output = builder.build(num_records=2)
+
+    table = lazy.pq.read_table(output)
+    assert table.column_names == ["id", "missing"]
+    assert table.schema.field("missing").type == lazy.pa.null()
+
+
+@pytest.mark.parametrize("resume", [ResumeMode.ALWAYS, ResumeMode.IF_POSSIBLE])
+@pytest.mark.parametrize("initially_sharded", [False, True])
+def test_resume_checks_sharded_plugin_columns(
+    stub_resource_provider: Mock,
+    simple_builder: DatasetBuilder,
+    tmp_path: Path,
+    resume: ResumeMode,
+    initially_sharded: bool,
+) -> None:
+    columns = (("id", "optional"),)
+    stub_resource_provider.run_config._sharded_plugin_columns = columns if initially_sharded else ()
+    original = simple_builder.build(num_records=2)
+    stub_resource_provider.artifact_storage = ArtifactStorage(artifact_path=tmp_path, resume=resume)
+    stub_resource_provider.run_config._sharded_plugin_columns = () if initially_sharded else columns
+
+    if resume is ResumeMode.ALWAYS:
+        with pytest.raises(DatasetGenerationError, match="sharded plugin columns"):
+            simple_builder.build(num_records=4, resume=resume)
+    else:
+        output = simple_builder.build(num_records=4, resume=resume)
+        assert output != original
+        table = lazy.pq.read_table(output)
+        assert table.num_rows == 4
+        assert ("optional" in table.column_names) != initially_sharded
+
+
 def test_set_metadata_defaults_records_keep_template_scalar_strings(
     stub_resource_provider: Mock, stub_test_config_builder: DataDesignerConfigBuilder
 ) -> None:

@@ -117,7 +117,6 @@ def _build_client_step(
     layout: AllocationLayout,
 ) -> RuntimeStepSpec:
     plan = context.plan
-    retry_resume_mode = None if context.retry_plan is None else context.retry_plan.effective_resume_mode
     command = build_client_command(
         "preflight" if operation == "preflight" else "run",
         plan,
@@ -125,7 +124,7 @@ def _build_client_step(
         context.attempt,
         context.attempt_directory,
         endpoints,
-        retry_resume_mode,
+        context.client_resume_mode,
     )
     if operation == "client":
         endpoint_arguments = tuple(

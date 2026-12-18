@@ -14,4 +14,4 @@ class FakePluginImplementation(ColumnGeneratorCellByCell[FakePluginConfig]):
 
     def generate(self, data: dict[str, Any]) -> dict[str, Any]:
         """Return the complete record with the plugin-owned column."""
-        return {**data, self.config.name: "plugin-marker"}
+        return {**data, self.config.name: "plugin-marker", f"{self.config.name}_optional": float("nan")}

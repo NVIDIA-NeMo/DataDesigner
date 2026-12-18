@@ -319,8 +319,18 @@ def test_winner_finalization_failure_leaves_controller_attempt_retryable(runtime
     assert state.winners == []
 
 
-def test_controller_binds_retry_resume_mode_to_client_and_workspace(runtime_case: RuntimeCase) -> None:
+@pytest.mark.parametrize("automatic, resumed", [(False, False), (False, True), (True, False), (True, True)])
+def test_controller_binds_retry_resume_mode_to_client_and_workspace(
+    runtime_case: RuntimeCase, automatic: bool, resumed: bool
+) -> None:
     context = runtime_case.context
+    payload = context.plan.model_dump()
+    payload["invocation"]["authored"]["resume"] = "if_possible"
+    plan = ResolvedSlurmRunPlan.model_validate(payload)
+    reference = context.attempt.resolved_plan.model_copy(update={"sha256": plan.compute_sha256()})
+    attempt = context.attempt.model_copy(update={"resolved_plan": reference})
+    context = replace(context, plan=plan, attempt=attempt)
+    runtime_case = replace(runtime_case, context=context)
     retry = RetryPlan(
         schema_version=1,
         retry_id="retry-0001",
@@ -336,11 +346,12 @@ def test_controller_binds_retry_resume_mode_to_client_and_workspace(runtime_case
             ),
         ),
         effective_resume_mode="never",
+        checkpoint_fresh_retry=automatic,
     )
     retry_context = replace(context, retry_plan=retry)
     clock = FakeClock(runtime_case.created_at.replace(second=10), monotonic_time=100)
     state = FakeStateStore(context.attempt)
-    runner = _FakeRunner(generation_hook=lambda: _write_complete_result(runtime_case, clock))
+    runner = _FakeRunner(generation_hook=lambda: _write_complete_result(runtime_case, clock, resumed=resumed))
     client_steps = FakeClientStepBuilder()
     controller = OneNodeAllocationController(
         retry_context,
@@ -354,11 +365,13 @@ def test_controller_binds_retry_resume_mode_to_client_and_workspace(runtime_case
         environment=_ALLOCATION_ENVIRONMENT,
     )
 
-    result = controller.run()
-
-    assert result.state is AttemptLifecycleState.SUCCEEDED
-    assert client_steps.retry_resume_modes == ["never", "never"]
-    assert state.dataset_workspace_modes == ["never"]
+    if resumed and not automatic:
+        with pytest.raises(SlurmRuntimeError, match="effective resume mode"):
+            controller.run()
+    else:
+        assert controller.run().state is AttemptLifecycleState.SUCCEEDED
+    assert client_steps.retry_resume_modes == [None if automatic else "never"] * 2
+    assert state.dataset_workspace_modes == ["if_possible" if automatic else "never"]
 
 
 def test_preflight_failure_starts_no_process_and_fails_attempt(runtime_case: RuntimeCase) -> None:
@@ -768,10 +781,14 @@ def test_stale_candidate_from_an_earlier_generation_cannot_succeed(runtime_case:
     assert state.attempt.state is AttemptLifecycleState.FAILED
 
 
-def _write_complete_result(runtime_case: RuntimeCase, clock: FakeClock, *, shortfall: int = 0) -> None:
+def _write_complete_result(
+    runtime_case: RuntimeCase, clock: FakeClock, *, shortfall: int = 0, resumed: bool = False
+) -> None:
     context = runtime_case.context
     requested = context.shard.requested_records
-    dataset_path = (context.attempt_directory / "dataset").as_posix()
+    dataset_path = (
+        context.shard.resume_workspace.path if resumed else (context.attempt_directory / "dataset").as_posix()
+    )
     output_path = Path(dataset_path) / "part-00000.parquet"
     output_path.parent.mkdir(exist_ok=True)
     actual_records = requested - shortfall
@@ -815,7 +832,7 @@ def _write_complete_result(runtime_case: RuntimeCase, clock: FakeClock, *, short
         dataset_path=dataset_path,
         early_shutdown=False,
         requested_resume_mode=context.plan.invocation.authored.resume,
-        effective_resume_mode="never",
+        effective_resume_mode="always" if resumed else "never",
         candidate_output_manifest=ArtifactReference(
             path=candidate_path.as_posix(),
             sha256=candidate.compute_sha256(),

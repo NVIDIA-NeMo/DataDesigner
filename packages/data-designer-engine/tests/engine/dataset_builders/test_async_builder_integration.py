@@ -404,7 +404,7 @@ def test_prepare_async_run_enables_request_pressure_advisory(monkeypatch: pytest
     model_registry.request_admission = request_admission
     provider = SimpleNamespace(
         model_registry=model_registry,
-        run_config=SimpleNamespace(
+        run_config=RunConfig(
             max_concurrent_row_groups=8,
             max_in_flight_tasks=64,
             progress_interval=5.0,
@@ -448,7 +448,7 @@ def test_prepare_async_run_uses_compact_plan_for_large_fresh_runs(monkeypatch: p
     model_registry.request_admission = None
     provider = SimpleNamespace(
         model_registry=model_registry,
-        run_config=SimpleNamespace(
+        run_config=RunConfig(
             max_concurrent_row_groups=3,
             max_in_flight_tasks=64,
             progress_interval=5.0,

@@ -451,6 +451,28 @@ dd_slurm_run_allocation /workspace/resolved-plan.json /workspace/attempt
     assert completed.stderr == "allocation runtime failed: phase=read_control_plan status=4\n"
 
 
+@pytest.mark.parametrize(
+    ("retry", "interrupt", "exit_code", "failed"),
+    [(True, True, 130, False), (False, True, 130, True), (True, False, 4, True)],
+)
+def test_signal_leaves_retry_outcome_to_scheduler(retry: bool, interrupt: bool, exit_code: int, failed: bool) -> None:
+    runtime_root = Path(__file__).parents[2] / "src/data_designer/slurm/runtime"
+    command = f"""
+source {shlex.quote((runtime_root / "entrypoint.sh").as_posix())}
+dd_read_control_plan() {{ DD_RUNTIME_PREPARED=1; {'kill -TERM "$$"' if interrupt else "return 4"}; }}
+dd_run_bound_control_phase() {{ echo "$1" >&2; }}
+dd_cleanup_allocation_scratch() {{ :; }}
+dd_cleanup_steps() {{ echo cleanup; }}
+dd_stop_runtime_timer() {{ :; }}
+dd_slurm_run_allocation /workspace/resolved-plan.json /workspace/attempt {"retry-0001 sha never" if retry else ""}
+"""
+    completed = subprocess.run(("bash", "-c", command), capture_output=True, text=True)
+
+    assert completed.returncode == exit_code, completed.stderr
+    assert completed.stdout.strip() == "cleanup"
+    assert ("fail" in completed.stderr.splitlines()) == failed
+
+
 def test_step_runner_reports_failed_step_log_paths(tmp_path: Path) -> None:
     runtime_root = Path(__file__).parents[2] / "src/data_designer/slurm/runtime"
     attempt_directory = tmp_path / "attempt"

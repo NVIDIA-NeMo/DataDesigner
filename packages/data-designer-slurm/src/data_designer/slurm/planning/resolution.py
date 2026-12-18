@@ -15,7 +15,7 @@ from data_designer.config.models import ModelProvider
 from data_designer.slurm._errors import format_validation_error
 from data_designer.slurm.config.images import ImageKind
 from data_designer.slurm.config.profiles import SelectedSlurmProfile
-from data_designer.slurm.config.run import BuilderInput, DataDesignerSlurmConfig, InputBindings
+from data_designer.slurm.config.run import BUILTIN_COLUMN_TYPES, BuilderInput, DataDesignerSlurmConfig, InputBindings
 from data_designer.slurm.contracts import (
     ArtifactReference,
     ContractValue,
@@ -30,7 +30,7 @@ from data_designer.slurm.planning.builder_identity import (
     get_external_model_aliases,
     get_persisted_builder_identity,
 )
-from data_designer.slurm.planning.errors import SlurmConfigResolutionError
+from data_designer.slurm.planning.errors import PluginShardingError, SlurmConfigResolutionError
 from data_designer.slurm.planning.model_providers import (
     dump_hosted_model_providers,
 )
@@ -47,19 +47,6 @@ from data_designer.slurm.planning.models import (
 
 __all__: list[str] = []
 
-_SHARDABLE_COLUMN_TYPES = frozenset(
-    {
-        "embedding",
-        "expression",
-        "llm-code",
-        "llm-judge",
-        "llm-structured",
-        "llm-text",
-        "sampler",
-        "seed-dataset",
-        "validation",
-    }
-)
 _COMPATIBILITY_RUN_DEFAULTS: dict[str, JsonValue] = {
     "buffer_size": 16384,
     "disable_early_shutdown": True,
@@ -353,18 +340,26 @@ def _validate_sharding_constraints(
     columns = data_designer.get("columns", [])
     if not isinstance(columns, list):
         raise SlurmConfigResolutionError("builder columns must be a list")
+    plugin_types = set(authored.array_tasks.shardable_plugin_column_types)
+    allowed_types = BUILTIN_COLUMN_TYPES | plugin_types
     for column in columns:
         if not isinstance(column, dict) or not isinstance(column.get("column_type"), str):
             raise SlurmConfigResolutionError("multi-shard runs require known column semantics")
         column_type = column["column_type"]
         if column_type == "image":
             raise SlurmConfigResolutionError("multi-shard runs do not support media output columns")
-        if column_type not in _SHARDABLE_COLUMN_TYPES:
-            raise SlurmConfigResolutionError(
-                "multi-shard runs do not support custom, plugin, or unknown column semantics"
+        if column_type == "custom":
+            raise SlurmConfigResolutionError("multi-shard runs do not support custom columns")
+        if column_type not in allowed_types:
+            raise PluginShardingError(
+                "multi-shard runs reject unknown column semantics. For independent, retry-safe plugins, "
+                "list each column_type in array_tasks.shardable_plugin_column_types"
             )
         if column_type == "validation" and column.get("validator_type") == "local_callable":
             raise SlurmConfigResolutionError("multi-shard runs do not support local callable validators")
+        plugin_types.discard(column_type)
+    if plugin_types:
+        raise PluginShardingError("array_tasks.shardable_plugin_column_types contains unused column types")
 
 
 def _validate_dependency_resolution(

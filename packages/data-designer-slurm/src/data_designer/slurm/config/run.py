@@ -65,6 +65,23 @@ __all__ = [
 ]
 
 
+BUILTIN_COLUMN_TYPES = frozenset(
+    {
+        "custom",
+        "embedding",
+        "expression",
+        "image",
+        "llm-code",
+        "llm-judge",
+        "llm-structured",
+        "llm-text",
+        "sampler",
+        "seed-dataset",
+        "validation",
+    }
+)
+
+
 class BuilderInput(AuthoredConfig):
     source: str | None = None
     inline: dict[str, JsonValue] | None = None
@@ -319,6 +336,20 @@ class ServerDeploymentConfig(AuthoredConfig):
 class ArrayTasksConfig(AuthoredConfig):
     count: PositiveInt = 1
     max_concurrent: PositiveInt | None = None
+    shardable_plugin_column_types: list[Identifier] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Plugin column types the author confirms can process independent shards and safely retry unfinished work.",
+    )
+
+    @field_validator("shardable_plugin_column_types")
+    @classmethod
+    def validate_plugin_types(cls, values: list[str]) -> list[str]:
+        if len(values) != len(set(values)):
+            raise ValueError("shardable plugin column types must be unique")
+        if BUILTIN_COLUMN_TYPES.intersection(values):
+            raise ValueError("shardable plugin column types cannot include built-in column types")
+        return values
 
     @model_validator(mode="after")
     def validate_concurrency(self) -> ArrayTasksConfig:

@@ -97,6 +97,7 @@ class SlurmRetryCoordinator:
         *,
         shard_ids: Sequence[ShardId] | None = None,
         effective_resume_mode: Literal["never", "always"],
+        checkpoint_fresh_retry: bool = False,
         observed_at: datetime | None = None,
     ) -> tuple[AttemptManifest, ...]:
         """Refresh state, submit exactly the retryable selection, and publish attempts."""
@@ -108,11 +109,13 @@ class SlurmRetryCoordinator:
                 self._retries.discard_incomplete_tail()
                 self._settle_pending_retry(timestamp)
                 status = self._reconciler.refresh(observed_at=timestamp)
-                active = self._load_active_retry(status, shard_ids, effective_resume_mode)
+                active = self._load_active_retry(status, shard_ids, effective_resume_mode, checkpoint_fresh_retry)
                 if active is not None:
                     return active
                 selected = _select_retryable_shards(status, shard_ids)
-                plan = self._build_retry_plan(status, selected, effective_resume_mode, timestamp)
+                plan = self._build_retry_plan(
+                    status, selected, effective_resume_mode, timestamp, checkpoint_fresh_retry
+                )
                 script = render_generation_retry_script(self._reader.load_resolved_plan(status.run), plan)
                 with self._acquire_selection_locks(selected):
                     self._require_fresh_selection(status, selected)
@@ -133,6 +136,7 @@ class SlurmRetryCoordinator:
         *,
         shard_ids: Sequence[ShardId] | None = None,
         effective_resume_mode: Literal["never", "always"],
+        checkpoint_fresh_retry: bool = False,
         observed_at: datetime | None = None,
     ) -> tuple[RetryPlan, str]:
         """Render a retry plan without persisting or submitting it."""
@@ -142,7 +146,7 @@ class SlurmRetryCoordinator:
                 raise StateConflictError("effective resume mode must be 'never' or 'always'")
             status = self._reconciler.observe(observed_at=timestamp)
             selected = _select_retryable_shards(status, shard_ids)
-            plan = self._build_retry_plan(status, selected, effective_resume_mode, timestamp)
+            plan = self._build_retry_plan(status, selected, effective_resume_mode, timestamp, checkpoint_fresh_retry)
             return plan, render_generation_retry_script(self._reader.load_resolved_plan(status.run), plan)
         except (StateConflictError, StateCorruptionError, SlurmStateError):
             raise
@@ -166,7 +170,10 @@ class SlurmRetryCoordinator:
             if retry_status is None:
                 return None
             plan = self._load_bound_plan(retry_status)
-            if self._load_active_retry(status, shard_ids, plan.effective_resume_mode) is None:
+            if (
+                self._load_active_retry(status, shard_ids, plan.effective_resume_mode, plan.checkpoint_fresh_retry)
+                is None
+            ):
                 return None
             return plan, render_generation_retry_script(self._reader.load_resolved_plan(status.run), plan)
         except (StateConflictError, StateCorruptionError, SlurmStateError):
@@ -221,10 +228,11 @@ class SlurmRetryCoordinator:
         selected: tuple[ShardStatus, ...],
         effective_resume_mode: Literal["never", "always"],
         created_at: datetime,
+        checkpoint_fresh_retry: bool,
     ) -> RetryPlan:
         plan = self._reader.load_resolved_plan(status.run)
         requested_resume = plan.invocation.authored.resume
-        if requested_resume != "if_possible" and effective_resume_mode != requested_resume:
+        if requested_resume != "if_possible" and (checkpoint_fresh_retry or effective_resume_mode != requested_resume):
             raise StateConflictError("effective resume mode does not match the pinned resolved plan")
         return RetryPlan(
             schema_version=1,
@@ -242,6 +250,8 @@ class SlurmRetryCoordinator:
                 for shard_status in selected
             ),
             effective_resume_mode=effective_resume_mode,
+            # Older pinned runtimes reject unknown fields in retry plans.
+            checkpoint_fresh_retry=checkpoint_fresh_retry and plan.supports_checkpoint_fresh_retry,
         )
 
     def _load_active_retry(
@@ -249,6 +259,7 @@ class SlurmRetryCoordinator:
         status: RunStatus,
         requested_shard_ids: Sequence[ShardId] | None,
         effective_resume_mode: Literal["never", "always"],
+        checkpoint_fresh_retry: bool,
     ) -> tuple[AttemptManifest, ...] | None:
         retry_ids = self._retries.list_retry_ids()
         if not retry_ids:
@@ -262,8 +273,12 @@ class SlurmRetryCoordinator:
             _is_retryable(shard) and shard.shard.shard_id not in planned_ids for shard in status.shards
         ):
             return None
-        if retry_plan.effective_resume_mode != effective_resume_mode or not self._matches_requested_shards(
-            requested_shard_ids, planned_ids
+        # Automatic requests can recover an isolated retry settled after preview.
+        # An explicit never request must still match an isolated attempt.
+        if (
+            retry_plan.effective_resume_mode != effective_resume_mode
+            or (retry_plan.checkpoint_fresh_retry and not checkpoint_fresh_retry)
+            or not self._matches_requested_shards(requested_shard_ids, planned_ids)
         ):
             return None
         return self._get_active_attempts(status, retry_plan)

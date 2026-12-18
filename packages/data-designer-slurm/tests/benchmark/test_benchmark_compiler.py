@@ -112,6 +112,10 @@ def test_compiler_expands_stable_ordered_ordinary_runs(
     benchmark_config: DataDesignerSlurmBenchmarkConfig,
     authored_run: DataDesignerSlurmConfig,
 ) -> None:
+    payload = authored_run.model_dump(mode="json")
+    payload["array_tasks"]["shardable_plugin_column_types"] = ["example-plugin"]
+    payload["builder"]["inline"]["data_designer"]["columns"] = [{"name": "example", "column_type": "example-plugin"}]
+    authored_run = DataDesignerSlurmConfig.model_validate(payload)
     compiled = BenchmarkCompiler.compile(benchmark_config, authored_run)
     equivalent = DataDesignerSlurmBenchmarkConfig.model_validate(benchmark_config.model_dump(mode="json"))
 
@@ -128,6 +132,9 @@ def test_compiler_expands_stable_ordered_ordinary_runs(
     assert all(case.child_run_config.invocation.num_records == 1000 for case in compiled.cases)
     assert all(case.child_run_config.array_tasks.count == 1 for case in compiled.cases)
     assert all(case.child_run_config.array_tasks.max_concurrent is None for case in compiled.cases)
+    assert all(
+        case.child_run_config.array_tasks.shardable_plugin_column_types == ["example-plugin"] for case in compiled.cases
+    )
     assert [deployment.resources.nodes for deployment in compiled.cases[0].child_run_config.deployments] == [2, 1]
     assert [deployment.topology.nodes_per_replica for deployment in compiled.cases[1].child_run_config.deployments] == [
         2,

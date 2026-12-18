@@ -36,6 +36,7 @@ class RowGroupBufferManager:
         artifact_storage: ArtifactStorage,
         initial_actual_num_records: int = 0,
         initial_total_num_batches: int = 0,
+        plugin_columns: tuple[tuple[str, ...], ...] = (),
     ) -> None:
         self._buffers: dict[int, list[dict]] = {}
         self._column_dtypes: dict[int, dict[str, pd.ArrowDtype]] = {}
@@ -43,6 +44,7 @@ class RowGroupBufferManager:
         self._row_group_sizes: dict[int, int] = {}
         self._dropped: dict[int, set[int]] = {}
         self._artifact_storage = artifact_storage
+        self._plugin_columns = plugin_columns
         self._actual_num_records: int = initial_actual_num_records
         self._total_num_batches: int = initial_total_num_batches
 
@@ -90,7 +92,9 @@ class RowGroupBufferManager:
     def has_row_group(self, row_group: int) -> bool:
         return row_group in self._buffers
 
-    def get_dataframe(self, row_group: int, *, row_indices: list[int] | None = None) -> pd.DataFrame:
+    def get_dataframe(
+        self, row_group: int, *, row_indices: list[int] | None = None, plugin_columns: tuple[tuple[str, ...], ...] = ()
+    ) -> pd.DataFrame:
         """Materialize logical rows, stripping skip metadata and preserving JSON cell types.
 
         By default, exclude dropped rows and use a fresh index. Explicit row indices
@@ -108,6 +112,16 @@ class RowGroupBufferManager:
             index=row_indices,
             column_dtypes=self._column_dtypes[row_group],
         )
+        if plugin_columns and len(frame):
+            # A plugin may omit an optional side effect on every row in a shard.
+            outputs = dict.fromkeys(
+                name for group in plugin_columns for name in group if name != group[0] or name in frame
+            )
+            other = [name for name in frame if name not in outputs]
+            frame = frame.reindex(columns=[*other, *outputs])
+            for name in outputs:
+                if frame[name].dtype.kind == "f" and frame[name].isna().all():
+                    frame[name] = None
         if field_types := self._json_seed_field_types[row_group]:
             frame.attrs[JSON_SEED_FIELD_TYPES_ATTR] = field_types.copy()
         return frame
@@ -155,7 +169,7 @@ class RowGroupBufferManager:
         on_complete: Callable[[str | None], None] | None = None,
     ) -> None:
         """Write the row group to parquet and free memory."""
-        df = self.get_dataframe(row_group)
+        df = self.get_dataframe(row_group, plugin_columns=self._plugin_columns)
         final_path = None
         if len(df) > 0:
             # Runtime import: needed at call site; module-level would cause circular import

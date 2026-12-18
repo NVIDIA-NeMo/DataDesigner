@@ -192,7 +192,29 @@ data-designer slurm status <run-id>
 data-designer slurm retry <run-id> --task-id 2 --dry-run
 ```
 
-Runs with more than one array task do not support global processors or profilers; image, plugin, custom, or unknown column types; local-callable validators; shuffled seed input; or authored seed-selection strategies. Seeded array runs must bind the dataset through `invocation.input_bindings.seed_path`.
+Single-task runs ignore `shardable_plugin_column_types`. Install the plugin in both the environment that submits the run and the client environment that generates the data. Alternatively, declare the plugin in `client.dependencies` so the worker installs and validates it. Installing the plugin only in the shared client environment can cause single-task submission to fail.
+
+For multiple tasks, list each plugin column type used by the builder. Planning rejects missing or unused entries.
+
+For example, this builder uses only the conversation simulator.
+
+```yaml
+array_tasks:
+  count: 2
+  shardable_plugin_column_types: [conversation-simulator]
+```
+
+The opt-in covers every use of that column type in this run. Only opt in if each shard can run independently and retry unfinished rows safely, including any external side effects. The worker checks that each type is registered as a column generator in the shared client environment or installed via `client.dependencies`. It cannot verify retry safety.
+
+Set `invocation.resume: if_possible` to reuse completed checkpoints on retry. An unfinished row group can run again. If a plugin starts an external session, the plugin or service must handle repeated requests and clean up abandoned sessions.
+
+For opted-in arrays, Data Designer writes plugin columns after the other columns, in the order declared in the builder. It writes all-NaN plugin outputs and omitted side-effect columns declared by the plugin as Arrow `null`. During collection, a top-level `null` field can adopt the nullable type from another shard. A list with a `null` element type can also adopt a matching list's nullable element type. Empty lists stay empty and nulls stay null.
+
+Collection rejects promotion to types containing fixed-size lists because Arrow may fail to read the resulting Parquet files. Concrete types must still agree, including nested types and numeric types such as `int64` and `double`.
+
+Multi-task runs still exclude global processors and profilers, image and custom columns, local-callable validators, shuffled seeds, and authored seed-selection strategies.
+
+For seeded arrays, materialize exactly the rows you intend to process, use ordered sampling, and bind the file through `invocation.input_bindings.seed_path`. Keep the file unchanged throughout the run, including retries and requeues. Even with `--resume never`, the retried shard's output is merged with completed shards that used the original file.
 
 ### Independent replicas
 

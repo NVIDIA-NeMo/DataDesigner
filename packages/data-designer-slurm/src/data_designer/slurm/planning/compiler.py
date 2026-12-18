@@ -85,6 +85,7 @@ class SlurmRunCompiler:
                 submission=effective.submission,
                 container_mounts=tuple(effective.selected_profile.profile.container_mounts),
                 runtime_bundle=effective.runtime_bundle,
+                supports_checkpoint_fresh_retry=effective.invocation.authored.resume == "if_possible",
             )
             return validate_resolved_plan(
                 effective.authored,
