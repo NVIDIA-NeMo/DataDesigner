@@ -7,7 +7,7 @@ import warnings
 from collections.abc import Mapping
 from typing import Any, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, PrivateAttr, model_validator
 
 from data_designer.config.base import ConfigBase
 from data_designer.config.request_admission import RequestAdmissionTuningConfig
@@ -143,10 +143,7 @@ class RunConfig(ConfigBase):
     )
 
     # Output
-    normalize_plugin_outputs: bool = Field(
-        default=False,
-        description="Write omitted plugin side effects and all-NaN plugin outputs as Arrow null for sharded collection.",
-    )
+    _sharded_plugin_columns: tuple[tuple[str, ...], ...] = PrivateAttr(default=())
     preserve_dropped_columns: bool = Field(
         default=True,
         description=(

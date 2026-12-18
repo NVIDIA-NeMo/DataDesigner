@@ -14,6 +14,10 @@ class SlurmConfigResolutionError(SlurmPlanningError):
     """Raised when resolved inputs do not match one authored declaration."""
 
 
+class PluginShardingError(SlurmConfigResolutionError):
+    """Safe, actionable feedback on the plugin types declared for an array."""
+
+
 class SlurmPlanCompilationError(SlurmPlanningError):
     """Raised when one effective configuration cannot produce a valid plan."""
 

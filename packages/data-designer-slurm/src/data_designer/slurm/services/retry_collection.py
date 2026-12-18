@@ -332,7 +332,9 @@ def _has_cause(error: BaseException, expected_type: type[BaseException]) -> bool
 
 
 def _has_resume_data(path: Path) -> bool:
-    return not path.is_symlink() and path.is_dir() and next(path.iterdir(), None) is not None
+    # The engine writes builder_config.json before the first durable checkpoint.
+    metadata = path / "metadata.json"
+    return not path.is_symlink() and not metadata.is_symlink() and metadata.is_file()
 
 
 __all__ = ["RunRetryCollectionBackend"]

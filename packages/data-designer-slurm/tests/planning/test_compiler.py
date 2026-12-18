@@ -655,7 +655,7 @@ def test_multi_shard_requires_opt_in_for_each_plugin_type(
     )
     plan = SlurmRunCompiler.compile(effective)
     assert plan.array_tasks.shardable_plugin_column_types == plugin_types
-    assert plan.invocation.effective_run_config["normalize_plugin_outputs"] is True
+    assert "normalize_plugin_outputs" not in plan.invocation.effective_run_config
     assert len(plan.shards) == 2
 
     plugin_types.append("unused")

@@ -957,6 +957,28 @@ def test_collection_keeps_concrete_types_across_null_shards() -> None:
             merge_candidate_schemas(nulls, lazy.pa.schema([field]))
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("nested", ["direct", "struct", "list"])
+def test_collection_rejects_null_promotion_to_fixed_size_list(tmp_path: Path, reverse: bool, nested: str) -> None:
+    fixed = lazy.pa.list_(lazy.pa.int64(), 2)
+    arrays = [lazy.pa.nulls(1), lazy.pa.array([[1, 2]], type=fixed)]
+    if nested == "struct":
+        arrays[1] = lazy.pa.StructArray.from_arrays([arrays[1]], names=["field"])
+    elif nested == "list":
+        arrays = [lazy.pa.array([[None]]), lazy.pa.array([[[1, 2]]], type=lazy.pa.list_(fixed))]
+    schemas = []
+    for index, array in enumerate(arrays):
+        path = tmp_path / f"part-{index}.parquet"
+        lazy.pq.write_table(lazy.pa.table({"values": array}), path)
+        table = lazy.pq.read_table(path)
+        assert table.column("values").to_pylist() == array.to_pylist()
+        schemas.append(table.schema)
+    if reverse:
+        schemas.reverse()
+    with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+        merge_candidate_schemas(*schemas)
+
+
 @pytest.mark.parametrize("list_type", ["list_", "large_list"])
 def test_collection_resolves_null_list_elements_only(list_type: str) -> None:
     make_list = getattr(lazy.pa, list_type)

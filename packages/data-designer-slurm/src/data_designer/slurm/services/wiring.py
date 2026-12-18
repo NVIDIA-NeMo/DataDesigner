@@ -63,6 +63,7 @@ from data_designer.slurm.launcher.scheduler_path import SchedulerPathError, reso
 from data_designer.slurm.planning import ResolvedImage, ResolvedSlurmRunPlan
 from data_designer.slurm.planning.builder_identity import get_declared_model_aliases, get_external_model_aliases
 from data_designer.slurm.planning.compiler import SlurmRunCompiler
+from data_designer.slurm.planning.errors import PluginShardingError
 from data_designer.slurm.planning.model_providers import resolve_hosted_model_providers
 from data_designer.slurm.planning.resolution import resolve_slurm_config
 from data_designer.slurm.runtime.bundle import stage_runtime_bundle
@@ -289,7 +290,7 @@ class _RunPreparer:
             raise SlurmServiceError(
                 SlurmServiceErrorCode.CONFLICT, operation, "required image cannot be verified"
             ) from None
-        except ClientRuntimeInspectionError as error:
+        except (ClientRuntimeInspectionError, PluginShardingError) as error:
             raise SlurmServiceError(SlurmServiceErrorCode.INVALID_REQUEST, operation, str(error)) from None
         except (ClientDependencyResolutionError, SlurmConfigLoadError, ValueError):
             raise SlurmServiceError(

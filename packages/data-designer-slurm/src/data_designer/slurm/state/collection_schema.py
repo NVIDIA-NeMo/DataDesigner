@@ -70,7 +70,14 @@ def _can_adopt_type(source: object, target: object) -> bool:
         source, target = source.type.value_field, target.type.value_field
         if not _same_field_attributes(source, target):
             return False
-    return source.nullable and lazy.pa.types.is_null(source.type)
+    return source.nullable and lazy.pa.types.is_null(source.type) and not _contains_fixed_size_list(target.type)
+
+
+def _contains_fixed_size_list(dtype: object) -> bool:
+    # Parquet can write null fixed-size lists that Arrow cannot read back, even inside a struct.
+    return lazy.pa.types.is_fixed_size_list(dtype) or any(
+        _contains_fixed_size_list(dtype.field(i).type) for i in range(dtype.num_fields)
+    )
 
 
 def _same_field_attributes(left: object, right: object) -> bool:

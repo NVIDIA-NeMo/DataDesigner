@@ -70,7 +70,9 @@ class RowGroupBufferManager:
     def has_row_group(self, row_group: int) -> bool:
         return row_group in self._buffers
 
-    def get_dataframe(self, row_group: int, *, row_indices: list[int] | None = None) -> pd.DataFrame:
+    def get_dataframe(
+        self, row_group: int, *, row_indices: list[int] | None = None, plugin_columns: tuple[tuple[str, ...], ...] = ()
+    ) -> pd.DataFrame:
         """Materialize logical rows, stripping skip metadata and preserving JSON cell types.
 
         By default, exclude dropped rows and use a fresh index. Explicit row indices
@@ -82,9 +84,20 @@ class RowGroupBufferManager:
             rows = [row for i, row in enumerate(buffer) if i not in dropped]
         else:
             rows = [buffer[i] for i in row_indices]
-        return create_logical_dataframe(
+        df = create_logical_dataframe(
             strip_skip_metadata_from_records(rows), list(self._artifact_storage.json_storage.columns), index=row_indices
         )
+        if plugin_columns and len(df):
+            # A plugin may omit an optional side effect on every row in a shard.
+            outputs = dict.fromkeys(
+                name for group in plugin_columns for name in group if name != group[0] or name in df
+            )
+            other = [name for name in df if name not in outputs]
+            df = df.reindex(columns=[*other, *outputs])
+            for name in outputs:
+                if df[name].dtype.kind == "f" and df[name].isna().all():
+                    df[name] = None
+        return df
 
     def replace_dataframe(self, row_group: int, df: pd.DataFrame) -> None:
         """Replace the buffer for a row group from a DataFrame (non-dropped rows only).
@@ -121,23 +134,12 @@ class RowGroupBufferManager:
         on_complete: Callable[[str | None], None] | None = None,
     ) -> None:
         """Write the row group to parquet and free memory."""
-        df = self.get_dataframe(row_group)
+        df = self.get_dataframe(row_group, plugin_columns=self._plugin_columns)
         final_path = None
         if len(df) > 0:
             # Runtime import: needed at call site; module-level would cause circular import
             from data_designer.engine.storage.artifact_storage import BatchStage
 
-            if self._plugin_columns:
-                # A plugin may omit an optional side effect on every row in a shard.
-                # Keep its declared position even when pandas never saw the key.
-                outputs = dict.fromkeys(
-                    name for group in self._plugin_columns for name in group if name != group[0] or name in df
-                )
-                other = [name for name in df if name not in outputs]
-                df = df.reindex(columns=[*other, *outputs])
-                for name in outputs:
-                    if df[name].dtype.kind == "f" and df[name].isna().all():
-                        df[name] = None
             self._artifact_storage.write_batch_to_parquet_file(
                 batch_number=row_group,
                 dataframe=df,

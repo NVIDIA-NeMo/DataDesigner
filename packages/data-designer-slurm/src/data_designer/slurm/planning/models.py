@@ -58,10 +58,7 @@ from data_designer.slurm.types import NetworkPort, PartitionSelection
 # RunConfig fields added after plans started being persisted, with the value an older plan that lacks the field
 # implies. Resolution leaves a field out while it has that value and validation fills it back in for comparison,
 # so plans keep the same bytes and digest across versions.
-LEGACY_RUN_CONFIG_DEFAULTS: dict[str, JsonValue] = {
-    "keep_template_scalar_strings": False,
-    "normalize_plugin_outputs": False,
-}
+LEGACY_RUN_CONFIG_DEFAULTS: dict[str, JsonValue] = {"keep_template_scalar_strings": False}
 
 
 def with_legacy_run_config_defaults(run_config: dict[str, JsonValue]) -> dict[str, JsonValue]:

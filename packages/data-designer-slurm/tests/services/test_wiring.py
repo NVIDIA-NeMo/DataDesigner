@@ -760,6 +760,24 @@ def test_execute_rejects_invalid_builtin_builder_before_submission(
     assert not launcher.submissions
 
 
+@pytest.mark.parametrize("declared", [[], ["example-plugin", "unused"]])
+def test_plan_reports_plugin_opt_in_errors(
+    tmp_path: Path,
+    profile_catalog: SlurmProfileCatalog,
+    authored_run_single: DataDesignerSlurmConfig,
+    single_node_plan: ResolvedSlurmRunPlan,
+    declared: list[str],
+) -> None:
+    _register_images(tmp_path, authored_run_single, single_node_plan)
+    service = create_slurm_run_service(profile=_profile(tmp_path, profile_catalog), launcher=_Launcher())
+    payload = authored_run_single.model_dump(mode="json")
+    payload["array_tasks"] = {"count": 2, "shardable_plugin_column_types": declared}
+    payload["client"]["dependencies"]["requirements"] = ["example-plugin==1.0.0"]
+    payload["builder"]["inline"]["data_designer"]["columns"] = [{"name": "example", "column_type": "example-plugin"}]
+    with pytest.raises(SlurmServiceError, match="array_tasks.shardable_plugin_column_types"):
+        service.plan(DataDesignerSlurmConfig.model_validate(payload), source_root=tmp_path)
+
+
 def test_planning_defers_opted_in_plugin_to_shared_client_environment(
     tmp_path: Path,
     profile_catalog: SlurmProfileCatalog,
@@ -1529,11 +1547,14 @@ def test_production_retry_preview_recovers_active_pinned_mode(
     assert len(launcher.submissions) == 2
 
 
-def test_production_retry_if_possible_reuses_populated_workspace(
+@pytest.mark.parametrize(("checkpoint", "expected"), [(False, "never"), (True, "always")])
+def test_production_retry_if_possible_requires_checkpoint_metadata(
     tmp_path: Path,
     profile_catalog: SlurmProfileCatalog,
     authored_run_single: DataDesignerSlurmConfig,
     single_node_plan: ResolvedSlurmRunPlan,
+    checkpoint: bool,
+    expected: str,
 ) -> None:
     authored = authored_run_single.model_copy(
         update={"invocation": authored_run_single.invocation.model_copy(update={"resume": "if_possible"})}
@@ -1552,7 +1573,9 @@ def test_production_retry_if_possible_reuses_populated_workspace(
     plan = SlurmStateWriter(tmp_path, "run-wired").load_resolved_plan()
     resume_workspace = Path(plan.shards[0].resume_workspace.path)
     resume_workspace.mkdir(parents=True)
-    (resume_workspace / "partial.parquet").touch()
+    (resume_workspace / "builder_config.json").touch()
+    if checkpoint:
+        (resume_workspace / "metadata.json").touch()
     failed = SchedulerIdentity(array_job_id=42, array_task_id=0)
     launcher.accounting_entries = (
         SlurmAccountingEntry(
@@ -1564,7 +1587,7 @@ def test_production_retry_if_possible_reuses_populated_workspace(
 
     preview = service.retry("run-wired", resume="if_possible", dry_run=True)
 
-    assert preview.effective_resume_mode == "always"
+    assert preview.effective_resume_mode == expected
     assert preview.shard_ids == ("shard-00000",)
 
 
@@ -1594,7 +1617,7 @@ def test_production_retry_if_possible_rejects_mixed_workspace_availability(
     plan = SlurmStateWriter(tmp_path, "run-wired").load_resolved_plan()
     resume_workspace = Path(plan.shards[0].resume_workspace.path)
     resume_workspace.mkdir(parents=True)
-    (resume_workspace / "partial.parquet").touch()
+    (resume_workspace / "metadata.json").touch()
     launcher.accounting_entries = tuple(
         SlurmAccountingEntry(
             job_identity=SchedulerIdentity(array_job_id=42, array_task_id=task_id),

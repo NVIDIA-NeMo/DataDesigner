@@ -552,8 +552,9 @@ def test_retry_rejects_effective_resume_mode_drift(client_worker_case: ClientWor
 
 
 @pytest.mark.parametrize("precreated", [False, True])
+@pytest.mark.parametrize("retry_resume", [ResumeMode.NEVER, ResumeMode.ALWAYS])
 def test_if_possible_interruption_preserves_workspace_for_retry(
-    client_worker_case: ClientWorkerCase, precreated: bool
+    client_worker_case: ClientWorkerCase, precreated: bool, retry_resume: ResumeMode
 ) -> None:
     payload = client_worker_case.plan.model_dump(mode="json")
     payload["invocation"]["authored"]["resume"] = "if_possible"
@@ -563,7 +564,11 @@ def test_if_possible_interruption_preserves_workspace_for_retry(
     if precreated:
         resume_path.mkdir()
     interrupted = ClientWorker(
-        data_designer_factory=partial(FakeDataDesigner, create_error_after_batch=KeyboardInterrupt())
+        data_designer_factory=partial(
+            FakeDataDesigner,
+            batch_count=int(retry_resume is ResumeMode.ALWAYS),
+            create_error_after_batch=KeyboardInterrupt(),
+        )
     )
     interrupted.preflight(
         client_worker_case.plan_path,
@@ -580,7 +585,11 @@ def test_if_possible_interruption_preserves_workspace_for_retry(
             plugins=(),
         )
 
-    assert (resume_path / "parquet-files/batch_00000.parquet").is_file()
+    batch = resume_path / "parquet-files/batch_00000.parquet"
+    assert batch.is_file() == (retry_resume is ResumeMode.ALWAYS)
+    (resume_path / "builder_config.json").touch()
+    if retry_resume is ResumeMode.ALWAYS:
+        (resume_path / "metadata.json").touch()
     attempt_dir = resume_path.parent / "attempts" / "attempt-0002"
     scratch_root = client_worker_case.scratch_root.parent / "retry-scratch"
     overlay_path = scratch_root / "client-env" / "site-packages"
@@ -592,12 +601,13 @@ def test_if_possible_interruption_preserves_workspace_for_retry(
         scratch_root=scratch_root,
         overlay_path=overlay_path,
     )
-    retry = ClientWorker(data_designer_factory=partial(FakeDataDesigner, effective_resume=ResumeMode.ALWAYS))
+    retry = ClientWorker(data_designer_factory=partial(FakeDataDesigner, effective_resume=retry_resume))
     retry.preflight(
         client_worker_case.plan_path,
         prepared=prepared,
         endpoints=client_worker_case.endpoints,
         plugins=(),
+        retry_resume=retry_resume,
     )
 
     result = retry.run(
@@ -605,10 +615,13 @@ def test_if_possible_interruption_preserves_workspace_for_retry(
         prepared=prepared,
         endpoints=client_worker_case.endpoints,
         plugins=(),
+        retry_resume=retry_resume,
     )
 
-    assert result.effective_resume_mode == "always"
-    assert result.dataset_path == resume_path.as_posix()
+    assert result.effective_resume_mode == retry_resume
+    expected_path = resume_path if retry_resume is ResumeMode.ALWAYS else attempt_dir / "dataset"
+    assert result.dataset_path == expected_path.as_posix()
+    assert result.candidate_output_manifest is not None
 
 
 @pytest.mark.parametrize("kind", [None, "processor", "column-generator"], ids=["missing", "wrong-kind", "unregistered"])

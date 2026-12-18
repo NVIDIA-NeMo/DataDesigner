@@ -30,7 +30,7 @@ from data_designer.slurm.planning.builder_identity import (
     get_external_model_aliases,
     get_persisted_builder_identity,
 )
-from data_designer.slurm.planning.errors import SlurmConfigResolutionError
+from data_designer.slurm.planning.errors import PluginShardingError, SlurmConfigResolutionError
 from data_designer.slurm.planning.model_providers import (
     dump_hosted_model_providers,
 )
@@ -295,8 +295,6 @@ def _materialize_submission(
 
 def _materialize_run_config(authored: DataDesignerSlurmConfig) -> dict[str, JsonValue]:
     values = dict(authored.invocation.run_config)
-    if authored.array_tasks.count > 1 and authored.array_tasks.shardable_plugin_column_types:
-        values.setdefault("normalize_plugin_outputs", True)
     authored_early_shutdown = {"disable_early_shutdown", "shutdown_error_rate", "shutdown_error_window"}.intersection(
         values
     )
@@ -352,7 +350,7 @@ def _validate_sharding_constraints(
         if column_type == "custom":
             raise SlurmConfigResolutionError("multi-shard runs do not support custom columns")
         if column_type not in allowed_types:
-            raise SlurmConfigResolutionError(
+            raise PluginShardingError(
                 "multi-shard runs reject unknown column semantics. For independent, retry-safe plugins, "
                 "list each column_type in array_tasks.shardable_plugin_column_types"
             )
@@ -360,7 +358,7 @@ def _validate_sharding_constraints(
             raise SlurmConfigResolutionError("multi-shard runs do not support local callable validators")
         plugin_types.discard(column_type)
     if plugin_types:
-        raise SlurmConfigResolutionError("array_tasks.shardable_plugin_column_types contains unused column types")
+        raise PluginShardingError("array_tasks.shardable_plugin_column_types contains unused column types")
 
 
 def _validate_dependency_resolution(

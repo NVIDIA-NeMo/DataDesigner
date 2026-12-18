@@ -364,7 +364,15 @@ class ClientWorker:
                 mcp_providers=mcp_providers,
                 auto_configure_logging=False,
             )
-            designer.set_run_config(RunConfig.model_validate(plan.invocation.effective_run_config))
+            run_config = RunConfig.model_validate(plan.invocation.effective_run_config)
+            if plan.array_tasks.count > 1 and plan.array_tasks.shardable_plugin_column_types:
+                # Siblings can execute in different orders on different workers.
+                run_config._sharded_plugin_columns = tuple(
+                    (column.name, *column.side_effect_columns)
+                    for column in builder.get_column_configs()
+                    if column.column_type in plan.array_tasks.shardable_plugin_column_types
+                )
+            designer.set_run_config(run_config)
             return _ExecutionContext(plan, shard, builder, designer, requested_resume, retry_resume, dataset_path)
         except ClientWorkerError:
             raise

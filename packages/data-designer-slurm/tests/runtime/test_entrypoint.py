@@ -108,7 +108,7 @@ def test_native_phases_use_the_supplied_host_attempt_directory(
         entrypoint._client(client, {}, client_worker=ClientWorkerProcess(executor=lambda command: 0))
 
 
-@pytest.mark.parametrize("ephemeral", ("32768 60999", "9000 65000"))
+@pytest.mark.parametrize(("ephemeral", "hash_seed"), [("32768 60999", "1"), ("9000 65000", "2")])
 def test_client_phase_installs_and_runs_plugin_in_default_worker_process(
     monkeypatch: pytest.MonkeyPatch,
     runtime_case: RuntimeCase,
@@ -116,7 +116,9 @@ def test_client_phase_installs_and_runs_plugin_in_default_worker_process(
     tmp_path: Path,
     port_sysctls: Path,
     ephemeral: str,
+    hash_seed: str,
 ) -> None:
+    monkeypatch.setenv("PYTHONHASHSEED", hash_seed)
     (port_sysctls / "ip_local_port_range").write_text(ephemeral)
     case = _prepare_plugin_runtime_case(runtime_case, fake_plugin_overlay, tmp_path)
     scratch_root = tmp_path / "scratch"
@@ -162,9 +164,10 @@ def test_client_phase_installs_and_runs_plugin_in_default_worker_process(
     assert result.candidate_output_manifest is not None
     assert result.candidate_output_manifest.sha256 == candidate.compute_sha256()
     assert state.attempt.candidate_output == result.candidate_output_manifest
-    assert set(dataset.column_names) == {"record_id", "custom", "optional"}
-    assert dataset.schema.field("optional").type == pa.null()
-    assert dataset.column("custom").to_pylist() == ["plugin-marker"] * case.context.shard.requested_records
+    assert dataset.column_names == ["record_id", "root", "alpha", "alpha_optional", "beta", "beta_optional"]
+    for name in ("alpha", "beta"):
+        assert dataset.schema.field(f"{name}_optional").type == pa.null()
+        assert dataset.column(name).to_pylist() == ["plugin-marker"] * case.context.shard.requested_records
 
 
 @pytest.mark.parametrize("plan_fixture", ("single_node_plan", "shared_node_plan"))
@@ -325,8 +328,19 @@ def _prepare_plugin_runtime_case(
     payload = runtime_case.context.plan.model_dump(mode="json")
     _configure_identity_mount(payload, runtime_case.workspace)
     _configure_plugin_builder(payload)
-    payload["array_tasks"]["shardable_plugin_column_types"] = ["fake-slurm-column"]
-    payload["invocation"]["effective_run_config"]["normalize_plugin_outputs"] = True
+    payload["array_tasks"].update(count=2, shardable_plugin_column_types=["fake-slurm-column"])
+    first = payload["shards"][0]
+    first["record_range"]["end_index_exclusive"] = 4
+    payload["shards"].append(
+        dict(
+            first,
+            array_task_index=1,
+            shard_index=1,
+            shard_id="shard-00001",
+            record_range={"start_index": 4, "end_index_exclusive": 8},
+            resume_workspace={"path": first["resume_workspace"]["path"].replace("shard-00000", "shard-00001")},
+        )
+    )
     client = cast(dict[str, object], payload["client"])
     _configure_client_runtime(client, runtime_distributions)
     lock = _plugin_dependency_lock(client, runtime_distributions, wheel_path)
@@ -361,7 +375,9 @@ def _configure_plugin_builder(payload: dict[str, object]) -> None:
     builder = cast(dict[str, object], resolved_builder["inline"])
     cast(dict[str, object], builder["data_designer"])["columns"] = [
         {"name": "record_id", "column_type": "sampler", "sampler_type": "uuid", "params": {}},
-        {"name": "custom", "column_type": "fake-slurm-column"},
+        {"name": "root", "column_type": "expression", "expr": "{{ record_id }}"},
+        {"name": "alpha", "column_type": "fake-slurm-column"},
+        {"name": "beta", "column_type": "fake-slurm-column"},
     ]
     resolved_builder["content_sha256"] = compute_serialized_json_sha256(builder)
 
