@@ -19,7 +19,12 @@ from data_designer.slurm.client import ClientResult
 from data_designer.slurm.config import DataDesignerSlurmConfig
 from data_designer.slurm.contracts import AttemptId, ContractRecord, Identifier, ShardId, validate_absolute_path
 from data_designer.slurm.planning import ResolvedSlurmRunPlan
-from data_designer.slurm.state.errors import SlurmStateError, StateCorruptionError, StateNotFoundError
+from data_designer.slurm.state.errors import (
+    SlurmStateError,
+    StateConflictError,
+    StateCorruptionError,
+    StateNotFoundError,
+)
 from data_designer.slurm.state.execution import AttemptManifest, RunManifest, ShardManifest
 from data_designer.slurm.state.filesystem import (
     acquire_file_lock,
@@ -374,6 +379,22 @@ class StateStorage:
     def sync_attempt_directory(self, shard_id: ShardId, attempt_id: AttemptId) -> None:
         with self.open_attempt_directory(shard_id, attempt_id) as attempt_descriptor:
             sync_directory(attempt_descriptor)
+
+    def archive_uncheckpointed_dataset(self, shard_id: ShardId, attempt_id: AttemptId) -> None:
+        """Free the shared name so a fresh generation won't create a suffixed dataset."""
+        dataset = self.get_shard_path(shard_id) / _DATASET_DIRECTORY_NAME
+        archive = f"{_DATASET_DIRECTORY_NAME}.before-{attempt_id}"
+        with self.open_shard_directory(shard_id) as shard:
+            entries = os.listdir(shard)
+            if dataset.name not in entries:
+                return
+            with open_verified_child_directory(shard, dataset.name, dataset, require_private=False) as workspace:
+                if "metadata.json" in os.listdir(workspace):
+                    raise StateConflictError("a checkpoint appeared after retry planning")
+                if archive in entries:
+                    raise StateConflictError("prior dataset archive already exists")
+                os.rename(dataset.name, archive, src_dir_fd=shard, dst_dir_fd=shard)
+                sync_directory(shard)
 
     def ensure_dataset_directory(
         self,

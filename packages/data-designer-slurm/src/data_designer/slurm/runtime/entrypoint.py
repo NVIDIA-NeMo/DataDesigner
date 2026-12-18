@@ -173,15 +173,11 @@ def _client(
     context, writer = _load_context(arguments, environment)
     worker_process = client_worker or ClientWorkerProcess()
     generation_started_at = _now(context.attempt, _load_optional_readiness(context, writer))
-    resume_mode = (
-        context.plan.invocation.authored.resume
-        if context.retry_plan is None
-        else context.retry_plan.effective_resume_mode
-    )
+    retry_mode = context.client_resume_mode
     with writer.acquire_dataset_workspace(
         context.shard.shard_id,
         context.attempt.attempt_id,
-        resume_mode,
+        retry_mode or context.plan.invocation.authored.resume,
     ):
         return_code = worker_process.run(
             (
@@ -194,7 +190,7 @@ def _client(
                 context.attempt.attempt_id,
                 "--attempt-dir",
                 arguments.attempt_dir.as_posix(),
-                *(() if context.retry_plan is None else ("--resume-mode", context.retry_plan.effective_resume_mode)),
+                *(() if retry_mode is None else ("--resume-mode", retry_mode)),
                 *(argument for endpoint in arguments.endpoint for argument in ("--endpoint", endpoint)),
             )
         )

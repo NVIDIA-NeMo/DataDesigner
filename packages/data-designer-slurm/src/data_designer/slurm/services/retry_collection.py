@@ -77,19 +77,27 @@ class RunRetryCollectionBackend:
                 ),
             )
             effective_resume_mode = self._resolve_retry_resume_mode(resolved_plan, resume)
+            checkpoint_fresh_retry = False
             preview = coordinator.preview_active(shard_ids=shard_ids, observed_at=observed_at)
-            if preview is not None and effective_resume_mode not in {None, preview[0].effective_resume_mode}:
+            if (
+                preview is not None
+                and effective_resume_mode is not None
+                and (effective_resume_mode != preview[0].effective_resume_mode or preview[0].checkpoint_fresh_retry)
+            ):
                 preview = None
             if preview is not None:
                 effective_resume_mode = preview[0].effective_resume_mode
+                checkpoint_fresh_retry = preview[0].checkpoint_fresh_retry
                 shard_ids = tuple(shard.shard_id for shard in preview[0].planned_shards)
             elif effective_resume_mode is None:
                 preview = coordinator.preview(
                     shard_ids=shard_ids,
                     effective_resume_mode="never",
+                    checkpoint_fresh_retry=True,
                     observed_at=observed_at,
                 )
                 effective_resume_mode = self._resolve_if_possible_resume_mode(resolved_plan, preview[0], operation)
+                checkpoint_fresh_retry = effective_resume_mode == "never"
                 shard_ids = tuple(shard.shard_id for shard in preview[0].planned_shards)
             if dry_run:
                 if preview is None or preview[0].effective_resume_mode != effective_resume_mode:
@@ -113,6 +121,7 @@ class RunRetryCollectionBackend:
                     coordinator.retry(
                         shard_ids=shard_ids,
                         effective_resume_mode=effective_resume_mode,
+                        checkpoint_fresh_retry=checkpoint_fresh_retry,
                         observed_at=observed_at,
                     ),
                     key=lambda attempt: attempt.shard_id,
