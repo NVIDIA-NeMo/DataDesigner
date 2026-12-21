@@ -87,6 +87,13 @@ def test_huge_finite_weights_do_not_overflow() -> None:
     assert drawn[0] in {"a", "b"}
 
 
+def test_extreme_weight_ratio_keeps_every_positive_weight_eligible() -> None:
+    drawn = _generate(_generator(num_samples=2), {"values": ["heavy", "light"], "weights": [1e308, 1e-308]})
+
+    # The tiny positive weight underflows when normalized, but it must stay drawable.
+    assert sorted(drawn) == ["heavy", "light"]
+
+
 def test_empty_values_returns_empty_list() -> None:
     assert _generate(_generator(), {"values": [], "weights": []}) == []
 

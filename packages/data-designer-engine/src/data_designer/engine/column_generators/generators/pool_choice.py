@@ -39,36 +39,36 @@ class PoolChoiceCellGenerator(ColumnGeneratorCellByCell[PoolChoiceColumnConfig])
 
     def _parse_pool(self, pool: object) -> tuple[list[Any], list[float]]:
         if not isinstance(pool, Mapping):
-            raise self._rejection(
+            raise self._build_rejection(
                 "pool_not_object",
                 f"expected an object with 'values' and 'weights', got {type(pool).__name__}",
                 pool,
             )
         if set(pool.keys()) != _POOL_KEYS:
-            raise self._rejection(
+            raise self._build_rejection(
                 "pool_keys",
                 f"expected exactly the keys 'values' and 'weights', got {sorted(map(str, pool.keys()))}",
                 pool,
             )
 
-        values = self._as_sequence(pool["values"])
+        values = self._coerce_sequence(pool["values"])
         if values is None:
-            raise self._rejection("values_not_array", "the 'values' entry must be a list, tuple or array", pool)
-        weights = self._as_sequence(pool["weights"])
+            raise self._build_rejection("values_not_array", "the 'values' entry must be a list, tuple or array", pool)
+        weights = self._coerce_sequence(pool["weights"])
         if weights is None:
-            raise self._rejection("weights_not_array", "the 'weights' entry must be a list, tuple or array", pool)
+            raise self._build_rejection("weights_not_array", "the 'weights' entry must be a list, tuple or array", pool)
         if len(values) != len(weights):
-            raise self._rejection(
+            raise self._build_rejection(
                 "weights_length_mismatch",
                 f"'values' has {len(values)} entries but 'weights' has {len(weights)}",
                 pool,
             )
 
-        numeric_weights = [self._as_weight(weight, pool) for weight in weights]
+        numeric_weights = [self._coerce_weight(weight, pool) for weight in weights]
         if not values:
             return [], numeric_weights
         if not any(weight > 0 for weight in numeric_weights):
-            raise self._rejection(
+            raise self._build_rejection(
                 "no_positive_weight",
                 "every weight is zero, so no value can be drawn",
                 pool,
@@ -80,29 +80,41 @@ class PoolChoiceCellGenerator(ColumnGeneratorCellByCell[PoolChoiceColumnConfig])
             return []
 
         rng = check_random_state(None)
-        probabilities = lazy.np.asarray(weights, dtype=float)
-        # Scale by the maximum first so very large finite weights cannot overflow the sum.
-        probabilities /= probabilities.max()
-        probabilities /= probabilities.sum()
-        eligible = int(lazy.np.count_nonzero(probabilities))
+        probabilities = self._compute_probabilities(weights)
+        eligible = sum(1 for weight in weights if weight > 0)
         replace = self.config.replace
         size = self.config.num_samples if replace else min(self.config.num_samples, eligible)
         positions = rng.choice(len(values), size=size, replace=replace, p=probabilities)
-        drawn = [self._to_python_builtin(values[int(position)]) for position in positions]
+        drawn = [self._convert_to_python_builtin(values[int(position)]) for position in positions]
 
         if self.config.storage_encoding == "json":
             for value in drawn:
                 try:
                     validate_json_storable(value)
                 except TypeError as exc:
-                    raise self._rejection(
+                    raise self._build_rejection(
                         "json_storage_unsupported_type",
                         f"drawn value cannot be stored as JSON: {exc}",
                     ) from None
         return drawn
 
     @staticmethod
-    def _as_sequence(value: object) -> list[Any] | None:
+    def _compute_probabilities(weights: list[float]) -> Any:
+        weight_array = lazy.np.asarray(weights, dtype=float)
+        # Scale by the maximum first so very large finite weights cannot overflow the sum.
+        probabilities = weight_array / weight_array.max()
+        probabilities /= probabilities.sum()
+        # A weight ratio beyond float range underflows to zero even though the
+        # weight is positive. Keep every positive weight drawable, especially
+        # when drawing without replacement.
+        underflowed = (probabilities == 0) & (weight_array > 0)
+        if underflowed.any():
+            probabilities[underflowed] = lazy.np.finfo(float).tiny
+            probabilities /= probabilities.sum()
+        return probabilities
+
+    @staticmethod
+    def _coerce_sequence(value: object) -> list[Any] | None:
         if isinstance(value, lazy.np.ndarray):
             listed = value.tolist()
             return listed if isinstance(listed, list) else None
@@ -110,40 +122,40 @@ class PoolChoiceCellGenerator(ColumnGeneratorCellByCell[PoolChoiceColumnConfig])
             return list(value)
         return None
 
-    def _as_weight(self, weight: object, pool: object) -> float:
+    def _coerce_weight(self, weight: object, pool: object) -> float:
         if isinstance(weight, bool) or not isinstance(weight, numbers.Real):
-            raise self._rejection(
+            raise self._build_rejection(
                 "non_numeric_weight",
                 f"weight {weight!r} is not a number",
                 pool,
             )
         numeric_weight = float(weight)
         if not math.isfinite(numeric_weight):
-            raise self._rejection("non_finite_weight", f"weight {weight!r} is not finite", pool)
+            raise self._build_rejection("non_finite_weight", f"weight {weight!r} is not finite", pool)
         if numeric_weight < 0:
-            raise self._rejection("negative_weight", f"weight {weight!r} is negative", pool)
+            raise self._build_rejection("negative_weight", f"weight {weight!r} is negative", pool)
         return numeric_weight
 
     @classmethod
-    def _to_python_builtin(cls, value: Any) -> Any:
+    def _convert_to_python_builtin(cls, value: Any) -> Any:
         if isinstance(value, lazy.np.ndarray):
-            return [cls._to_python_builtin(item) for item in value.tolist()]
+            return [cls._convert_to_python_builtin(item) for item in value.tolist()]
         if isinstance(value, lazy.np.generic):
-            return cls._to_python_builtin(value.item())
+            return cls._convert_to_python_builtin(value.item())
         if isinstance(value, Mapping):
-            return {key: cls._to_python_builtin(item) for key, item in value.items()}
+            return {key: cls._convert_to_python_builtin(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
-            return [cls._to_python_builtin(item) for item in value]
+            return [cls._convert_to_python_builtin(item) for item in value]
         return value
 
-    def _rejection(self, reason: str, detail: str, pool: object = _UNSET) -> PoolChoiceError:
+    def _build_rejection(self, reason: str, detail: str, pool: object = _UNSET) -> PoolChoiceError:
         message = f"Pool-choice column {self.config.name!r} rejected a row: {detail}"
         if pool is not _UNSET:
-            message += f" (pool={self._pool_repr(pool)})"
+            message += f" (pool={self._format_pool_repr(pool)})"
         return PoolChoiceError(message, column_name=self.config.name, reason=reason)
 
     @staticmethod
-    def _pool_repr(pool: object) -> str:
+    def _format_pool_repr(pool: object) -> str:
         text = repr(pool)
         if len(text) > _MAX_POOL_REPR_LENGTH:
             return text[: _MAX_POOL_REPR_LENGTH - 3] + "..."

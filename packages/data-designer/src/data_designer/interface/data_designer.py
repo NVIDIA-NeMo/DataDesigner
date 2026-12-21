@@ -329,7 +329,7 @@ class DataDesigner(DataDesignerInterface[DatasetCreationResults]):
             # Surface the original task error when the run produced 0 records due to a
             # deterministic non-retryable failure (e.g. bad seed source). Without this,
             # the user sees a generic FileNotFoundError-on-parquet that obscures the cause.
-            cause_detail = self._empty_run_cause_detail(builder)
+            cause_detail = self._format_empty_run_cause_detail(builder)
             if cause_detail is not None and builder.actual_num_records == 0:
                 raise DataDesignerGenerationError(f"🛑 {cause_detail}") from (
                     builder.first_pool_rejection or builder.first_non_retryable_error
@@ -352,7 +352,7 @@ class DataDesigner(DataDesignerInterface[DatasetCreationResults]):
                     "🛑 Dataset is empty — early shutdown was triggered before any records "
                     "could complete. Check the warnings above for the contributing failures."
                 )
-            cause_detail = self._empty_run_cause_detail(builder)
+            cause_detail = self._format_empty_run_cause_detail(builder)
             if cause_detail is not None and builder.actual_num_records == 0:
                 raise DataDesignerGenerationError(f"🛑 {cause_detail}") from (
                     builder.first_pool_rejection or builder.first_non_retryable_error
@@ -454,7 +454,7 @@ class DataDesigner(DataDesignerInterface[DatasetCreationResults]):
                     "🛑 Preview is empty — early shutdown was triggered before any records "
                     "could complete. Check the warnings above for the contributing failures."
                 )
-            cause_detail = self._empty_run_cause_detail(builder)
+            cause_detail = self._format_empty_run_cause_detail(builder)
             if cause_detail is not None and builder.actual_num_records == 0:
                 raise DataDesignerGenerationError(f"🛑 {cause_detail}") from (
                     builder.first_pool_rejection or builder.first_non_retryable_error
@@ -741,7 +741,7 @@ class DataDesigner(DataDesignerInterface[DatasetCreationResults]):
         )
 
     @staticmethod
-    def _empty_run_cause_detail(builder: DatasetBuilder) -> str | None:
+    def _format_empty_run_cause_detail(builder: DatasetBuilder) -> str | None:
         """Summarize the recorded causes of a zero-record run.
 
         Pool-choice rejections do not count toward early shutdown, so they are
