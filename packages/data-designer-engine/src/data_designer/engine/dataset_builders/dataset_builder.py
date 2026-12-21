@@ -34,6 +34,7 @@ from data_designer.engine.column_generators.generators.base import (
     ColumnGenerator,
     GenerationStrategy,
 )
+from data_designer.engine.column_generators.utils.errors import PoolChoiceError
 from data_designer.engine.compiler import compile_data_designer_config
 from data_designer.engine.dataset_builders.async_scheduler import AsyncTaskScheduler
 from data_designer.engine.dataset_builders.errors import DatasetGenerationError
@@ -196,6 +197,10 @@ class DatasetBuilder:
         # async run, if any. Used by the interface to surface the original cause
         # when a run produces 0 records due to deterministic failures.
         self._first_non_retryable_error: Exception | None = None
+        # First pool-choice rejection in the most recent async run. Rejections
+        # stay out of the early-shutdown window, so the interface names this
+        # separately when a run produces 0 records.
+        self._first_pool_rejection: PoolChoiceError | None = None
 
         self._data_designer_config = compile_data_designer_config(
             data_designer_config, resource_provider, self._registry.processors
@@ -266,6 +271,11 @@ class DatasetBuilder:
     def first_non_retryable_error(self) -> Exception | None:
         """First non-retryable error captured by the scheduler in the most recent run."""
         return self._first_non_retryable_error
+
+    @property
+    def first_pool_rejection(self) -> PoolChoiceError | None:
+        """First pool-choice row rejection captured in the most recent async run."""
+        return self._first_pool_rejection
 
     @functools.cached_property
     def single_column_configs(self) -> list[ColumnConfigT]:
@@ -608,6 +618,7 @@ class DatasetBuilder:
         self._partial_row_groups = ()
         self._actual_num_records = -1
         self._first_non_retryable_error = None
+        self._first_pool_rejection = None
         self._task_traces = []
 
     def _build_async_preview(self, generators: list[ColumnGenerator], num_records: int) -> pd.DataFrame:
@@ -635,6 +646,7 @@ class DatasetBuilder:
             self._partial_row_groups = scheduler.partial_row_groups
             self._actual_num_records = buffer_manager.actual_num_records
             self._first_non_retryable_error = scheduler.first_non_retryable_error
+            self._first_pool_rejection = scheduler.first_pool_rejection
 
         if not buffer_manager.has_row_group(0):
             return lazy.pd.DataFrame()
@@ -941,6 +953,7 @@ class DatasetBuilder:
                 self._partial_row_groups = scheduler.partial_row_groups
                 self._actual_num_records = buffer_manager.actual_num_records
                 self._first_non_retryable_error = scheduler.first_non_retryable_error
+                self._first_pool_rejection = scheduler.first_pool_rejection
 
         # Emit telemetry
         try:

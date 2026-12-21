@@ -263,6 +263,19 @@ class ExpressionColumnStatistics(GeneralColumnStatistics):
     column_type: Literal[DataDesignerColumnType.EXPRESSION.value] = DataDesignerColumnType.EXPRESSION.value
 
 
+class PoolChoiceColumnStatistics(GeneralColumnStatistics):
+    """Container for statistics on pool-choice columns.
+
+    Inherits general statistics. Pool-choice columns draw values from a per-record
+    pool, so their stored output is a list of drawn values.
+
+    Attributes:
+        column_type: Discriminator field, always "pool-choice" for this statistics type.
+    """
+
+    column_type: Literal[DataDesignerColumnType.POOL_CHOICE.value] = DataDesignerColumnType.POOL_CHOICE.value
+
+
 class ValidationColumnStatistics(GeneralColumnStatistics):
     """Container for statistics on validation result columns.
 
@@ -399,11 +412,13 @@ ColumnStatisticsT: TypeAlias = (
     | SeedDatasetColumnStatistics
     | ValidationColumnStatistics
     | ExpressionColumnStatistics
+    | PoolChoiceColumnStatistics
 )
 
 
 DEFAULT_COLUMN_STATISTICS_MAP = {
     DataDesignerColumnType.EXPRESSION: ExpressionColumnStatistics,
+    DataDesignerColumnType.POOL_CHOICE: PoolChoiceColumnStatistics,
     DataDesignerColumnType.LLM_CODE: LLMCodeColumnStatistics,
     DataDesignerColumnType.LLM_JUDGE: LLMJudgedColumnStatistics,
     DataDesignerColumnType.LLM_STRUCTURED: LLMStructuredColumnStatistics,

@@ -12,7 +12,7 @@ Columns are **declarative specifications**. You describe *what* you want, and th
 
 ## Column Types
 
-Data Designer provides eleven built-in column types, each optimized for different generation scenarios.
+Data Designer provides twelve built-in column types, each optimized for different generation scenarios.
 
 ### 🎲 Sampler Columns
 
@@ -256,6 +256,32 @@ Template capabilities:
 - **Arithmetic**: Add, subtract, multiply, divide
 
 By default, a text value from another column that parses as a JSON number, boolean or null is converted before rendering, so `"1.10"` renders as `1.1` and `"true"` as `True`. This applies to every template, including LLM prompts and `skip.when`, and Data Designer logs one warning per affected column for the whole run. Set `RunConfig(keep_template_scalar_strings=True)` to render text values exactly as written. With that setting, cast numbers stored as text before doing math with them, for example `{{ quantity | int + 1 }}`, and compare text flags explicitly in `skip.when`, for example `when="{{ flag == 'true' }}"`, because `"false"` is a non-empty string. Columns holding a JSON object or array support nested access such as `{{ result.score }}` either way. When resuming, `resume=ResumeMode.ALWAYS` refuses to continue a run that used the other value, and `ResumeMode.IF_POSSIBLE` starts a fresh run instead.
+
+### 🎰 Pool-Choice Columns
+
+Pool-choice columns draw values from a pool held in another column of the same record. Set `source_column` to the column holding each record's pool object:
+
+```yaml
+columns:
+  - name: region
+    column_type: pool-choice
+    source_column: geography_pool
+    num_samples: 1
+```
+
+Each pool cell is an object with one weight per value:
+
+```json
+{"values": ["east", "west"], "weights": [8, 2]}
+```
+
+Weights are relative: equal weights give a uniform draw, and a zero weight excludes its position. `num_samples` (default `1`) sets how many values to draw; draws are without replacement by default, so set `replace: true` to draw more values than the pool has eligible positions. The output is always a list of drawn values, such as `["east"]`.
+
+Pools can come from the seed dataset or from an earlier column. `values` may hold any JSON-representable value. For nested values that vary across rows, put them in `values` as JSON strings: the column returns the selected strings exactly as supplied, and you can `json.loads` them downstream.
+
+Drawn values are stored as JSON by default so they round-trip exactly, including mixed types. Set `storage_encoding: null` to keep native Parquet storage when the output type is fixed.
+
+An empty pool, `{"values": [], "weights": []}`, produces `[]` and keeps the row. An invalid pool - a null or non-object cell, missing or extra keys, non-array `values` or `weights`, a weights length that doesn't match `values`, a negative, non-finite or non-numeric weight, or a non-empty pool whose weights are all zero - drops that row with a warning, and those drops do not count toward early shutdown. A run where every pool is invalid fails with the column name and the first rejection reason.
 
 ### 🔍 Validation Columns
 

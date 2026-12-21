@@ -73,6 +73,7 @@ def validate_data_designer_config(
     violations.extend(validate_prompt_templates(columns=columns, allowed_references=allowed_references))
     violations.extend(validate_code_validation(columns=columns))
     violations.extend(validate_expression_references(columns=columns, allowed_references=allowed_references))
+    violations.extend(validate_pool_choice_references(columns=columns, allowed_references=allowed_references))
     violations.extend(validate_skip_references(columns=columns, allowed_references=allowed_references))
     violations.extend(validate_columns_not_all_dropped(columns=columns, processor_configs=processor_configs))
     violations.extend(validate_drop_columns_processor(columns=columns, processor_configs=processor_configs))
@@ -471,6 +472,29 @@ def validate_expression_references(
                         level=ViolationLevel.ERROR,
                     )
                 )
+    return violations
+
+
+def validate_pool_choice_references(
+    columns: list[ColumnConfigT],
+    allowed_references: list[str],
+) -> list[Violation]:
+    """Check that each pool-choice column reads its pool from a known column."""
+    pool_choice_columns = [c for c in columns if c.column_type == DataDesignerColumnType.POOL_CHOICE]
+    violations = []
+    for pool_choice_column in pool_choice_columns:
+        if pool_choice_column.source_column not in allowed_references:
+            violations.append(
+                Violation(
+                    column=pool_choice_column.name,
+                    type=ViolationType.INVALID_REFERENCE,
+                    message=(
+                        f"Pool-choice column '{pool_choice_column.name}' reads its pool from missing "
+                        f"column '{pool_choice_column.source_column}'."
+                    ),
+                    level=ViolationLevel.ERROR,
+                )
+            )
     return violations
 
 

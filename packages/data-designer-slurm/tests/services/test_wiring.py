@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from pydantic import JsonValue
@@ -17,7 +18,7 @@ from pydantic import JsonValue
 import data_designer.slurm.services.retry_collection as retry_collection_module
 import data_designer.slurm.services.wiring as wiring_module
 from data_designer.config import default_model_settings
-from data_designer.config.config_builder import DataDesignerConfigBuilder
+from data_designer.config.config_builder import BuilderConfig, DataDesignerConfigBuilder
 from data_designer.config.models import ModelProvider
 from data_designer.slurm.benchmark.compiler import BenchmarkCompiler
 from data_designer.slurm.client.dependencies import ResolvedClientDependencies
@@ -800,6 +801,28 @@ def test_submit_validation_defers_overlay_plugin_components(
         None,
         SlurmServiceOperation.EXECUTE_RUN,
     )
+
+
+def test_submit_validation_recognizes_pool_choice_as_builtin(
+    authored_run_single: DataDesignerSlurmConfig,
+) -> None:
+    payload = authored_run_single.model_dump(mode="json")
+    payload["client"]["dependencies"]["requirements"] = ["example-plugin==1.0.0"]
+    payload["builder"]["inline"]["data_designer"]["columns"] = [
+        {"name": "pool", "column_type": "expression", "expr": "1", "dtype": "int"},
+        {"name": "picked", "column_type": "pool-choice", "source_column": "pool"},
+    ]
+    authored = DataDesignerSlurmConfig.model_validate(payload)
+
+    with patch.object(BuilderConfig, "model_validate", wraps=BuilderConfig.model_validate) as validate_mock:
+        wiring_module._validate_builder_for_submission(  # noqa: SLF001
+            authored,
+            None,
+            SlurmServiceOperation.EXECUTE_RUN,
+        )
+
+    validated_columns = validate_mock.call_args.args[0]["data_designer"]["columns"]
+    assert [column["name"] for column in validated_columns] == ["pool", "picked"]
 
 
 def test_submit_validation_rejects_invalid_model_with_overlay_plugin_column(

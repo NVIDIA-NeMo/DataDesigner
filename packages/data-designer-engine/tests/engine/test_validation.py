@@ -13,6 +13,7 @@ from data_designer.config.column_configs import (
     LLMCodeColumnConfig,
     LLMJudgeColumnConfig,
     LLMTextColumnConfig,
+    PoolChoiceColumnConfig,
     SamplerColumnConfig,
     Score,
     SeedDatasetColumnConfig,
@@ -35,6 +36,7 @@ from data_designer.engine.validation import (
     validate_data_designer_config,
     validate_drop_columns_processor,
     validate_expression_references,
+    validate_pool_choice_references,
     validate_prompt_templates,
     validate_schema_transform_processor,
     validate_skip_references,
@@ -123,6 +125,7 @@ ALLOWED_REFERENCE = [c.name for c in COLUMNS]
 @patch("data_designer.engine.validation.validate_prompt_templates")
 @patch("data_designer.engine.validation.validate_code_validation")
 @patch("data_designer.engine.validation.validate_expression_references")
+@patch("data_designer.engine.validation.validate_pool_choice_references")
 @patch("data_designer.engine.validation.validate_skip_references")
 @patch("data_designer.engine.validation.validate_columns_not_all_dropped")
 @patch("data_designer.engine.validation.validate_drop_columns_processor")
@@ -132,6 +135,7 @@ def test_validate_data_designer_config(
     mock_validate_drop_columns_processor: Mock,
     mock_validate_columns_not_all_dropped: Mock,
     mock_validate_skip_references: Mock,
+    mock_validate_pool_choice_references: Mock,
     mock_validate_expression_references: Mock,
     mock_validate_code_validation: Mock,
     mock_validate_prompt_templates: Mock,
@@ -197,6 +201,7 @@ def test_validate_data_designer_config(
     assert len(violations) == 7
     mock_validate_columns_not_all_dropped.assert_called_once()
     mock_validate_expression_references.assert_called_once()
+    mock_validate_pool_choice_references.assert_called_once()
     mock_validate_skip_references.assert_called_once()
     mock_validate_code_validation.assert_called_once()
     mock_validate_prompt_templates.assert_called_once()
@@ -476,6 +481,27 @@ def test_validate_expression_references():
     )
     assert len(violations) == 1
     assert violations[0].type == ViolationType.EXPRESSION_REFERENCE_MISSING
+
+
+def test_validate_pool_choice_references_missing_source_column() -> None:
+    violations = validate_pool_choice_references(
+        [PoolChoiceColumnConfig(name="picked", source_column="missing")],
+        allowed_references=["known"],
+    )
+
+    assert len(violations) == 1
+    assert violations[0].type == ViolationType.INVALID_REFERENCE
+    assert violations[0].column == "picked"
+    assert violations[0].level == ViolationLevel.ERROR
+
+
+def test_validate_pool_choice_references_valid() -> None:
+    violations = validate_pool_choice_references(
+        [PoolChoiceColumnConfig(name="picked", source_column="pool")],
+        allowed_references=["pool"],
+    )
+
+    assert violations == []
 
 
 def test_validate_schema_transform_processor():

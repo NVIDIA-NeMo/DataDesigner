@@ -329,9 +329,11 @@ class DataDesigner(DataDesignerInterface[DatasetCreationResults]):
             # Surface the original task error when the run produced 0 records due to a
             # deterministic non-retryable failure (e.g. bad seed source). Without this,
             # the user sees a generic FileNotFoundError-on-parquet that obscures the cause.
-            root_cause = builder.first_non_retryable_error
-            if root_cause is not None and builder.actual_num_records == 0:
-                raise DataDesignerGenerationError(f"🛑 {type(root_cause).__name__}: {root_cause}") from root_cause
+            cause_detail = self._empty_run_cause_detail(builder)
+            if cause_detail is not None and builder.actual_num_records == 0:
+                raise DataDesignerGenerationError(f"🛑 {cause_detail}") from (
+                    builder.first_pool_rejection or builder.first_non_retryable_error
+                )
             raise DataDesignerGenerationError(
                 f"🛑 Failed to load generated dataset — all records may have been dropped "
                 f"due to generation failures. Check the warnings above for details. Original error: {e}"
@@ -350,9 +352,11 @@ class DataDesigner(DataDesignerInterface[DatasetCreationResults]):
                     "🛑 Dataset is empty — early shutdown was triggered before any records "
                     "could complete. Check the warnings above for the contributing failures."
                 )
-            root_cause = builder.first_non_retryable_error
-            if root_cause is not None and builder.actual_num_records == 0:
-                raise DataDesignerGenerationError(f"🛑 {type(root_cause).__name__}: {root_cause}") from root_cause
+            cause_detail = self._empty_run_cause_detail(builder)
+            if cause_detail is not None and builder.actual_num_records == 0:
+                raise DataDesignerGenerationError(f"🛑 {cause_detail}") from (
+                    builder.first_pool_rejection or builder.first_non_retryable_error
+                )
             raise DataDesignerGenerationError(
                 "🛑 Dataset is empty — all records were dropped due to generation failures. "
                 "Check the warnings above for details on which columns failed."
@@ -450,9 +454,11 @@ class DataDesigner(DataDesignerInterface[DatasetCreationResults]):
                     "🛑 Preview is empty — early shutdown was triggered before any records "
                     "could complete. Check the warnings above for the contributing failures."
                 )
-            root_cause = builder.first_non_retryable_error
-            if root_cause is not None and builder.actual_num_records == 0:
-                raise DataDesignerGenerationError(f"🛑 {type(root_cause).__name__}: {root_cause}") from root_cause
+            cause_detail = self._empty_run_cause_detail(builder)
+            if cause_detail is not None and builder.actual_num_records == 0:
+                raise DataDesignerGenerationError(f"🛑 {cause_detail}") from (
+                    builder.first_pool_rejection or builder.first_non_retryable_error
+                )
             raise DataDesignerGenerationError(
                 "🛑 Dataset is empty — all records were dropped due to generation or processing failures. "
                 "Check the warnings above for details on which columns failed."
@@ -732,6 +738,24 @@ class DataDesigner(DataDesignerInterface[DatasetCreationResults]):
         return DatasetBuilder(
             data_designer_config=data_designer_config,
             resource_provider=resource_provider,
+        )
+
+    @staticmethod
+    def _empty_run_cause_detail(builder: DatasetBuilder) -> str | None:
+        """Summarize the recorded causes of a zero-record run.
+
+        Pool-choice rejections do not count toward early shutdown, so they are
+        listed first and separately from the first non-retryable error.
+        """
+        pool_rejection = builder.first_pool_rejection
+        root_cause = builder.first_non_retryable_error
+        if pool_rejection is None:
+            return None if root_cause is None else f"{type(root_cause).__name__}: {root_cause}"
+        if root_cause is None or root_cause is pool_rejection:
+            return f"{type(pool_rejection).__name__}: {pool_rejection}"
+        return (
+            f"{type(pool_rejection).__name__}: {pool_rejection}; "
+            f"first non-retryable error: {type(root_cause).__name__}: {root_cause}"
         )
 
     def _create_dataset_profiler(

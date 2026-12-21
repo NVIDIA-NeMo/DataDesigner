@@ -27,6 +27,7 @@ from data_designer.engine.capacity import (
     RequestAdmissionConfigSnapshot,
     RowGroupAdmission,
 )
+from data_designer.engine.column_generators.utils.errors import PoolChoiceError
 from data_designer.engine.context import (
     current_row_group,
     current_row_group_start_offset,
@@ -345,6 +346,11 @@ class AsyncTaskScheduler:
         # context naturally because the from_scratch task raised; the async
         # engine drops rows and continues, losing the cause unless we capture it.
         self._first_non_retryable_error: Exception | None = None
+        # First pool-choice rejection and the (column, reason) pairs already logged.
+        # Rejections drop their row but stay out of the early-shutdown window, so
+        # they are logged once per reason instead of once per row.
+        self._first_pool_rejection: PoolChoiceError | None = None
+        self._logged_pool_rejections: set[tuple[str, str]] = set()
         self._fatal_worker_error: BaseException | None = None
         self._cancel_requested = Event()
         self._run_loop: asyncio.AbstractEventLoop | None = None
@@ -451,6 +457,15 @@ class AsyncTaskScheduler:
         Returns ``None`` for runs that completed without non-retryable errors.
         """
         return self._first_non_retryable_error
+
+    @property
+    def first_pool_rejection(self) -> PoolChoiceError | None:
+        """The first pool-choice row rejection captured by the scheduler, if any.
+
+        Rejections do not count toward early shutdown, so the interface uses this
+        to name the column and reason when a run produces 0 records.
+        """
+        return self._first_pool_rejection
 
     @property
     def retryable_outcome_metrics(self) -> dict[str, object]:
@@ -1812,6 +1827,25 @@ class AsyncTaskScheduler:
         if errors / self._shutdown_error_window >= self._shutdown_error_rate:
             self._early_shutdown = True
 
+    def _record_pool_rejection(self, exc: PoolChoiceError, task: Task) -> None:
+        """Keep the first rejection and log one warning per (column, reason).
+
+        A pool-choice rejection drops only its row, so per-row logging would drown
+        the run log when a whole column's pools are malformed.
+        """
+        if self._first_pool_rejection is None:
+            self._first_pool_rejection = exc
+        key = (exc.column_name, exc.reason)
+        if key in self._logged_pool_rejections:
+            return
+        self._logged_pool_rejections.add(key)
+        logger.warning(
+            "%s (first at rg=%s, row=%s; further rows with this reason are not logged).",
+            exc,
+            task.row_group,
+            task.row_index,
+        )
+
     @staticmethod
     def _retryable_error_kind(exc: Exception | None) -> str:
         if isinstance(exc, ModelRequestAdmissionTimeoutError):
@@ -2050,7 +2084,8 @@ class AsyncTaskScheduler:
             # the early-shutdown gate. Retryable errors (rate-limit, timeout,
             # transient 5xx, connection blips) cluster under provider degradation
             # and would otherwise trip the gate even when salvage could recover.
-            if not retryable:
+            # Pool-choice rejections drop a row by design and stay out of the window.
+            if not retryable and not isinstance(exc, PoolChoiceError):
                 self._check_error_rate(success=False)
             if uses_model_stage_resource and generator_call_state.invoked:
                 self._record_retryable_outcome(retryable=retryable, exc=exc)
@@ -2083,18 +2118,21 @@ class AsyncTaskScheduler:
                 # seed failures). Subsequent failures are still logged below.
                 if self._first_non_retryable_error is None:
                     self._first_non_retryable_error = exc
-                log_message = (
-                    f"Non-retryable failure on {task.column}[rg={task.row_group}, row={task.row_index}]: {exc}"
-                )
-                if self._is_expected_non_retryable(exc):
-                    logger.warning(log_message)
-                elif self._is_internal_bug(exc):
-                    logger.error("Unexpected fatal %s", log_message, exc_info=True)
-                    self._fatal_worker_error = exc
-                    self._wake_event.set()
-                    raise
+                if isinstance(exc, PoolChoiceError):
+                    self._record_pool_rejection(exc, task)
                 else:
-                    logger.error("Unexpected %s", log_message, exc_info=True)
+                    log_message = (
+                        f"Non-retryable failure on {task.column}[rg={task.row_group}, row={task.row_index}]: {exc}"
+                    )
+                    if self._is_expected_non_retryable(exc):
+                        logger.warning(log_message)
+                    elif self._is_internal_bug(exc):
+                        logger.error("Unexpected fatal %s", log_message, exc_info=True)
+                        self._fatal_worker_error = exc
+                        self._wake_event.set()
+                        raise
+                    else:
+                        logger.error("Unexpected %s", log_message, exc_info=True)
                 # Non-retryable data/user/provider failures drop the affected row(s);
                 # internal bug-shaped failures above abort the run instead.
                 if task.row_index is not None:
