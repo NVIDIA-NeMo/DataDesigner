@@ -46,6 +46,17 @@ def test_without_replacement_draws_distinct_positions() -> None:
     assert sorted(drawn) == ["a", "a", "b"]
 
 
+def test_ordinary_weights_use_one_batched_draw(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args: object, **kwargs: object) -> list[int]:
+        raise AssertionError("sequential draws are only for unrepresentable weight ratios")
+
+    monkeypatch.setattr(PoolChoiceCellGenerator, "_draw_without_replacement", fail)
+    drawn = _generate(_generator(num_samples=2), {"values": ["a", "b", "c"], "weights": [3, 2, 1]})
+
+    assert len(drawn) == 2
+    assert len(set(drawn)) == 2
+
+
 @pytest.mark.parametrize("num_samples", [1, 2, 5])
 def test_without_replacement_clamps_to_eligible_positions(num_samples: int) -> None:
     drawn = _generate(_generator(num_samples=num_samples), {"values": ["a", "b", "c"], "weights": [0, 2, 0]})

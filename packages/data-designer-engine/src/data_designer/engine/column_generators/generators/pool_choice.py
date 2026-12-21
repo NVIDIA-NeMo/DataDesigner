@@ -81,13 +81,16 @@ class PoolChoiceCellGenerator(ColumnGeneratorCellByCell[PoolChoiceColumnConfig])
 
         rng = check_random_state(None)
         replace = self.config.replace
+        probabilities = self._compute_probabilities(weights)
         if replace:
-            positions = rng.choice(
-                len(values), size=self.config.num_samples, replace=True, p=self._compute_probabilities(weights)
-            )
+            positions = rng.choice(len(values), size=self.config.num_samples, replace=True, p=probabilities)
         else:
             eligible = sum(1 for weight in weights if weight > 0)
-            positions = self._draw_without_replacement(weights, min(self.config.num_samples, eligible), rng)
+            size = min(self.config.num_samples, eligible)
+            if size <= 1 or not self._has_unrepresentable_weight(weights):
+                positions = rng.choice(len(values), size=size, replace=False, p=probabilities)
+            else:
+                positions = self._draw_without_replacement(weights, size, rng)
         drawn = [self._convert_to_python_builtin(values[int(position)]) for position in positions]
 
         if self.config.storage_encoding == "json":
@@ -100,6 +103,13 @@ class PoolChoiceCellGenerator(ColumnGeneratorCellByCell[PoolChoiceColumnConfig])
                         f"drawn value cannot be stored as JSON: {exc}",
                     ) from None
         return drawn
+
+    @staticmethod
+    def _has_unrepresentable_weight(weights: list[float]) -> bool:
+        """Return True when a positive weight normalizes to zero."""
+        weight_array = lazy.np.asarray(weights, dtype=float)
+        scaled = weight_array / weight_array.max()
+        return bool(lazy.np.any((scaled == 0) & (weight_array > 0)))
 
     def _draw_without_replacement(self, weights: list[float], size: int, rng: Any) -> list[int]:
         """Draw positions one at a time so later draws keep their relative weights.
