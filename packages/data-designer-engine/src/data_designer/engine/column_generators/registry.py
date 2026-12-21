@@ -13,6 +13,7 @@ from data_designer.config.column_configs import (
     LLMJudgeColumnConfig,
     LLMStructuredColumnConfig,
     LLMTextColumnConfig,
+    PoolChoiceColumnConfig,
     ValidationColumnConfig,
 )
 from data_designer.config.column_types import DataDesignerColumnType
@@ -27,6 +28,7 @@ from data_designer.engine.column_generators.generators.llm_completion import (
     LLMStructuredCellGenerator,
     LLMTextCellGenerator,
 )
+from data_designer.engine.column_generators.generators.pool_choice import PoolChoiceCellGenerator
 from data_designer.engine.column_generators.generators.samplers import SamplerColumnGenerator
 from data_designer.engine.column_generators.generators.seed_dataset import SeedDatasetColumnGenerator
 from data_designer.engine.column_generators.generators.validation import ValidationColumnGenerator
@@ -49,6 +51,7 @@ def create_default_column_generator_registry(with_plugins: bool = True) -> Colum
     registry.register(DataDesignerColumnType.LLM_CODE, LLMCodeCellGenerator, LLMCodeColumnConfig)
     registry.register(DataDesignerColumnType.LLM_JUDGE, LLMJudgeCellGenerator, LLMJudgeColumnConfig)
     registry.register(DataDesignerColumnType.EXPRESSION, ExpressionColumnGenerator, ExpressionColumnConfig)
+    registry.register(DataDesignerColumnType.POOL_CHOICE, PoolChoiceCellGenerator, PoolChoiceColumnConfig)
     registry.register(DataDesignerColumnType.EMBEDDING, EmbeddingCellGenerator, EmbeddingColumnConfig)
     registry.register(DataDesignerColumnType.SAMPLER, SamplerColumnGenerator, SamplerMultiColumnConfig)
     registry.register(DataDesignerColumnType.SEED_DATASET, SeedDatasetColumnGenerator, SeedDatasetMultiColumnConfig)

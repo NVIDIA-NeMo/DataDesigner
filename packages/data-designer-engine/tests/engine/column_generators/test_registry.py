@@ -9,6 +9,7 @@ from data_designer.engine.column_generators.generators.llm_completion import (
     LLMStructuredCellGenerator,
     LLMTextCellGenerator,
 )
+from data_designer.engine.column_generators.generators.pool_choice import PoolChoiceCellGenerator
 from data_designer.engine.column_generators.generators.samplers import SamplerColumnGenerator
 from data_designer.engine.column_generators.generators.seed_dataset import SeedDatasetColumnGenerator
 from data_designer.engine.column_generators.generators.validation import ValidationColumnGenerator
@@ -28,6 +29,7 @@ def test_column_generator_registry_create_default_registry_with_generators():
         DataDesignerColumnType.LLM_CODE: LLMCodeCellGenerator,
         DataDesignerColumnType.LLM_JUDGE: LLMJudgeCellGenerator,
         DataDesignerColumnType.EXPRESSION: ExpressionColumnGenerator,
+        DataDesignerColumnType.POOL_CHOICE: PoolChoiceCellGenerator,
         DataDesignerColumnType.SAMPLER: SamplerColumnGenerator,
         DataDesignerColumnType.SEED_DATASET: SeedDatasetColumnGenerator,
         DataDesignerColumnType.VALIDATION: ValidationColumnGenerator,

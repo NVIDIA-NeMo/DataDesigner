@@ -348,7 +348,7 @@ def _integer_scalar(value: Any, *, dtype: pa.DataType) -> pa.Scalar:
 
 
 def _encode_json_leaf(value: Any) -> str:
-    _validate_json_value(value)
+    validate_json_storable(value)
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
@@ -356,7 +356,7 @@ def _decode_json_leaf(value: Any) -> Any:
     if not isinstance(value, str):
         raise TypeError("Expected JSON text at an encoded leaf")
     decoded = json.loads(value)
-    _validate_json_value(decoded)
+    validate_json_storable(decoded)
     return decoded
 
 
@@ -403,20 +403,28 @@ def _validate_storage_path(dtype: pa.DataType, path: list[str | None]) -> None:
     _validate_storage_path(dtype.field(indices[0]).type, tail)
 
 
-def _validate_json_value(value: Any) -> None:
+def validate_json_storable(value: Any) -> None:
+    """Raise ``TypeError`` if *value* cannot round-trip through the JSON storage codec.
+
+    The codec accepts only ``None``, strings, booleans, integers, finite floats,
+    lists, and string-keyed dicts. Callers that store logical values as JSON use
+    this to reject a value before a row is written.
+    """
     if value is None or isinstance(value, (str, bool, int)):
         return
     if isinstance(value, float) and math.isfinite(value):
         return
     if isinstance(value, list):
         for item in value:
-            _validate_json_value(item)
+            validate_json_storable(item)
         return
     if isinstance(value, dict) and all(isinstance(key, str) for key in value):
         for item in value.values():
-            _validate_json_value(item)
+            validate_json_storable(item)
         return
-    raise TypeError("JSON storage requires string-keyed objects, lists, and finite JSON scalar values")
+    raise TypeError(
+        f"JSON storage requires string-keyed objects, lists, and finite JSON scalar values; got {type(value).__name__}"
+    )
 
 
 def _build_storage_type(

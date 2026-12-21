@@ -18,6 +18,7 @@ from data_designer.config.analysis.column_statistics import (
     LLMTextColumnStatistics,
     MissingValue,
     NumericalDistribution,
+    PoolChoiceColumnStatistics,
     SamplerColumnStatistics,
     SamplerType,
     ValidationColumnStatistics,
@@ -70,6 +71,7 @@ def stub_general_stats_args_with_valid_values():
     [
         (GeneralColumnStatistics, "general"),
         (ExpressionColumnStatistics, "expression"),
+        (PoolChoiceColumnStatistics, "pool-choice"),
     ],
 )
 def test_general_column_statistics_with_missing_values(
@@ -93,6 +95,7 @@ def test_general_column_statistics_with_missing_values(
     [
         (GeneralColumnStatistics, "general"),
         (ExpressionColumnStatistics, "expression"),
+        (PoolChoiceColumnStatistics, "pool-choice"),
     ],
 )
 def test_general_column_statistics_with_valid_values(

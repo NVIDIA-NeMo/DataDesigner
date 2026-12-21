@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 import tracemalloc
 from collections.abc import Callable
@@ -35,6 +36,7 @@ from data_designer.engine.column_generators.generators.base import (
     FromScratchColumnGenerator,
 )
 from data_designer.engine.column_generators.generators.custom import CustomColumnGenerator
+from data_designer.engine.column_generators.utils.errors import PoolChoiceError
 from data_designer.engine.context import current_row_group_start_offset
 from data_designer.engine.dataset_builders.async_scheduler import AsyncTaskScheduler
 from data_designer.engine.dataset_builders.errors import DatasetGenerationError
@@ -208,6 +210,30 @@ class MockFailingGenerator(ColumnGenerator[ExpressionColumnConfig]):
             raise ValueError("permanent failure")
         data[self.config.name] = f"recovered_{data.get('seed', '?')}"
         return data
+
+
+class MockPoolRejectingGenerator(ColumnGenerator[ExpressionColumnConfig]):
+    """Cell generator that raises a pool-choice rejection for every row."""
+
+    def __init__(self, *args: Any, reasons: tuple[str, ...] = ("bad_pool",), **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._reasons = reasons
+        self._calls = 0
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def get_generation_strategy() -> GenerationStrategy:
+        return GenerationStrategy.CELL_BY_CELL
+
+    def generate(self, data: dict) -> dict:
+        with self._lock:
+            reason = self._reasons[self._calls % len(self._reasons)]
+            self._calls += 1
+        raise PoolChoiceError(
+            f"Pool-choice column {self.config.name!r} rejected a row: {reason}",
+            column_name=self.config.name,
+            reason=reason,
+        )
 
 
 class MockMaxTokensValidationFailureGenerator(ColumnGenerator[ExpressionColumnConfig]):
@@ -805,6 +831,54 @@ async def test_scheduler_non_retryable_failure_drops_row() -> None:
     # Row group is "complete" because all non-dropped rows have all columns
     # (there are no non-dropped rows)
     assert tracker.is_row_group_complete(0, 2, ["seed", "fail_col"])
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_scheduler_pool_rejection_drops_rows_without_early_shutdown(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Pool rejections drop their row, stay out of the shutdown window, and log once per reason."""
+    provider = _mock_provider()
+    scheduler, tracker = _build_simple_pipeline(
+        num_records=20,
+        buffer_size=20,
+        generators={
+            "seed": MockSeedGenerator(config=_expr_config("seed"), resource_provider=provider),
+            "cell_out": MockPoolRejectingGenerator(config=_expr_config("cell_out"), resource_provider=provider),
+        },
+    )
+
+    with caplog.at_level(logging.WARNING, logger="data_designer.engine.dataset_builders.async_scheduler"):
+        await scheduler.run()
+
+    assert all(tracker.is_dropped(0, row) for row in range(20))
+    assert scheduler.early_shutdown is False
+    assert scheduler.first_pool_rejection is not None
+    assert caplog.text.count("further rows with this reason are not logged") == 1
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_scheduler_pool_rejection_logs_once_per_distinct_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = _mock_provider()
+    scheduler, _ = _build_simple_pipeline(
+        num_records=20,
+        buffer_size=20,
+        generators={
+            "seed": MockSeedGenerator(config=_expr_config("seed"), resource_provider=provider),
+            "cell_out": MockPoolRejectingGenerator(
+                config=_expr_config("cell_out"),
+                resource_provider=provider,
+                reasons=("even_pool", "odd_pool"),
+            ),
+        },
+    )
+
+    with caplog.at_level(logging.WARNING, logger="data_designer.engine.dataset_builders.async_scheduler"):
+        await scheduler.run()
+
+    assert caplog.text.count("further rows with this reason are not logged") == 2
 
 
 @pytest.mark.asyncio(loop_scope="session")

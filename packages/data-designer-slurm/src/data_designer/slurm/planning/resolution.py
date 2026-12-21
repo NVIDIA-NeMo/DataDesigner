@@ -55,6 +55,7 @@ _SHARDABLE_COLUMN_TYPES = frozenset(
         "llm-judge",
         "llm-structured",
         "llm-text",
+        "pool-choice",
         "sampler",
         "seed-dataset",
         "validation",
@@ -365,6 +366,8 @@ def _validate_sharding_constraints(
             )
         if column_type == "validation" and column.get("validator_type") == "local_callable":
             raise SlurmConfigResolutionError("multi-shard runs do not support local callable validators")
+        if column_type == "pool-choice" and "storage_encoding" in column and column["storage_encoding"] is None:
+            raise SlurmConfigResolutionError("multi-shard runs do not support native storage for pool-choice columns")
 
 
 def _validate_dependency_resolution(

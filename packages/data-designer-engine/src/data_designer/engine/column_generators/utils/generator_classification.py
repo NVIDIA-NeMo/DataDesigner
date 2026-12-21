@@ -17,6 +17,7 @@ def column_type_used_in_execution_dag(column_type: str | DataDesignerColumnType)
     dag_column_types = {
         DataDesignerColumnType.CUSTOM,
         DataDesignerColumnType.EXPRESSION,
+        DataDesignerColumnType.POOL_CHOICE,
         DataDesignerColumnType.LLM_CODE,
         DataDesignerColumnType.LLM_JUDGE,
         DataDesignerColumnType.LLM_STRUCTURED,

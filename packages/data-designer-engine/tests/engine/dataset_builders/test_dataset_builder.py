@@ -442,6 +442,7 @@ def test_build_async_preview_returns_empty_dataframe_when_row_group_is_already_f
         early_shutdown: bool = False
         partial_row_groups: tuple[int, ...] = ()
         first_non_retryable_error: Exception | None = None
+        first_pool_rejection: Exception | None = None
 
         async def run(self) -> None:
             return None
@@ -2108,6 +2109,7 @@ def test_initial_actual_num_records_uses_actual_parquet_rows_for_partial_row_gro
         mock_scheduler.early_shutdown = False
         mock_scheduler.partial_row_groups = ()
         mock_scheduler.first_non_retryable_error = None
+        mock_scheduler.first_pool_rejection = None
         mock_buffer_manager = Mock()
         mock_buffer_manager.actual_num_records = 6
         return mock_scheduler, mock_buffer_manager

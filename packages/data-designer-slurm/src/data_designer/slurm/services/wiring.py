@@ -1009,6 +1009,7 @@ def _validate_builder_for_submission(
         "llm-judge",
         "llm-structured",
         "llm-text",
+        "pool-choice",
         "sampler",
         "seed-dataset",
         "validation",

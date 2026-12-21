@@ -65,6 +65,7 @@ def test_data_designer_column_type_get_display_order():
         DataDesignerColumnType.IMAGE,
         DataDesignerColumnType.VALIDATION,
         DataDesignerColumnType.EXPRESSION,
+        DataDesignerColumnType.POOL_CHOICE,
         DataDesignerColumnType.CUSTOM,
     ]
 

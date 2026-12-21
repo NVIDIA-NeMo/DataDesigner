@@ -14,6 +14,7 @@ from data_designer.config.column_configs import (
     LLMJudgeColumnConfig,
     LLMStructuredColumnConfig,
     LLMTextColumnConfig,
+    PoolChoiceColumnConfig,
     SamplerColumnConfig,
     SeedDatasetColumnConfig,
     ValidationColumnConfig,
@@ -36,6 +37,7 @@ ColumnConfigT: TypeAlias = (
     | LLMJudgeColumnConfig
     | LLMStructuredColumnConfig
     | LLMTextColumnConfig
+    | PoolChoiceColumnConfig
     | SamplerColumnConfig
     | SeedDatasetColumnConfig
     | ValidationColumnConfig
@@ -92,6 +94,7 @@ def get_column_display_order() -> list[DataDesignerColumnType]:
         DataDesignerColumnType.IMAGE,
         DataDesignerColumnType.VALIDATION,
         DataDesignerColumnType.EXPRESSION,
+        DataDesignerColumnType.POOL_CHOICE,
         DataDesignerColumnType.CUSTOM,
     ]
     display_order.extend(plugin_manager.get_plugin_column_types(DataDesignerColumnType))
@@ -148,6 +151,7 @@ _COLUMN_TYPE_CONFIG_CLS_MAP = {
     DataDesignerColumnType.LLM_JUDGE: LLMJudgeColumnConfig,
     DataDesignerColumnType.VALIDATION: ValidationColumnConfig,
     DataDesignerColumnType.EXPRESSION: ExpressionColumnConfig,
+    DataDesignerColumnType.POOL_CHOICE: PoolChoiceColumnConfig,
     DataDesignerColumnType.SAMPLER: SamplerColumnConfig,
     DataDesignerColumnType.SEED_DATASET: SeedDatasetColumnConfig,
     DataDesignerColumnType.EMBEDDING: EmbeddingColumnConfig,

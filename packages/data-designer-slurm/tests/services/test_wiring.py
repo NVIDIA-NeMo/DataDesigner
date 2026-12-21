@@ -7,9 +7,11 @@ import hashlib
 import json
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 from pydantic import JsonValue
@@ -17,7 +19,7 @@ from pydantic import JsonValue
 import data_designer.slurm.services.retry_collection as retry_collection_module
 import data_designer.slurm.services.wiring as wiring_module
 from data_designer.config import default_model_settings
-from data_designer.config.config_builder import DataDesignerConfigBuilder
+from data_designer.config.config_builder import BuilderConfig, DataDesignerConfigBuilder
 from data_designer.config.models import ModelProvider
 from data_designer.slurm.benchmark.compiler import BenchmarkCompiler
 from data_designer.slurm.client.dependencies import ResolvedClientDependencies
@@ -25,6 +27,7 @@ from data_designer.slurm.client.runtime import ClientRuntimeInspectionError, Cli
 from data_designer.slurm.config import (
     BenchmarkBaseRun,
     BuilderInput,
+    ClientDependencies,
     DataDesignerSlurmBenchmarkConfig,
     DataDesignerSlurmConfig,
     DataDesignerSlurmConfigBuilder,
@@ -46,7 +49,7 @@ from data_designer.slurm.launcher.models import (
     SlurmSubmissionMatch,
 )
 from data_designer.slurm.launcher.scheduler_path import SchedulerPathError
-from data_designer.slurm.planning import ResolvedSlurmRunPlan
+from data_designer.slurm.planning import ResolvedClientRuntime, ResolvedDependencyLock, ResolvedSlurmRunPlan
 from data_designer.slurm.services import (
     SlurmServiceError,
     SlurmServiceErrorCode,
@@ -800,6 +803,57 @@ def test_submit_validation_defers_overlay_plugin_components(
         None,
         SlurmServiceOperation.EXECUTE_RUN,
     )
+
+
+class _StubDependencyResolver:
+    """Yield a lock matching the persisted runtime so planning proceeds offline."""
+
+    @contextmanager
+    def resolve(
+        self,
+        dependencies: ClientDependencies,
+        client_runtime: ResolvedClientRuntime,
+        **_paths: Path,
+    ) -> Iterator[ResolvedClientDependencies]:
+        lock = ResolvedDependencyLock(
+            schema_version=1,
+            resolver_version="test",
+            python_abi=client_runtime.python_abi,
+            client_runtime_sha256=client_runtime.runtime_sha256,
+            authored_requirements=tuple(dependencies.requirements or ()),
+            base_distributions=client_runtime.distributions,
+            overlay_packages=(),
+        )
+        yield ResolvedClientDependencies(lock=lock, wheel_sources=())
+
+
+def test_submit_validation_recognizes_pool_choice_as_builtin(
+    tmp_path: Path,
+    profile_catalog: SlurmProfileCatalog,
+    authored_run_single: DataDesignerSlurmConfig,
+    single_node_plan: ResolvedSlurmRunPlan,
+) -> None:
+    payload = authored_run_single.model_dump(mode="json")
+    base_distribution = single_node_plan.client.runtime.distributions[0]
+    payload["client"]["dependencies"]["requirements"] = [f"{base_distribution.name}=={base_distribution.version}"]
+    payload["builder"]["inline"]["data_designer"]["columns"] = [
+        {"name": "pool", "column_type": "expression", "expr": "1", "dtype": "int"},
+        {"name": "picked", "column_type": "pool-choice", "source_column": "pool"},
+    ]
+    authored = DataDesignerSlurmConfig.model_validate(payload)
+    _register_images(tmp_path, authored, single_node_plan)
+    service = create_slurm_run_service(
+        profile=_profile(tmp_path, profile_catalog),
+        launcher=_Launcher(),  # type: ignore[arg-type]
+        dependency_resolver=_StubDependencyResolver(),  # type: ignore[arg-type]
+        package_version="0.9.2",
+    )
+
+    with patch.object(BuilderConfig, "model_validate", wraps=BuilderConfig.model_validate) as validate_mock:
+        service.plan(authored, source_root=tmp_path)
+
+    validated_columns = validate_mock.call_args.args[0]["data_designer"]["columns"]
+    assert [column["name"] for column in validated_columns] == ["pool", "picked"]
 
 
 def test_submit_validation_rejects_invalid_model_with_overlay_plugin_column(

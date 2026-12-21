@@ -521,3 +521,17 @@ Still open:
 
 - **11. Performance:** if the benchmark shows the per-row task cost matters, is an inline `agenerate`
   acceptable for a CPU-only column?
+
+## Delivered
+
+The implementation follows this plan: `PoolChoiceColumnConfig` with `source_column`, `num_samples`,
+`replace`, and `storage_encoding` defaulting to `json`; a cell-by-cell `PoolChoiceCellGenerator`;
+`PoolChoiceColumnStatistics`; a `source_column` reference check in engine validation; and
+`PoolChoiceError` handling in the scheduler (row drop, one warning per column and reason, no
+early-shutdown contribution, first rejection surfaced when a run produces zero records). Multi-shard
+Slurm runs accept the column with JSON storage and reject `storage_encoding: null`.
+
+Measured on a Windows dev box with a 10-value weighted pool and two draws per row: about 18k rows/s
+for 10^5 rows calling `generate` inline. Draws serialize on numpy's global `RandomState` lock, so the
+default worker-thread hop does not increase draw throughput; `agenerate` keeps the base
+implementation (question 11 stays open).

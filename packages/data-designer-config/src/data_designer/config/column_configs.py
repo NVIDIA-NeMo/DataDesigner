@@ -754,6 +754,62 @@ class CustomColumnConfig(SingleColumnConfig):
         return self
 
 
+class PoolChoiceColumnConfig(SingleColumnConfig):
+    """Configuration for drawing values from a pool held in each record.
+
+    Pool-choice columns read a pool object from another column of the same record and
+    draw from it, uniformly or by weight. Each pool is a mapping with one weight per
+    value, ``{"values": [...], "weights": [...]}``, and can come from the seed dataset
+    or from an earlier column. The output is always a list of drawn values in draw
+    order: an empty pool gives ``[]`` and keeps the row, while an invalid pool drops
+    that row with a warning.
+
+    Attributes:
+        source_column (required): Column holding each record's pool object.
+        num_samples: Number of values to draw per record. Defaults to 1.
+        replace: If True, draw with replacement. Defaults to False, which draws
+            without replacement, up to the number of eligible positions.
+        storage_encoding: Whole-column storage encoding. Defaults to "json" so drawn
+            values round-trip exactly; set to None for native Parquet storage.
+
+    Inherited Attributes:
+        name (required): Unique name of the column to be generated.
+        drop: If True, generate this column but remove it from the final dataset.
+    """
+
+    source_column: str = Field(description="Column holding each record's pool object")
+    num_samples: int = Field(default=1, ge=1, description="Number of values to draw per record")
+    replace: bool = Field(default=False, description="Draw with replacement")
+    storage_encoding: Literal["json"] | None = Field(
+        default="json",
+        description="Whole-column storage encoding; defaults to JSON so drawn values round-trip exactly.",
+    )
+    column_type: Literal["pool-choice"] = "pool-choice"
+
+    @staticmethod
+    def get_column_emoji() -> str:
+        return "🎰"
+
+    @property
+    def required_columns(self) -> list[str]:
+        """Returns the column holding each record's pool."""
+        return [self.source_column]
+
+    @property
+    def side_effect_columns(self) -> list[str]:
+        return []
+
+    @model_validator(mode="after")
+    def _validate_source_column_and_skip_value(self) -> Self:
+        if self.source_column == self.name:
+            raise ValueError(f"Pool-choice column '{self.name}' cannot use itself as its source column.")
+        if self.skip is not None and self.skip.value is not None:
+            raise ValueError(
+                f"Pool-choice column '{self.name}' returns a list, so skip.value must be None; got {self.skip.value!r}."
+            )
+        return self
+
+
 def _inject_legacy_image_context_modality(value: Any) -> Any:
     if not isinstance(value, list):
         return value
