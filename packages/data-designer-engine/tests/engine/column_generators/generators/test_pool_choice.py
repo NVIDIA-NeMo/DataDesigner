@@ -94,6 +94,18 @@ def test_extreme_weight_ratio_keeps_every_positive_weight_eligible() -> None:
     assert sorted(drawn) == ["heavy", "light"]
 
 
+def test_later_draws_keep_relative_weights_after_an_extreme_first_draw() -> None:
+    np.random.seed(0)
+    drawn = _generate(
+        _generator(num_samples=2),
+        {"values": ["heavy", "light", "medium"], "weights": [1e308, 1e-308, 1e-300]},
+    )
+
+    # The dominant weight is drawn first; the second draw must keep the 1e8 ratio
+    # between "medium" and "light" instead of treating both as equally likely.
+    assert drawn == ["heavy", "medium"]
+
+
 def test_empty_values_returns_empty_list() -> None:
     assert _generate(_generator(), {"values": [], "weights": []}) == []
 

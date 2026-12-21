@@ -80,11 +80,14 @@ class PoolChoiceCellGenerator(ColumnGeneratorCellByCell[PoolChoiceColumnConfig])
             return []
 
         rng = check_random_state(None)
-        probabilities = self._compute_probabilities(weights)
-        eligible = sum(1 for weight in weights if weight > 0)
         replace = self.config.replace
-        size = self.config.num_samples if replace else min(self.config.num_samples, eligible)
-        positions = rng.choice(len(values), size=size, replace=replace, p=probabilities)
+        if replace:
+            positions = rng.choice(
+                len(values), size=self.config.num_samples, replace=True, p=self._compute_probabilities(weights)
+            )
+        else:
+            eligible = sum(1 for weight in weights if weight > 0)
+            positions = self._draw_without_replacement(weights, min(self.config.num_samples, eligible), rng)
         drawn = [self._convert_to_python_builtin(values[int(position)]) for position in positions]
 
         if self.config.storage_encoding == "json":
@@ -97,6 +100,23 @@ class PoolChoiceCellGenerator(ColumnGeneratorCellByCell[PoolChoiceColumnConfig])
                         f"drawn value cannot be stored as JSON: {exc}",
                     ) from None
         return drawn
+
+    def _draw_without_replacement(self, weights: list[float], size: int, rng: Any) -> list[int]:
+        """Draw positions one at a time so later draws keep their relative weights.
+
+        A single normalized probability vector cannot represent ratios beyond the
+        float range, but renormalizing over the remaining weights after each
+        removed position can.
+        """
+        remaining_weights = list(weights)
+        remaining_positions = list(range(len(weights)))
+        positions: list[int] = []
+        for _ in range(size):
+            probabilities = self._compute_probabilities(remaining_weights)
+            picked = int(rng.choice(len(remaining_weights), p=probabilities))
+            positions.append(remaining_positions.pop(picked))
+            remaining_weights.pop(picked)
+        return positions
 
     @staticmethod
     def _compute_probabilities(weights: list[float]) -> Any:
