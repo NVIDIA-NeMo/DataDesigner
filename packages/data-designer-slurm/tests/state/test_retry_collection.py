@@ -59,7 +59,7 @@ from data_designer.slurm.state import (
 )
 from data_designer.slurm.state.attempt_identity import require_attempt_scheduler_identity
 from data_designer.slurm.state.collection_inputs import CollectionInputResolver
-from data_designer.slurm.state.collection_schema import schemas_match_except_struct_order
+from data_designer.slurm.state.collection_schema import merge_candidate_schemas
 from data_designer.slurm.state.collection_storage import CollectionStorage
 from data_designer.slurm.state.collection_validation import validate_collection_inputs
 from data_designer.slurm.state.collection_worker import SlurmCollectionWorker
@@ -143,6 +143,37 @@ def test_retry_refreshes_failed_shard_and_publishes_exact_next_attempt(
         == attempts
     )
     assert sum(Path(call[0]).name == "sbatch" for call in runner.calls) == 2
+
+
+def test_running_attempt_requires_same_scheduler_and_positive_restart_count(
+    tmp_path: Path,
+    authored_run_single: DataDesignerSlurmConfig,
+    single_node_plan: ResolvedSlurmRunPlan,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = _initialize_run(tmp_path, authored_run_single, single_node_plan)
+    shard = case.shards[0]
+    scheduler = SchedulerIdentity(array_job_id=4101, array_task_id=0)
+    attempt = _submitted_attempt(case, shard, scheduler=scheduler)
+    case.writer.create_attempt(attempt)
+    running = case.writer.update_attempt(
+        _copy_attempt(attempt, state=AttemptLifecycleState.RUNNING, updated_at=case.created_at + timedelta(minutes=2))
+    )
+    identity = (case.workspace, case.run.run_id, shard.shard_id, attempt.attempt_id)
+    for count in ("", "0", "-1", "invalid"):
+        monkeypatch.setenv("SLURM_RESTART_COUNT", count)
+        with pytest.raises(StateConflictError, match="requeued"):
+            require_attempt_scheduler_identity(*identity, scheduler)
+
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "2")
+    require_attempt_scheduler_identity(*identity, scheduler)
+    with pytest.raises(StateConflictError, match="scheduler identity"):
+        require_attempt_scheduler_identity(*identity, SchedulerIdentity(array_job_id=4102, array_task_id=0))
+
+    with case.writer.acquire_dataset_workspace(shard.shard_id, attempt.attempt_id, "never") as path:
+        _publish_candidate(case, shard, running, path)
+    with pytest.raises(StateConflictError, match="requeued"):
+        require_attempt_scheduler_identity(*identity, scheduler)
 
 
 def test_active_retry_preview_ignores_statusless_journal_tail(
@@ -248,11 +279,17 @@ def test_retry_accepts_unknown_after_bounded_accounting_lag(
     assert attempts[0].scheduler == SchedulerIdentity(array_job_id=4201, array_task_id=0)
 
 
+@pytest.mark.parametrize("legacy", [True, False])
 def test_retry_submits_only_the_failed_sparse_array_task(
     tmp_path: Path,
     authored_run: DataDesignerSlurmConfig,
     multi_node_plan: ResolvedSlurmRunPlan,
+    legacy: bool,
 ) -> None:
+    if legacy:
+        payload = multi_node_plan.model_dump(mode="json", exclude={"supports_checkpoint_fresh_retry"})
+        multi_node_plan = ResolvedSlurmRunPlan.model_validate_json(json.dumps(payload))
+        assert "supports_checkpoint_fresh_retry" not in multi_node_plan.serialize_json()
     case = _initialize_run(tmp_path, authored_run, multi_node_plan)
     initial_tasks = tuple(
         FakeSlurmTask(SchedulerIdentity(array_job_id=4101, array_task_id=shard.shard_index)) for shard in case.shards
@@ -278,9 +315,12 @@ def test_retry_submits_only_the_failed_sparse_array_task(
 
     attempts = SlurmRetryCoordinator(case.workspace, case.plan.run_id, scheduler).retry(
         effective_resume_mode="never",
+        checkpoint_fresh_retry=True,
         observed_at=case.created_at + timedelta(minutes=5),
     )
 
+    plan = case.writer.load_retry_plan("retry-0001")
+    assert ("checkpoint_fresh_retry" in plan.serialize_json()) is not legacy
     assert tuple(attempt.shard_id for attempt in attempts) == ("shard-00001",)
     assert attempts[0].scheduler == SchedulerIdentity(array_job_id=4201, array_task_id=1)
     assert "#SBATCH --array=1%2" in cast(str, runner.inputs[-1])
@@ -877,7 +917,7 @@ def test_collection_preserves_json_values_and_rejects_mixed_storage_contracts(
         ]
 
 
-def test_collection_merges_reordered_struct_fields_from_partial_winners(
+def test_collection_merges_null_fields_and_reordered_structs_from_partial_winners(
     tmp_path: Path,
     authored_run: DataDesignerSlurmConfig,
     multi_node_plan: ResolvedSlurmRunPlan,
@@ -904,6 +944,10 @@ def test_collection_merges_reordered_struct_fields_from_partial_winners(
     assert table.schema.field("editorial_assessment").type == lazy.pa.struct(
         [lazy.pa.field("needs_revision", lazy.pa.bool_()), lazy.pa.field("visible_item", lazy.pa.string())]
     )
+    first_count = case.shards[0].record_range.record_count - 9
+    assert table.column("label").to_pylist() == [None] * first_count + ["ok"] * (expected - first_count)
+    assert table.column("tags").to_pylist() == [["tag"]] * first_count + [None] * (expected - first_count)
+    assert table.column("reframings").to_pylist() == [[]] * first_count + [["id"]] * (expected - first_count)
     rows = table.select(["record_id", "editorial_assessment"]).to_pylist()
     assert all(row["editorial_assessment"]["visible_item"] == f"item-{row['record_id']}" for row in rows)
 
@@ -930,9 +974,69 @@ def test_collection_schema_reordering_does_not_hide_type_or_field_changes() -> N
         ]
     )
 
-    assert schemas_match_except_struct_order(reference, reordered)
-    assert not schemas_match_except_struct_order(reference, changed_type)
-    assert not schemas_match_except_struct_order(reference, added_field)
+    assert merge_candidate_schemas(reference, reordered) == reference
+    for incompatible in (changed_type, added_field):
+        with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+            merge_candidate_schemas(reference, incompatible)
+
+
+def test_collection_keeps_concrete_types_across_null_shards() -> None:
+    nulls = lazy.pa.schema([("optional", lazy.pa.null())])
+    strings = lazy.pa.schema([("optional", lazy.pa.string())])
+    assert merge_candidate_schemas(nulls, nulls) == nulls
+    resolved = merge_candidate_schemas(nulls, strings)
+    assert merge_candidate_schemas(resolved, nulls) == strings
+    with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+        merge_candidate_schemas(resolved, lazy.pa.schema([("optional", lazy.pa.float64())]))
+    for field in (
+        lazy.pa.field("optional", lazy.pa.string(), nullable=False),
+        lazy.pa.field("other", lazy.pa.string()),
+        lazy.pa.field("optional", lazy.pa.string(), metadata={b"key": b"value"}),
+    ):
+        with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+            merge_candidate_schemas(nulls, lazy.pa.schema([field]))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("nested", ["direct", "struct", "list"])
+def test_collection_rejects_null_promotion_to_fixed_size_list(tmp_path: Path, reverse: bool, nested: str) -> None:
+    fixed = lazy.pa.list_(lazy.pa.int64(), 2)
+    arrays = [lazy.pa.nulls(1), lazy.pa.array([[1, 2]], type=fixed)]
+    if nested == "struct":
+        arrays[1] = lazy.pa.StructArray.from_arrays([arrays[1]], names=["field"])
+    elif nested == "list":
+        arrays = [lazy.pa.array([[None]]), lazy.pa.array([[[1, 2]]], type=lazy.pa.list_(fixed))]
+    schemas = []
+    for index, array in enumerate(arrays):
+        path = tmp_path / f"part-{index}.parquet"
+        lazy.pq.write_table(lazy.pa.table({"values": array}), path)
+        table = lazy.pq.read_table(path)
+        assert table.column("values").to_pylist() == array.to_pylist()
+        schemas.append(table.schema)
+    if reverse:
+        schemas.reverse()
+    with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+        merge_candidate_schemas(*schemas)
+
+
+@pytest.mark.parametrize("list_type", ["list_", "large_list"])
+def test_collection_resolves_null_list_elements_only(list_type: str) -> None:
+    make_list = getattr(lazy.pa, list_type)
+    empty = lazy.pa.schema([("tags", make_list(lazy.pa.null()))])
+    strings = lazy.pa.schema([("tags", make_list(lazy.pa.string()))])
+    assert merge_candidate_schemas(empty, strings) == strings
+    assert merge_candidate_schemas(strings, empty) == strings
+    assert merge_candidate_schemas(empty, empty) == empty
+    for incompatible in (
+        make_list(lazy.pa.field("item", lazy.pa.string(), nullable=False)),
+        make_list(lazy.pa.field("item", lazy.pa.string(), metadata={b"key": b"value"})),
+        lazy.pa.string(),
+        lazy.pa.list_(lazy.pa.string(), 2),
+    ):
+        with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+            merge_candidate_schemas(empty, lazy.pa.schema([("tags", incompatible)]))
+    with pytest.raises(StateCorruptionError, match="incompatible schemas"):
+        merge_candidate_schemas(strings, lazy.pa.schema([("tags", make_list(lazy.pa.int64()))]))
 
 
 def test_collection_requires_stable_plan_provenance_across_distinct_shards(
@@ -2150,6 +2254,13 @@ def _publish_candidate(
             type=lazy.pa.struct(struct_fields),
         )
         table = table.append_column("editorial_assessment", assessment)
+        table = table.append_column("label", lazy.pa.array(["ok" if struct_fields_reversed else None] * actual_records))
+        table = table.append_column(
+            "tags", lazy.pa.array([None if struct_fields_reversed else ["tag"]] * actual_records)
+        )
+        table = table.append_column(
+            "reframings", lazy.pa.array([["id"] if struct_fields_reversed else []] * actual_records)
+        )
     if json_storage is not None:
         table = table.append_column(
             "json_value", lazy.pa.array([json.dumps({"id": index, "nested": [index, None]}) for index in values])
@@ -2184,7 +2295,7 @@ def _publish_candidate(
                 record_count=actual_records,
             ),
         ),
-        dataset_schema_digest=compute_candidate_schema_digest(table.schema),
+        dataset_schema_digest=compute_candidate_schema_digest(lazy.pq.read_schema(output_path)),
         provenance_digest=case.plan.compute_sha256(),
     )
     candidate_reference = ArtifactReference(path=candidate_path.as_posix(), sha256=candidate.compute_sha256())

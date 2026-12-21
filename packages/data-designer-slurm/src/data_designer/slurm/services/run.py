@@ -79,6 +79,7 @@ class SlurmRunBackend(Protocol):
         shard_ids: tuple[ShardId, ...] | None,
         resume: Literal["never", "always", "if_possible"],
         dry_run: bool,
+        confirmed_resume_mode: Literal["never", "always"] | None = None,
     ) -> SlurmRetryExecution:
         """Render or submit one sparse retry."""
 
@@ -234,6 +235,7 @@ class SlurmRunService:
         shard_ids: Sequence[ShardId] | None = None,
         resume: Literal["never", "always", "if_possible"] = "if_possible",
         dry_run: bool = False,
+        confirmed_resume_mode: Literal["never", "always"] | None = None,
     ) -> SlurmRetryExecution:
         """Render or submit retry attempts for failed shards."""
         operation = SlurmServiceOperation.RETRY_RUN
@@ -241,6 +243,8 @@ class SlurmRunService:
         normalized_shards = _validate_shard_ids(shard_ids, operation)
         if resume not in {"never", "always", "if_possible"}:
             raise _make_invalid_request_error(operation, "resume must be 'never', 'always', or 'if_possible'")
+        if confirmed_resume_mode not in (None, "never", "always"):
+            raise _make_invalid_request_error(operation, "confirmed resume mode must be 'never' or 'always'")
         if type(dry_run) is not bool:
             raise _make_invalid_request_error(operation, "dry_run must be a boolean")
         backend = self._require_backend(operation)
@@ -254,6 +258,7 @@ class SlurmRunService:
                 shard_ids=normalized_shards,
                 resume=resume,
                 dry_run=dry_run,
+                confirmed_resume_mode=confirmed_resume_mode,
             ),
         )
 
@@ -308,12 +313,14 @@ def _retry_run(
     shard_ids: tuple[ShardId, ...] | None,
     resume: Literal["never", "always", "if_possible"],
     dry_run: bool,
+    confirmed_resume_mode: Literal["never", "always"] | None,
 ) -> SlurmRetryExecution:
     result = backend.retry(
         run_or_job_id,
         shard_ids=shard_ids,
         resume=resume,
         dry_run=dry_run,
+        **({"confirmed_resume_mode": confirmed_resume_mode} if confirmed_resume_mode is not None else {}),
     )
     if not isinstance(result, SlurmRetryExecution):
         raise TypeError("run backend returned an invalid retry result")

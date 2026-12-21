@@ -135,6 +135,7 @@ class RetryPlan(StateRecord):
     resolved_plan: ArtifactReference
     planned_shards: tuple[RetryShard, ...] = Field(min_length=1)
     effective_resume_mode: Literal["never", "always"]
+    checkpoint_fresh_retry: bool = Field(default=False, exclude_if=lambda value: not value)
 
     _created_at_is_utc = field_validator("created_at")(validate_utc_timestamp)
 
@@ -145,6 +146,8 @@ class RetryPlan(StateRecord):
 
     @model_validator(mode="after")
     def validate_shards(self) -> RetryPlan:
+        if self.checkpoint_fresh_retry and self.effective_resume_mode != "never":
+            raise ValueError("only a fresh retry can start a new shared checkpoint")
         shard_ids = tuple(shard.shard_id for shard in self.planned_shards)
         task_indices = tuple(shard.array_task_index for shard in self.planned_shards)
         if len(shard_ids) != len(set(shard_ids)):

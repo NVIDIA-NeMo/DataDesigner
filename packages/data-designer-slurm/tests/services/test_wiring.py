@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 from pydantic import JsonValue
@@ -47,7 +48,9 @@ from data_designer.slurm.launcher.models import (
 )
 from data_designer.slurm.launcher.scheduler_path import SchedulerPathError
 from data_designer.slurm.planning import ResolvedSlurmRunPlan
+from data_designer.slurm.runtime.models import AllocationContext
 from data_designer.slurm.services import (
+    SlurmRunService,
     SlurmServiceError,
     SlurmServiceErrorCode,
     SlurmServiceOperation,
@@ -782,6 +785,50 @@ def test_execute_rejects_invalid_builtin_builder_before_submission(
     assert caught.value.code is SlurmServiceErrorCode.INVALID_REQUEST
     assert len(str(caught.value)) <= 512
     assert not launcher.submissions
+
+
+@pytest.mark.parametrize("overlay", [False, True])
+@pytest.mark.parametrize("declared", [[], ["example-plugin", "unused"]])
+def test_plan_reports_plugin_opt_in_errors(
+    tmp_path: Path,
+    profile_catalog: SlurmProfileCatalog,
+    authored_run_single: DataDesignerSlurmConfig,
+    single_node_plan: ResolvedSlurmRunPlan,
+    declared: list[str],
+    overlay: bool,
+) -> None:
+    _register_images(tmp_path, authored_run_single, single_node_plan)
+    service = create_slurm_run_service(profile=_profile(tmp_path, profile_catalog), launcher=_Launcher())
+    payload = authored_run_single.model_dump(mode="json")
+    payload["array_tasks"] = {"count": 2, "shardable_plugin_column_types": declared}
+    if overlay:
+        payload["client"]["dependencies"]["requirements"] = ["example-plugin==1.0.0"]
+    payload["builder"]["inline"]["data_designer"]["columns"] = [{"name": "example", "column_type": "example-plugin"}]
+    with pytest.raises(SlurmServiceError, match="array_tasks.shardable_plugin_column_types"):
+        service.plan(DataDesignerSlurmConfig.model_validate(payload), source_root=tmp_path)
+
+
+def test_planning_defers_opted_in_plugin_to_shared_client_environment(
+    tmp_path: Path,
+    profile_catalog: SlurmProfileCatalog,
+    authored_run_single: DataDesignerSlurmConfig,
+    single_node_plan: ResolvedSlurmRunPlan,
+) -> None:
+    _register_images(tmp_path, authored_run_single, single_node_plan)
+    service = create_slurm_run_service(profile=_profile(tmp_path, profile_catalog), launcher=_Launcher())
+    payload = authored_run_single.model_dump(mode="json")
+    payload["array_tasks"] = {"count": 2, "shardable_plugin_column_types": ["example-plugin"]}
+    payload["builder"]["inline"]["data_designer"]["columns"] = [{"name": "example", "column_type": "example-plugin"}]
+    plan = service.plan(DataDesignerSlurmConfig.model_validate(payload), source_root=tmp_path)
+
+    assert len(plan.shards) == 2
+    assert plan.array_tasks.shardable_plugin_column_types == ["example-plugin"]
+
+    payload["array_tasks"]["count"] = 1
+    # A leftover opt-in must not defer an unknown column for a single task.
+    with pytest.raises(SlurmServiceError) as error:
+        service.plan(DataDesignerSlurmConfig.model_validate(payload), source_root=tmp_path)
+    assert error.value.code is SlurmServiceErrorCode.INVALID_REQUEST
 
 
 def test_submit_validation_defers_overlay_plugin_components(
@@ -1533,17 +1580,18 @@ def test_production_retry_preview_recovers_active_pinned_mode(
     assert len(launcher.submissions) == 2
 
 
-def test_production_retry_if_possible_reuses_populated_workspace(
+@pytest.fixture
+def interrupted_run(
     tmp_path: Path,
     profile_catalog: SlurmProfileCatalog,
     authored_run_single: DataDesignerSlurmConfig,
     single_node_plan: ResolvedSlurmRunPlan,
-) -> None:
+) -> tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path]:
     authored = authored_run_single.model_copy(
         update={"invocation": authored_run_single.invocation.model_copy(update={"resume": "if_possible"})}
     )
     _register_images(tmp_path, authored, single_node_plan)
-    launcher = _Launcher()
+    launcher = _Launcher(submission_job_ids=(42, 43, 44))
     now = datetime(2026, 9, 8, tzinfo=UTC)
     service = create_slurm_run_service(
         profile=_profile(tmp_path, profile_catalog),
@@ -1553,10 +1601,10 @@ def test_production_retry_if_possible_reuses_populated_workspace(
         package_version="0.9.2",
     )
     service.execute(authored, source_root=tmp_path)
-    plan = SlurmStateWriter(tmp_path, "run-wired").load_resolved_plan()
-    resume_workspace = Path(plan.shards[0].resume_workspace.path)
+    writer = SlurmStateWriter(tmp_path, "run-wired")
+    resume_workspace = Path(writer.load_resolved_plan().shards[0].resume_workspace.path)
     resume_workspace.mkdir(parents=True)
-    (resume_workspace / "partial.parquet").touch()
+    (resume_workspace / "builder_config.json").touch()
     failed = SchedulerIdentity(array_job_id=42, array_task_id=0)
     launcher.accounting_entries = (
         SlurmAccountingEntry(
@@ -1566,10 +1614,241 @@ def test_production_retry_if_possible_reuses_populated_workspace(
         ),
     )
 
+    return service, launcher, writer, resume_workspace
+
+
+@pytest.mark.parametrize(("checkpoint", "expected"), [(False, "never"), (True, "always")])
+def test_production_retry_if_possible_requires_checkpoint_metadata(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+    checkpoint: bool,
+    expected: str,
+) -> None:
+    service, _, _, workspace = interrupted_run
+    if checkpoint:
+        (workspace / "metadata.json").touch()
+
     preview = service.retry("run-wired", resume="if_possible", dry_run=True)
 
-    assert preview.effective_resume_mode == "always"
+    assert preview.effective_resume_mode == expected
     assert preview.shard_ids == ("shard-00000",)
+    assert (workspace / "builder_config.json").exists()
+
+
+def test_retry_rejects_mode_change_after_confirmation(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+) -> None:
+    service, launcher, _, workspace = interrupted_run
+    preview = service.retry("run-wired", dry_run=True)
+    (workspace / "metadata.json").touch()
+
+    with pytest.raises(SlurmServiceError, match="resume mode changed") as error:
+        service.retry("run-wired", shard_ids=preview.shard_ids, confirmed_resume_mode=preview.effective_resume_mode)
+    assert error.value.code is SlurmServiceErrorCode.CONFLICT
+    assert len(launcher.submissions) == 1
+
+
+def test_automatic_retry_recovers_pending_explicit_fresh_submission(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+) -> None:
+    service, launcher, writer, _ = interrupted_run
+    launcher.submission_error = SlurmSubmissionError("lost receipt", may_have_succeeded=True)
+    with pytest.raises(SlurmServiceError) as error:
+        service.retry("run-wired", resume="never")
+    assert error.value.code is SlurmServiceErrorCode.UNAVAILABLE
+    launcher.submission_error = None
+    plan = writer.load_retry_plan("retry-0001")
+    launcher.submission_matches = (
+        SlurmSubmissionMatch(job_id=43, job_name=plan.submission_job_name, array_task_ids=(0,)),
+    )
+
+    assert service.retry("run-wired").job_id == 43
+    assert len(launcher.submissions) == 2
+
+
+@pytest.mark.parametrize("symlink", [True, False])
+def test_fresh_retry_archives_invalid_checkpoint_entry(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path], symlink: bool
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    metadata = workspace / "metadata.json"
+    if symlink:
+        metadata.symlink_to("builder_config.json")
+    else:
+        metadata.mkdir()
+
+    retry = service.retry("run-wired")
+    assert retry.effective_resume_mode == "never"
+    with writer.acquire_dataset_workspace("shard-00000", retry.attempt_ids[0], "if_possible") as path:
+        assert not path.exists()
+        archived = workspace.parent / "dataset.before-attempt-0002/metadata.json"
+        assert archived.is_symlink() if symlink else archived.is_dir()
+
+
+@pytest.mark.parametrize("mode", ["never", "always", "if_possible"])
+def test_requeue_preserves_uncommitted_outputs_and_honors_resume_mode(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: Literal["never", "always", "if_possible"],
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    if mode == "always":
+        (workspace / "metadata.json").touch()
+    service.retry("run-wired", resume=mode)
+    attempt = writer.load_attempts("shard-00000")[-1]
+    writer.update_attempt(attempt.model_copy(update={"state": AttemptLifecycleState.RUNNING}))
+    directory = workspace.parent / "attempts" / attempt.attempt_id
+    with writer.acquire_dataset_workspace(attempt.shard_id, attempt.attempt_id, mode) as path:
+        path.mkdir(exist_ok=True)
+        (path / "metadata.json").write_text("checkpoint")
+        (directory / "client-result.json").write_text("failed")
+        (directory / "output-manifest.json").write_text("uncommitted")
+        if mode == "if_possible":
+            path.rename(directory / "dataset")
+
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    with writer.acquire_dataset_workspace(attempt.shard_id, attempt.attempt_id, mode) as path:
+        archived = directory / "before-restart-1"
+        assert (archived / "client-result.json").read_text() == "failed"
+        assert (archived / "output-manifest.json").read_text() == "uncommitted"
+        assert not (directory / "client-result.json").exists()
+        assert not (directory / "output-manifest.json").exists()
+        if mode == "never":
+            assert not any(path.iterdir())
+            assert (archived / "dataset/metadata.json").read_text() == "checkpoint"
+            assert (workspace / "builder_config.json").exists()
+        else:
+            assert path == workspace
+            assert (path / "metadata.json").read_text() == "checkpoint"
+            assert not (directory / "dataset").exists()
+
+
+@pytest.mark.parametrize("collision", ["dataset", "archive"])
+def test_requeue_never_overwrites_an_existing_destination(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    collision: str,
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    service.retry("run-wired")
+    attempt = writer.load_attempts("shard-00000")[-1]
+    writer.update_attempt(attempt.model_copy(update={"state": AttemptLifecycleState.RUNNING}))
+    directory = workspace.parent / "attempts" / attempt.attempt_id
+    with writer.acquire_dataset_workspace(attempt.shard_id, attempt.attempt_id, "if_possible") as path:
+        path.mkdir()
+        (path / "metadata.json").write_text("checkpoint")
+        (directory / "client-result.json").write_text("interrupted")
+    if collision == "dataset":
+        existing = directory / "dataset"
+        existing.mkdir()
+    else:
+        existing = directory / "before-restart-1/client-result.json"
+        existing.parent.mkdir()
+        existing.write_text("previous")
+
+    monkeypatch.setenv("SLURM_RESTART_COUNT", "1")
+    with pytest.raises(StateConflictError, match="datasets exist|archive already exists"):
+        with writer.acquire_dataset_workspace(attempt.shard_id, attempt.attempt_id, "if_possible"):
+            pytest.fail("unexpected workspace")
+    assert (workspace / "metadata.json").read_text() == "checkpoint"
+    assert (directory / "client-result.json").read_text() == "interrupted"
+    assert existing.is_dir() if collision == "dataset" else existing.read_text() == "previous"
+
+
+@pytest.mark.parametrize("prior_dataset", [True, False])
+def test_requeued_fresh_retry_uses_its_own_checkpoint(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path], prior_dataset: bool
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    if not prior_dataset:
+        (workspace / "builder_config.json").unlink()
+        workspace.rmdir()
+    attempt_id = service.retry("run-wired").attempt_ids[0]
+    for _ in range(2):
+        with writer.acquire_dataset_workspace("shard-00000", attempt_id, "if_possible") as path:
+            assert path == workspace
+            path.mkdir()
+            (path / "builder_config.json").write_text("partial")
+    (workspace / "metadata.json").write_text("checkpoint")
+    with writer.acquire_dataset_workspace("shard-00000", attempt_id, "if_possible") as path:
+        assert (path / "metadata.json").read_text() == "checkpoint"
+    archives = sorted(workspace.parent.glob("dataset.before-attempt-0002*"))
+    assert len(archives) == 1 + prior_dataset
+    assert (archives[-1] / "builder_config.json").read_text() == "partial"
+
+
+def test_requeued_fresh_retry_rejects_wrong_workspace_owner(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    attempt_id = service.retry("run-wired").attempt_ids[0]
+    with writer.acquire_dataset_workspace("shard-00000", attempt_id, "if_possible") as path:
+        path.mkdir()
+        (path / "metadata.json").touch()
+    (workspace.parent / "attempts" / attempt_id / "workspace-ready").write_text("attempt-0001")
+    with pytest.raises(StateConflictError, match="workspace owner"):
+        with writer.acquire_dataset_workspace("shard-00000", attempt_id, "if_possible"):
+            pytest.fail("unexpected workspace")
+    assert (workspace / "metadata.json").is_file()
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_retry_after_interrupted_fresh_retry(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path], automatic: bool
+) -> None:
+    service, launcher, writer, workspace = interrupted_run
+    retry = service.retry("run-wired", resume="if_possible" if automatic else "never", confirmed_resume_mode="never")
+    assert retry.effective_resume_mode == "never"
+    assert service.retry("run-wired", confirmed_resume_mode="never") == retry
+    if automatic:
+        with pytest.raises(SlurmServiceError) as error:
+            service.retry("run-wired", resume="never")
+        assert error.value.code is SlurmServiceErrorCode.CONFLICT
+    plan = writer.load_resolved_plan()
+    attempt = writer.load_attempts("shard-00000")[-1]
+    directory = workspace.parent / "attempts" / attempt.attempt_id
+    context = AllocationContext(plan, plan.shards[0], attempt, directory, writer.load_retry_plan("retry-0001"))
+    mode = context.client_resume_mode or plan.invocation.authored.resume
+    with writer.acquire_dataset_workspace(attempt.shard_id, attempt.attempt_id, mode) as path:
+        assert path == (workspace if automatic else directory / "dataset")
+        if automatic:
+            assert not path.exists()
+            assert (workspace.parent / "dataset.before-attempt-0002/builder_config.json").exists()
+            path.mkdir()
+        else:
+            assert (workspace / "builder_config.json").exists()
+        (path / "metadata.json").touch()
+
+    launcher.accounting_entries += (
+        SlurmAccountingEntry(
+            job_identity=SchedulerIdentity(array_job_id=43, array_task_id=0),
+            state=SchedulerState.FAILED,
+            process_exit_code=SlurmProcessExitCode(exit_status=1, termination_signal=0),
+        ),
+    )
+    next_retry = service.retry("run-wired")
+    assert next_retry.attempt_ids == ("attempt-0003",)
+    assert next_retry.effective_resume_mode == ("always" if automatic else "never")
+
+
+@pytest.mark.parametrize(
+    ("file", "error"),
+    [("dataset/metadata.json", "checkpoint appeared"), ("dataset.before-attempt-0002", "archive already exists")],
+)
+def test_fresh_retry_preserves_files_created_after_submission(
+    interrupted_run: tuple[SlurmRunService, _Launcher, SlurmStateWriter, Path],
+    file: str,
+    error: str,
+) -> None:
+    service, _, writer, workspace = interrupted_run
+    retry = service.retry("run-wired")
+    existing = workspace.parent / file
+    existing.touch()
+
+    with pytest.raises(StateConflictError, match=error):
+        with writer.acquire_dataset_workspace("shard-00000", retry.attempt_ids[0], "if_possible"):
+            pytest.fail("unexpected fresh workspace")
+    assert existing.is_file()
+    assert (workspace / "builder_config.json").is_file()
 
 
 def test_production_retry_if_possible_rejects_mixed_workspace_availability(
@@ -1598,7 +1877,7 @@ def test_production_retry_if_possible_rejects_mixed_workspace_availability(
     plan = SlurmStateWriter(tmp_path, "run-wired").load_resolved_plan()
     resume_workspace = Path(plan.shards[0].resume_workspace.path)
     resume_workspace.mkdir(parents=True)
-    (resume_workspace / "partial.parquet").touch()
+    (resume_workspace / "metadata.json").touch()
     launcher.accounting_entries = tuple(
         SlurmAccountingEntry(
             job_identity=SchedulerIdentity(array_job_id=42, array_task_id=task_id),

@@ -26,6 +26,7 @@ from data_designer.config import (
     ResumeMode,
     RunConfig,
 )
+from data_designer.config.column_types import is_plugin_column_type
 from data_designer.interface import DataDesigner
 from data_designer.slurm.client.environment import PreparedClientEnvironment
 from data_designer.slurm.client.errors import ClientWorkerError
@@ -59,6 +60,8 @@ from data_designer.slurm.state import (
     CandidateOutputManifest,
     compute_candidate_schema_digest,
 )
+from data_designer.slurm.state.collection_schema import verify_fixed_size_list_export
+from data_designer.slurm.state.filesystem import has_resume_data
 
 Clock = Callable[[], datetime]
 DataDesignerFactory = Callable[..., DataDesigner]
@@ -217,6 +220,7 @@ class ClientWorker:
                 plan_path,
                 prepared=prepared,
                 endpoints=endpoints,
+                plugins=plugins,
                 retry_resume=retry_resume,
             )
             progress = _ProgressWriter(context, prepared, self._clock)
@@ -257,6 +261,7 @@ class ClientWorker:
                 plan_path,
                 prepared=prepared,
                 endpoints=endpoints,
+                plugins=plugins,
                 retry_resume=retry_resume,
             )
             progress = _ProgressWriter(context, prepared, self._clock, revision=2)
@@ -298,6 +303,7 @@ class ClientWorker:
         *,
         prepared: PreparedClientEnvironment,
         endpoints: Mapping[str, str],
+        plugins: tuple[ClientPluginEntryPoint, ...],
         retry_resume: ResumeMode | None = None,
     ) -> _ExecutionContext:
         try:
@@ -328,6 +334,15 @@ class ClientWorker:
             )
             if prepared.installed_distributions != expected_distributions:
                 raise ClientWorkerError(ClientErrorCode.DEPENDENCY_CONFLICT, "client environment differs from the lock")
+            plugin_types = plan.array_tasks.shardable_plugin_column_types if plan.array_tasks.count > 1 else []
+            discovered = {plugin.plugin_name for plugin in plugins if plugin.plugin_type == "column-generator"}
+            for column_type in plugin_types:
+                if column_type not in discovered or not is_plugin_column_type(column_type):
+                    raise ClientWorkerError(
+                        ClientErrorCode.PLUGIN_LOAD_FAILED,
+                        f"No registered column-generator plugin for '{column_type}'. "
+                        "Check that plugins are enabled and install it in the client environment or via client.dependencies.",
+                    )
             builder_payload = self._load_builder(plan)
             builder = DataDesignerConfigBuilder.from_config(builder_payload)
             allocation_plan = resolve_allocation_plan(plan, self._environment)
@@ -352,7 +367,15 @@ class ClientWorker:
                 mcp_providers=mcp_providers,
                 auto_configure_logging=False,
             )
-            designer.set_run_config(RunConfig.model_validate(plan.invocation.effective_run_config))
+            run_config = RunConfig.model_validate(plan.invocation.effective_run_config)
+            if plugin_types:
+                # Siblings can execute in different orders on different workers.
+                run_config._sharded_plugin_columns = tuple(
+                    (column.name, *column.side_effect_columns)
+                    for column in builder.get_column_configs()
+                    if column.column_type in plugin_types
+                )
+            designer.set_run_config(run_config)
             return _ExecutionContext(plan, shard, builder, designer, requested_resume, retry_resume, dataset_path)
         except ClientWorkerError:
             raise
@@ -543,7 +566,7 @@ class ClientWorker:
         resume_path = Path(shard.resume_workspace.path)
         if resume_path.is_symlink():
             raise ClientWorkerError(ClientErrorCode.CONFIG_INVALID, "resume workspace is invalid")
-        if resume is ResumeMode.ALWAYS and (not resume_path.is_dir() or not any(resume_path.iterdir())):
+        if resume is ResumeMode.ALWAYS and not has_resume_data(resume_path):
             raise ClientWorkerError(ClientErrorCode.CONFIG_INVALID, "required resume workspace is unavailable")
         if resume is ResumeMode.NEVER:
             return prepared.attempt_dir / "dataset"
@@ -563,16 +586,17 @@ class ClientWorker:
         execution_resume = context.requested_resume if context.retry_resume is None else context.retry_resume
         if execution_resume is not ResumeMode.NEVER:
             ensure_private_directory(context.dataset_path)
-        if execution_resume is ResumeMode.NEVER and (
-            context.dataset_path.exists() or context.dataset_path.is_symlink()
-        ):
+            if execution_resume is ResumeMode.ALWAYS or any(context.dataset_path.iterdir()):
+                return
+        if context.dataset_path.exists() or context.dataset_path.is_symlink():
             if (
                 context.dataset_path.is_symlink()
                 or not context.dataset_path.is_dir()
                 or any(context.dataset_path.iterdir())
             ):
                 raise ClientWorkerError(ClientErrorCode.OUTPUT_INVALID, "attempt dataset workspace is not empty")
-            # The state writer prepares an empty directory; DD must claim it exclusively.
+            # Fresh IF_POSSIBLE runs also claim the directory exclusively. A collision would
+            # put checkpoints in a suffixed directory that the retry cannot find.
             try:
                 context.dataset_path.rmdir()
             except OSError as error:
@@ -697,7 +721,9 @@ class ClientWorker:
                 return batches
         # The export keeps the candidate bounded when there are many batches and
         # unifies schemas when batch column types differ.
-        return (results.export(creation.dataset_path / "part-00000.parquet", format="parquet"),)
+        exported = results.export(creation.dataset_path / "part-00000.parquet", format="parquet")
+        verify_fixed_size_list_export(exported)
+        return (exported,)
 
     def _build_candidate_manifest(
         self,
@@ -834,7 +860,7 @@ class ClientWorker:
         )
         replace_private_text(prepared.attempt_dir / "client-environment.json", manifest.serialize_json())
         try:
-            context = self._build_context(plan_path, prepared=prepared, endpoints=endpoints)
+            context = self._build_context(plan_path, prepared=prepared, endpoints=endpoints, plugins=plugins)
         except ClientWorkerError:
             return
         self._write_failure(context, prepared, error, progress=None)
@@ -860,7 +886,11 @@ class ClientWorker:
             error_code=error.code.value,
             redacted_message=error.redacted_message,
         )
-        publish_private_text(prepared.attempt_dir / "client-result.json", result.serialize_json())
+        # Preflight can fail before a requeue archives the previous execution's immutable result.
+        try:
+            publish_private_text(prepared.attempt_dir / "client-result.json", result.serialize_json())
+        except (ClientWorkerError, OSError):
+            logger.warning("Could not persist client failure result")
         progress = progress or _ProgressWriter(context, prepared, self._clock, revision=2)
         progress.best_effort(ClientProgressPhase.FAILED, error_code=error.code)
 

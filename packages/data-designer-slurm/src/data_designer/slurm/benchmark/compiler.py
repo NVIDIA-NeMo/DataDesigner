@@ -149,7 +149,9 @@ def _compile_child(
         "deployments": deployments,
     }
     if single_task:
-        updates["array_tasks"] = ArrayTasksConfig()
+        updates["array_tasks"] = ArrayTasksConfig(
+            shardable_plugin_column_types=base_run.array_tasks.shardable_plugin_column_types
+        )
     return DataDesignerSlurmConfig.model_validate(base_run.model_copy(update=updates).model_dump(mode="python"))
 
 

@@ -442,5 +442,6 @@
     "job_name": "dd-two-model",
     "partition": "batch",
     "time_limit": "03:55:00"
-  }
+  },
+  "supports_checkpoint_fresh_retry": true
 }

@@ -83,6 +83,7 @@ logger = logging.getLogger(__name__)
 _CLIENT_VERSION: str = get_library_version()
 PRESERVE_DROPPED_COLUMNS_METADATA_KEY = "preserve_dropped_columns"
 KEEP_TEMPLATE_SCALAR_STRINGS_METADATA_KEY = "keep_template_scalar_strings"
+SHARDED_PLUGIN_COLUMNS_METADATA_KEY = "sharded_plugin_columns"
 
 
 def _is_async_trace_enabled(settings: RunConfig) -> bool:
@@ -331,7 +332,7 @@ class DatasetBuilder:
             compat = self._check_resume_config_compatibility()
             if resume == ResumeMode.ALWAYS and compat == _ConfigCompatibility.INCOMPATIBLE:
                 raise DatasetGenerationError(
-                    "🛑 Cannot resume: the current config, dropped-column artifact policy or "
+                    "🛑 Cannot resume: the current config, sharded plugin columns, dropped-column artifact policy or "
                     "keep_template_scalar_strings setting does not match the config used in the interrupted run. "
                     "Use resume=ResumeMode.IF_POSSIBLE to start fresh automatically, or "
                     "resume=ResumeMode.NEVER to force a new run."
@@ -411,9 +412,11 @@ class DatasetBuilder:
 
     def _set_metadata_defaults(self) -> None:
         """Attach config identity fields to every metadata write in this build."""
+        plugin_columns = self._resource_provider.run_config._sharded_plugin_columns
         self.artifact_storage.set_metadata_defaults(
             {
                 **self._data_designer_config.fingerprint(),
+                **({SHARDED_PLUGIN_COLUMNS_METADATA_KEY: plugin_columns} if plugin_columns else {}),
                 PRESERVE_DROPPED_COLUMNS_METADATA_KEY: self._resource_provider.run_config.preserve_dropped_columns,
                 KEEP_TEMPLATE_SCALAR_STRINGS_METADATA_KEY: (
                     self._resource_provider.run_config.keep_template_scalar_strings
@@ -720,6 +723,9 @@ class DatasetBuilder:
                 )
                 return _ConfigCompatibility.INCOMPATIBLE
 
+            stored_columns = metadata.get(SHARDED_PLUGIN_COLUMNS_METADATA_KEY, [])
+            if stored_columns != [list(group) for group in self._resource_provider.run_config._sharded_plugin_columns]:
+                return _ConfigCompatibility.INCOMPATIBLE
             if not self._dropped_column_artifact_policy_matches(metadata):
                 return _ConfigCompatibility.INCOMPATIBLE
             if not self._template_scalar_strings_setting_matches(metadata):
@@ -1019,8 +1025,13 @@ class DatasetBuilder:
             row_groups = CompactRowGroupPlan.fresh(num_records=num_records, buffer_size=buffer_size)
 
         tracker = CompletionTracker.with_graph(graph, row_groups)
+        plugin_columns = self._resource_provider.run_config._sharded_plugin_columns
+        has_post_batch = run_post_batch_in_scheduler and self._processor_runner.has_processors_for(
+            ProcessorStage.POST_BATCH
+        )
         buffer_manager = RowGroupBufferManager(
             self.artifact_storage,
+            plugin_columns=() if has_post_batch else plugin_columns,
             initial_actual_num_records=initial_actual_num_records,
             initial_total_num_batches=initial_total_num_batches,
         )
@@ -1042,7 +1053,7 @@ class DatasetBuilder:
 
         # Post-batch processor callback: runs after all columns, before finalization.
         def on_before_checkpoint(rg_id: int, rg_size: int) -> None:
-            df = buffer_manager.get_dataframe(rg_id)
+            df = buffer_manager.get_dataframe(rg_id, plugin_columns=plugin_columns)
             df = self._processor_runner.run_post_batch(df, current_batch_number=rg_id, strict_row_count=True)
             buffer_manager.replace_dataframe(rg_id, df)
 
@@ -1062,11 +1073,7 @@ class DatasetBuilder:
             on_seeds_complete=(
                 on_seeds_complete if self._processor_runner.has_processors_for(ProcessorStage.PRE_BATCH) else None
             ),
-            on_before_checkpoint=(
-                on_before_checkpoint
-                if run_post_batch_in_scheduler and self._processor_runner.has_processors_for(ProcessorStage.POST_BATCH)
-                else None
-            ),
+            on_before_checkpoint=on_before_checkpoint if has_post_batch else None,
             shutdown_error_rate=shutdown_error_rate,
             shutdown_error_window=shutdown_error_window,
             disable_early_shutdown=disable_early_shutdown,

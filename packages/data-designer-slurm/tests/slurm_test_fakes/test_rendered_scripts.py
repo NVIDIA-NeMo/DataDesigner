@@ -24,7 +24,7 @@ def test_rendered_script_fixtures_are_pinned_and_bound_to_canonical_plans(
     _assert_script_matches_plan(
         multi_node_plan,
         "multi_node.sbatch",
-        expected_fixture_sha256="a4e6342dad6606b7dd6a2011b03e8566d017a5b30adfad337526e5a4b0567fea",
+        expected_fixture_sha256="5ca2cda976f4a6f198b3402a4b12ede98540dc32c4df4630df059902678a9918",
     )
 
 

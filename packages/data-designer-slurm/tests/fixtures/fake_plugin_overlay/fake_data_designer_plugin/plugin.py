@@ -18,11 +18,11 @@ class FakePluginConfig(SingleColumnConfig):
 
     @property
     def required_columns(self) -> list[str]:
-        return []
+        return ["root"]
 
     @property
     def side_effect_columns(self) -> list[str]:
-        return []
+        return [f"{self.name}_optional"]
 
     def get_model_aliases(self) -> list[str]:
         return [alias for alias in (self.model_alias, self.judge_model_alias) if alias is not None]

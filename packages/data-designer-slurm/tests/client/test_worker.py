@@ -13,9 +13,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from conftest import ClientWorkerCase, FakeDataDesigner
+from conftest import ClientWorkerCase, FakeCreationResults, FakeDataDesigner
 
 import data_designer.slurm.client.execution as execution_module
 import data_designer.slurm.client.worker as worker_module
@@ -27,6 +28,7 @@ from data_designer.slurm.client.records import (
     ClientEnvironmentOutcome,
     ClientErrorCode,
     ClientOutcome,
+    ClientPluginEntryPoint,
     ClientProgress,
     ClientProgressPhase,
     ClientResult,
@@ -91,6 +93,30 @@ def test_preflight_rejects_missing_managed_assets(client_worker_case: ClientWork
         (client_worker_case.attempt_dir / "client-environment.json").read_text()
     )
     assert manifest.outcome is ClientEnvironmentOutcome.FAILED
+
+
+@pytest.mark.parametrize("previous_result", [False, True])
+def test_preflight_reports_validation_error_on_restart(
+    client_worker_case: ClientWorkerCase, monkeypatch: pytest.MonkeyPatch, previous_result: bool
+) -> None:
+    case = client_worker_case
+    result = case.attempt_dir / "client-result.json"
+    if previous_result:
+        result.write_text("previous execution")
+    monkeypatch.setattr(FakeDataDesigner, "validate", Mock(side_effect=ValueError("invalid config")))
+
+    with pytest.raises(ClientWorkerError, match="Data Designer configuration is invalid") as error:
+        ClientWorker(data_designer_factory=FakeDataDesigner).preflight(
+            case.plan_path, prepared=case.prepared, endpoints=case.endpoints, plugins=()
+        )
+
+    assert error.value.code is ClientErrorCode.CONFIG_INVALID
+    progress = ClientProgress.model_validate_json((case.attempt_dir / "client-progress.json").read_text())
+    assert progress.error_code == ClientErrorCode.CONFIG_INVALID
+    if previous_result:
+        assert result.read_text() == "previous execution"
+    else:
+        assert ClientResult.model_validate_json(result.read_text()).error_code == ClientErrorCode.CONFIG_INVALID.value
 
 
 def test_preflight_normalizes_context_construction_failure(client_worker_case: ClientWorkerCase) -> None:
@@ -331,6 +357,24 @@ def test_run_uses_batch_files_when_candidate_is_bounded(
         assert (client_worker_case.attempt_dir / "dataset/part-00000.parquet").is_file()
 
 
+def test_run_rejects_unreadable_fixed_size_list_export(
+    client_worker_case: ClientWorkerCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def export(self: FakeCreationResults, path: Path, *, format: str) -> Path:
+        values = pa.array([None] * self.actual_num_records, type=pa.list_(pa.int64(), 2))
+        pq.write_table(pa.table({"value": values}), path)
+        return path
+
+    monkeypatch.setattr(FakeCreationResults, "export", export)
+    worker = ClientWorker(data_designer_factory=partial(FakeDataDesigner, batch_count=2, mixed_batch_schemas=True))
+    case = client_worker_case
+    worker.preflight(case.plan_path, prepared=case.prepared, endpoints=case.endpoints, plugins=())
+    with pytest.raises(ClientWorkerError) as error:
+        worker.run(case.plan_path, prepared=case.prepared, endpoints=case.endpoints, plugins=())
+    assert error.value.code is ClientErrorCode.OUTPUT_INVALID
+    assert not (case.attempt_dir / "output-manifest.json").exists()
+
+
 def test_run_exports_batches_with_different_schemas(client_worker_case: ClientWorkerCase) -> None:
     worker = ClientWorker(data_designer_factory=partial(FakeDataDesigner, batch_count=2, mixed_batch_schemas=True))
     worker.preflight(
@@ -409,11 +453,18 @@ def test_run_rejects_overcount_as_invalid_output(client_worker_case: ClientWorke
     assert persisted.error_code == ClientErrorCode.OUTPUT_INVALID.value
 
 
-def test_preflight_rejects_required_resume_without_workspace(client_worker_case: ClientWorkerCase) -> None:
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_preflight_rejects_required_resume_without_checkpoint(
+    client_worker_case: ClientWorkerCase, interrupted: bool
+) -> None:
     payload = client_worker_case.plan.model_dump(mode="json")
-    payload["invocation"]["authored"]["resume"] = "always"
+    payload["invocation"]["authored"]["resume"] = "if_possible" if interrupted else "always"
     plan = ResolvedSlurmRunPlan.model_validate_json(json.dumps(payload))
     client_worker_case.plan_path.write_text(plan.serialize_json())
+    if interrupted:
+        workspace = Path(plan.shards[0].resume_workspace.path)
+        workspace.mkdir()
+        (workspace / "builder_config.json").touch()
 
     with pytest.raises(ClientWorkerError) as error:
         ClientWorker(data_designer_factory=FakeDataDesigner).preflight(
@@ -421,6 +472,7 @@ def test_preflight_rejects_required_resume_without_workspace(client_worker_case:
             prepared=client_worker_case.prepared,
             endpoints=client_worker_case.endpoints,
             plugins=(),
+            retry_resume=ResumeMode.ALWAYS if interrupted else None,
         )
 
     assert error.value.code is ClientErrorCode.CONFIG_INVALID
@@ -433,7 +485,7 @@ def test_run_relocates_completed_resume_downgrade(client_worker_case: ClientWork
     client_worker_case.plan_path.write_text(plan.serialize_json())
     resume_path = Path(plan.shards[0].resume_workspace.path)
     resume_path.mkdir()
-    (resume_path / "partial").touch()
+    (resume_path / "metadata.json").touch()
     worker = ClientWorker(data_designer_factory=FakeDataDesigner)
     worker.preflight(
         client_worker_case.plan_path,
@@ -491,7 +543,7 @@ def test_retry_resume_mode_controls_if_possible_generation(
     if retry_resume is ResumeMode.ALWAYS:
         resume_path = Path(plan.shards[0].resume_workspace.path)
         resume_path.mkdir()
-        (resume_path / "partial").touch()
+        (resume_path / "metadata.json").touch()
     worker = ClientWorker(
         data_designer_factory=partial(FakeDataDesigner, effective_resume=retry_resume),
     )
@@ -528,7 +580,7 @@ def test_retry_rejects_effective_resume_mode_drift(client_worker_case: ClientWor
     client_worker_case.plan_path.write_text(plan.serialize_json())
     resume_path = Path(plan.shards[0].resume_workspace.path)
     resume_path.mkdir()
-    (resume_path / "partial").touch()
+    (resume_path / "metadata.json").touch()
     worker = ClientWorker(data_designer_factory=FakeDataDesigner)
     worker.preflight(
         client_worker_case.plan_path,
@@ -550,13 +602,24 @@ def test_retry_rejects_effective_resume_mode_drift(client_worker_case: ClientWor
     assert error.value.code is ClientErrorCode.OUTPUT_INVALID
 
 
-def test_if_possible_interruption_preserves_workspace_for_retry(client_worker_case: ClientWorkerCase) -> None:
+@pytest.mark.parametrize("precreated", [False, True])
+@pytest.mark.parametrize("retry_resume", [ResumeMode.NEVER, ResumeMode.ALWAYS])
+def test_if_possible_interruption_preserves_workspace_for_retry(
+    client_worker_case: ClientWorkerCase, precreated: bool, retry_resume: ResumeMode
+) -> None:
     payload = client_worker_case.plan.model_dump(mode="json")
     payload["invocation"]["authored"]["resume"] = "if_possible"
     plan = ResolvedSlurmRunPlan.model_validate_json(json.dumps(payload))
     client_worker_case.plan_path.write_text(plan.serialize_json())
+    resume_path = Path(plan.shards[0].resume_workspace.path)
+    if precreated:
+        resume_path.mkdir()
     interrupted = ClientWorker(
-        data_designer_factory=partial(FakeDataDesigner, create_error_after_batch=KeyboardInterrupt())
+        data_designer_factory=partial(
+            FakeDataDesigner,
+            batch_count=int(retry_resume is ResumeMode.ALWAYS),
+            create_error_after_batch=KeyboardInterrupt(),
+        )
     )
     interrupted.preflight(
         client_worker_case.plan_path,
@@ -573,8 +636,11 @@ def test_if_possible_interruption_preserves_workspace_for_retry(client_worker_ca
             plugins=(),
         )
 
-    resume_path = Path(plan.shards[0].resume_workspace.path)
-    assert (resume_path / "parquet-files/batch_00000.parquet").is_file()
+    batch = resume_path / "parquet-files/batch_00000.parquet"
+    assert batch.is_file() == (retry_resume is ResumeMode.ALWAYS)
+    (resume_path / "builder_config.json").touch()
+    if retry_resume is ResumeMode.ALWAYS:
+        (resume_path / "metadata.json").touch()
     attempt_dir = resume_path.parent / "attempts" / "attempt-0002"
     scratch_root = client_worker_case.scratch_root.parent / "retry-scratch"
     overlay_path = scratch_root / "client-env" / "site-packages"
@@ -586,12 +652,13 @@ def test_if_possible_interruption_preserves_workspace_for_retry(client_worker_ca
         scratch_root=scratch_root,
         overlay_path=overlay_path,
     )
-    retry = ClientWorker(data_designer_factory=partial(FakeDataDesigner, effective_resume=ResumeMode.ALWAYS))
+    retry = ClientWorker(data_designer_factory=partial(FakeDataDesigner, effective_resume=retry_resume))
     retry.preflight(
         client_worker_case.plan_path,
         prepared=prepared,
         endpoints=client_worker_case.endpoints,
         plugins=(),
+        retry_resume=retry_resume,
     )
 
     result = retry.run(
@@ -599,10 +666,66 @@ def test_if_possible_interruption_preserves_workspace_for_retry(client_worker_ca
         prepared=prepared,
         endpoints=client_worker_case.endpoints,
         plugins=(),
+        retry_resume=retry_resume,
     )
 
-    assert result.effective_resume_mode == "always"
-    assert result.dataset_path == resume_path.as_posix()
+    assert result.effective_resume_mode == retry_resume
+    expected_path = resume_path if retry_resume is ResumeMode.ALWAYS else attempt_dir / "dataset"
+    assert result.dataset_path == expected_path.as_posix()
+    assert result.candidate_output_manifest is not None
+
+
+@pytest.mark.parametrize("kind", [None, "processor", "column-generator"], ids=["missing", "wrong-kind", "unregistered"])
+def test_preflight_requires_registered_column_generator(client_worker_case: ClientWorkerCase, kind: str | None) -> None:
+    payload = client_worker_case.plan.model_dump(mode="json")
+    payload["array_tasks"].update(count=2, shardable_plugin_column_types=["example-plugin"])
+    first = payload["shards"][0]
+    first["record_range"]["end_index_exclusive"] = 4
+    payload["shards"].append(
+        dict(
+            first,
+            array_task_index=1,
+            shard_index=1,
+            shard_id="shard-00001",
+            record_range={"start_index": 4, "end_index_exclusive": 8},
+            resume_workspace={"path": first["resume_workspace"]["path"].replace("shard-00000", "shard-00001")},
+        )
+    )
+    client_worker_case.plan_path.write_text(json.dumps(payload))
+    plugins = (
+        ()
+        if kind is None
+        else (
+            ClientPluginEntryPoint(
+                entry_point="example",
+                value="example:plugin",
+                distribution="example",
+                distribution_version="1.0",
+                plugin_name="example-plugin",
+                plugin_type=kind,
+            ),
+        )
+    )
+    with pytest.raises(ClientWorkerError, match="example-plugin.*client.dependencies") as error:
+        ClientWorker(data_designer_factory=FakeDataDesigner).preflight(
+            client_worker_case.plan_path,
+            prepared=client_worker_case.prepared,
+            endpoints=client_worker_case.endpoints,
+            plugins=plugins,
+        )
+    assert error.value.code is ClientErrorCode.PLUGIN_LOAD_FAILED
+
+
+def test_single_task_preflight_ignores_unused_plugin_opt_in(client_worker_case: ClientWorkerCase) -> None:
+    payload = client_worker_case.plan.model_dump(mode="json")
+    payload["array_tasks"]["shardable_plugin_column_types"] = ["missing-plugin"]
+    client_worker_case.plan_path.write_text(json.dumps(payload))
+    ClientWorker(data_designer_factory=FakeDataDesigner).preflight(
+        client_worker_case.plan_path,
+        prepared=client_worker_case.prepared,
+        endpoints=client_worker_case.endpoints,
+        plugins=(),
+    )
 
 
 def test_preflight_rejects_builder_with_missing_plugin(client_worker_case: ClientWorkerCase) -> None:

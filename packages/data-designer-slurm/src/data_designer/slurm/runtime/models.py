@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
+from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
@@ -120,6 +121,13 @@ class AllocationContext:
     attempt_directory: Path
     retry_plan: RetryPlan | None = None
 
+    @property
+    def client_resume_mode(self) -> Literal["never", "always"] | None:
+        # Automatic fresh retries use the original if_possible workspace like the first attempt.
+        if self.retry_plan is None or self.retry_plan.checkpoint_fresh_retry:
+            return None
+        return self.retry_plan.effective_resume_mode
+
     def __post_init__(self) -> None:
         if not isinstance(self.plan, ResolvedSlurmRunPlan):
             raise SlurmRuntimeError(SlurmRuntimeErrorCode.INVALID_CONTEXT, "allocation plan is invalid")
@@ -162,7 +170,7 @@ class AllocationContext:
                 or self.retry_plan.resolved_plan != self.attempt.resolved_plan
                 or (
                     self.plan.invocation.authored.resume != "if_possible"
-                    and self.retry_plan.effective_resume_mode != self.plan.invocation.authored.resume
+                    and self.client_resume_mode != self.plan.invocation.authored.resume
                 )
                 or len(selected) != 1
                 or selected[0].attempt_ordinal != self.attempt.attempt_ordinal

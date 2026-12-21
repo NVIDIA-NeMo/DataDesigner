@@ -44,8 +44,8 @@ def require_attempt_scheduler_identity(
     attempt = reader.get_attempt(attempts, normalized_attempt_id)
     if attempt.scheduler != scheduler:
         raise StateConflictError("retry allocation does not match the persisted attempt scheduler identity")
-    if attempt.state is not AttemptLifecycleState.SUBMITTED:
-        raise StateConflictError("retry allocation requires an unstarted persisted attempt")
+    if attempt.state is not AttemptLifecycleState.SUBMITTED and attempt.active_restart_count() is None:
+        raise StateConflictError("retry allocation requires an unstarted attempt or a requeued running attempt")
 
 
 def _validate_identity(

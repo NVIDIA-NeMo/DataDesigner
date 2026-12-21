@@ -84,7 +84,11 @@ def test_builder_requires_complete_authored_intent() -> None:
 def test_builder_write_config_round_trips_supported_formats(
     tmp_path: Path, suffix: str, submission: dict[str, str | None]
 ) -> None:
-    builder = _config_builder().with_submission(**submission)
+    builder = (
+        _config_builder()
+        .with_submission(**submission)
+        .with_array_tasks(count=2, shardable_plugin_column_types=["example-plugin"])
+    )
     path = tmp_path / f"run{suffix}"
 
     builder.write_config(path)
@@ -122,6 +126,10 @@ def test_builder_rejects_unsupported_config_file_extension(tmp_path: Path) -> No
     [
         ("with_invocation", {"num_records": 0, "dataset_name": "generated"}),
         ("with_array_tasks", {"count": 1, "max_concurrent": 2}),
+        ("with_array_tasks", {"count": 2, "shardable_plugin_column_types": ["custom"]}),
+        ("with_array_tasks", {"count": 2, "shardable_plugin_column_types": ["example", "example"]}),
+        ("with_array_tasks", {"count": 2, "shardable_plugin_column_types": [""]}),
+        ("with_array_tasks", {"count": 2, "shardable_plugin_column_types": "abc"}),
         ("with_submission", {"time_limit": "invalid"}),
     ],
 )
