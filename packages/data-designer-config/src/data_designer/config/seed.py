@@ -68,6 +68,9 @@ class SeedConfig(ConfigBase):
             - PartitionBlock: Select a partition by splitting the dataset into N equal parts.
               Partition indices are zero-based (index=0 is the first partition, index=1 is
               the second, etc.).
+        start_offset: Number of selected rows to skip before the first record when sampling
+            is ORDERED. Later reads still cycle through the whole selection, so an offset past
+            the end wraps around.
 
     Examples:
         Read rows sequentially from start to end:
@@ -114,3 +117,11 @@ class SeedConfig(ConfigBase):
     source: SeedSourceT
     sampling_strategy: SamplingStrategy = SamplingStrategy.ORDERED
     selection_strategy: IndexRange | PartitionBlock | None = None
+    # Omitted when zero so existing serialized configs and fingerprints stay unchanged.
+    start_offset: int = Field(default=0, ge=0, exclude_if=lambda value: value == 0)
+
+    @model_validator(mode="after")
+    def _validate_start_offset(self) -> Self:
+        if self.start_offset and self.sampling_strategy != SamplingStrategy.ORDERED:
+            raise ValueError("'start_offset' requires ordered sampling")
+        return self

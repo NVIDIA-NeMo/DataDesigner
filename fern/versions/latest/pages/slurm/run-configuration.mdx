@@ -192,7 +192,9 @@ data-designer slurm status <run-id>
 data-designer slurm retry <run-id> --task-id 2 --dry-run
 ```
 
-Runs with more than one array task do not support global processors or profilers; image, plugin, custom, or unknown column types; local-callable validators; shuffled seed input; or authored seed-selection strategies. Seeded array runs must bind the dataset through `invocation.input_bindings.seed_path`.
+Runs with more than one array task do not support global processors or profilers; image, plugin, custom, or unknown column types; local-callable validators; shuffled seed input; or authored seed-selection strategies or start offsets. Seeded array runs must bind the dataset through `invocation.input_bindings.seed_path`.
+
+For built-in seed sources, each task starts at its first planned record index, so changing `count` does not change which seed rows are selected or their order. Requests larger than the seed wrap around to the first row. If a rollout file is skipped because it is empty or malformed, neighboring tasks can repeat a record. Plugin seed sources can expand one input into many records, so their inputs are split evenly across tasks instead.
 
 ### Independent replicas
 

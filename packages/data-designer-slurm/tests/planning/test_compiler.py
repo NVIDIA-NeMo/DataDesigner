@@ -553,6 +553,16 @@ def test_uneven_shards_assign_remainder_to_the_final_task(
         ),
         (
             {
+                "seed_config": {
+                    "sampling_strategy": "ordered",
+                    "start_offset": 3,
+                    "source": {"path": "/datasets/seed.parquet", "seed_type": "local"},
+                }
+            },
+            "start offsets",
+        ),
+        (
+            {
                 "columns": [
                     {
                         "column_type": "image",

@@ -839,6 +839,16 @@ def test_with_seed_dataset_basic(stub_empty_builder):
     assert stub_empty_builder.get_seed_config().source.path == path
 
 
+def test_seed_start_offset_survives_config_round_trip(stub_empty_builder: DataDesignerConfigBuilder) -> None:
+    source = HuggingFaceSeedSource(path="datasets/test-repo/testing/data.csv")
+    stub_empty_builder.with_seed_dataset(source, start_offset=3)
+    stub_empty_builder.add_column(name="copy", column_type="expression", expr="{{ value }}")
+
+    loaded = DataDesignerConfigBuilder.from_config(stub_empty_builder.get_builder_config().to_dict())
+
+    assert loaded.get_seed_config().start_offset == 3
+
+
 def test_with_seed_dataset_sampling_strategy(stub_empty_builder):
     """Test with_seed_dataset with different sampling strategies."""
     config = HuggingFaceSeedSource(path="datasets/test-repo/test-data.parquet", token="test-token")

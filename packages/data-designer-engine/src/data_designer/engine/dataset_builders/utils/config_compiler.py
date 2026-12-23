@@ -60,6 +60,7 @@ def compile_dataset_builder_column_configs(
                 source=config.seed_config.source,
                 sampling_strategy=config.seed_config.sampling_strategy,
                 selection_strategy=config.seed_config.selection_strategy,
+                start_offset=config.seed_config.start_offset,
             )
         )
 

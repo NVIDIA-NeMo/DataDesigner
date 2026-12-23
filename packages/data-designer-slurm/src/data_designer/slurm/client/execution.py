@@ -18,7 +18,12 @@ from pydantic import ValidationError
 
 import data_designer.lazy_heavy_imports as lazy
 from data_designer.config import (
+    AgentRolloutSeedSource,
     DataDesignerConfigBuilder,
+    DirectorySeedSource,
+    FileContentsSeedSource,
+    HuggingFaceSeedSource,
+    LocalFileSeedSource,
     LocalStdioMCPProvider,
     MCPProvider,
     ModelProvider,
@@ -63,6 +68,16 @@ from data_designer.slurm.state import (
 Clock = Callable[[], datetime]
 DataDesignerFactory = Callable[..., DataDesigner]
 logger = logging.getLogger(__name__)
+
+# Built-in sources never expand one seed index into several records, so planned record ranges are seed offsets.
+# Plugin sources can, so their seed indices are partitioned instead.
+_ONE_RECORD_PER_INDEX_SOURCES = (
+    AgentRolloutSeedSource,
+    LocalFileSeedSource,
+    HuggingFaceSeedSource,
+    DirectorySeedSource,
+    FileContentsSeedSource,
+)
 
 
 class _ResultArtifactStorage(Protocol):
@@ -483,14 +498,18 @@ class ClientWorker:
         if hashlib.sha256(payload).hexdigest() != shard.input_partition.sha256:
             raise ClientWorkerError(ClientErrorCode.INVALID_INPUT, "seed partition artifact digest differs")
         source = type(seed.source).model_validate(seed.source.model_dump(mode="python") | {"path": path.as_posix()})
+        selection_strategy = seed.selection_strategy
+        start_offset = seed.start_offset
+        if len(plan.shards) > 1:
+            if type(source) in _ONE_RECORD_PER_INDEX_SOURCES:
+                start_offset = shard.record_range.start_index
+            else:
+                selection_strategy = PartitionBlock(index=shard.shard_index, num_partitions=len(plan.shards))
         builder.with_seed_dataset(
             source,
             sampling_strategy=seed.sampling_strategy,
-            selection_strategy=(
-                PartitionBlock(index=shard.shard_index, num_partitions=len(plan.shards))
-                if len(plan.shards) > 1
-                else seed.selection_strategy
-            ),
+            selection_strategy=selection_strategy,
+            start_offset=start_offset,
         )
 
     @staticmethod

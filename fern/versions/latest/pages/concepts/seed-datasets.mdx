@@ -228,6 +228,13 @@ config_builder.with_seed_dataset(
 )
 ```
 
+Use `start_offset` to begin at a later row. Reads still cycle through the whole seed, so an offset near the end wraps around to the first row. It requires ordered sampling.
+
+```python
+# Start at the 101st row (index 100)
+config_builder.with_seed_dataset(seed_source, start_offset=100)
+```
+
 ### Shuffle
 
 Rows are randomly shuffled before sampling. Useful when your seed data has some ordering you want to break.

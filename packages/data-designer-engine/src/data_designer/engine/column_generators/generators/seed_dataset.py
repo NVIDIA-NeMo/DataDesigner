@@ -47,9 +47,9 @@ class SeedDatasetColumnGenerator(FromScratchColumnGenerator[SeedDatasetMultiColu
         row_group_start_offset = current_row_group_start_offset.get()
         if self.config.sampling_strategy == SamplingStrategy.ORDERED and row_group_start_offset is not None:
             self._df_remaining = None
-            self._reset_batch_reader(num_records, record_offset=row_group_start_offset)
+            self._reset_batch_reader(num_records, record_offset=self.config.start_offset + row_group_start_offset)
         elif self._batch_reader is None:
-            self._reset_batch_reader(num_records)
+            self._reset_batch_reader(num_records, record_offset=self.config.start_offset)
 
         return self._sample_records(num_records)
 

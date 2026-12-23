@@ -299,6 +299,16 @@ def test_changing_selection_strategy_changes_hash() -> None:
     assert _compute_hash(a) != _compute_hash(b)
 
 
+def test_seed_start_offset_changes_hash_only_when_set() -> None:
+    source = HuggingFaceSeedSource(path="datasets/x/y/data.csv")
+    default = _make_minimal_config(seed_config=SeedConfig(source=source))
+    offset = _make_minimal_config(seed_config=SeedConfig(source=source, start_offset=3))
+
+    # Absent from the payload at zero, so fingerprints from before the field was added still match.
+    assert "start_offset" not in default.to_dict()["seed_config"]
+    assert _compute_hash(default) != _compute_hash(offset)
+
+
 def test_adding_tool_config_changes_hash() -> None:
     a = _make_minimal_config()
     b = _make_minimal_config(tool_configs=[ToolConfig(tool_alias="t", providers=["p"])])
