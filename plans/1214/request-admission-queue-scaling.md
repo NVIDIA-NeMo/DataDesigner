@@ -64,7 +64,8 @@ deadline expiry and cancellation.
 
 - `enqueue`, `remove`, `commit`, and `view` do not iterate over all waiters, apart from amortized O(1)
   heap compaction.
-- Expiry costs O(1) when nothing is due, and O(log N) amortized per expired waiter.
+- Expiry costs O(1) when the heap head is not due, and O(log N) per heap entry popped, including
+  stale ones.
 - The deadline heap holds at most `2 × queued waiters + 64` entries.
 - Fair ordering and the `select_next` / `commit` transaction semantics are unchanged.
 
@@ -99,10 +100,17 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
    `_remove_waiter_locked()`, which keeps `AdaptiveRequestLimitState.waiters` correct.
    `default_queue_wait_timeout_seconds` defaults to `None` (`config.py:21`), so the heap is empty
    unless a timeout is configured.
+   - An entry is live only if its waiter is still queued and its `sequence` matches the one recorded
+     for that waiter. An entry left by a removed waiter therefore cannot expire a later waiter that
+     reuses the `waiter_id`. The controller creates a new `uuid4` per request, but the queue API
+     allows reuse.
+   - NaN deadlines are not pushed. The controller does not validate timeouts, and NaN compares false
+     against every value, so a NaN at the top of the heap could keep due waiters from expiring. Such a
+     waiter never expires, as today.
 4. **Heap compaction.** Admitted or removed waiters leave stale heap entries until their deadline.
    `remove()` and `commit()` check the heap size. When it exceeds `2 × queued waiters + 64`, they drop
-   the entries whose waiter is no longer queued and re-heapify, to avoid the kind of unbounded growth
-   fixed in #945.
+   the entries that are no longer live and re-heapify, to avoid the kind of unbounded growth fixed in
+   #945.
 
 ## Fairness, cancellation, and timeouts
 
@@ -131,7 +139,7 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
 - A waiter leaves on timeout either through its own deadline check in `acquire_sync()` /
   `acquire_async()`, or through `_expire_waiters_locked()` run by another caller. Both end in
   `queue.remove()` and raise `queue_timeout` in the waiting caller, as today.
-- A popped heap entry is acted on only if its waiter is still in `_queued`; stale entries are skipped.
+- A popped heap entry is acted on only if it is live (Design 3); stale entries are skipped.
 - Expiry still runs before `select_next()` in `_admit_waiters_locked()` and
   `_queued_waiter_ahead_locked()`, so an expired waiter is never assigned a lease. Expired async
   waiters are still woken; sync waiters see the deadline on their next timed wait.
@@ -150,8 +158,9 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
 
 ## Tests
 
-- Randomized enqueue/remove/commit sequences: the incremental view equals a full recount after
-  every step.
+- Randomized enqueue/remove/commit sequences, including duplicate enqueues, repeated removals, and
+  stale commits: the incremental view equals a full recount after every step, and a view returned
+  earlier stays unchanged after later mutations.
 - A structural check that these operations do not iterate over `_queued`. No wall-clock assertions.
 - Fairness: at controller level with `controller.time` patched, a fixed sequence of enqueue, cancel,
   expire, and admit across weighted groups. The admitted order is recorded on unchanged code as a
@@ -160,7 +169,8 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
   it, then check that the view equals a recount, the snapshot waiter count drops by one, and the waiter
   behind it is admitted next. The existing controller test covers only cancellation after assignment.
 - Timeouts: expiry with mixed deadline and no-deadline waiters, a waiter expired by another caller
-  still raising `queue_timeout`, stale entries expiring nothing, and a bounded heap after many
+  still raising `queue_timeout`, stale entries expiring nothing, a waiter re-enqueued under the same
+  id with a later deadline, a NaN deadline alongside a due finite one, and a bounded heap after many
   admissions with long deadlines.
 - Existing request admission tests, `make check-all-fix`, `make test`.
 
