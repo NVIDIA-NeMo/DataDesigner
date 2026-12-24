@@ -20,12 +20,13 @@ from data_designer.engine.models.request_admission.resources import (
 )
 
 
-def _waiter(group: str, index: int, *, weight: float = 1.0) -> RequestWaiter:
+def _waiter(group: str, index: int, *, weight: float = 1.0, deadline: float | None = None) -> RequestWaiter:
     resource = RequestResourceKey("nvidia", group, RequestDomain.CHAT)
     return RequestWaiter(
         waiter_id=f"{group}-{index}",
         item=RequestAdmissionItem(resource=resource, group=RequestGroupSpec(resource, weight=weight)),
         enqueued_at=float(index),
+        deadline_monotonic=deadline,
     )
 
 
@@ -138,7 +139,7 @@ def test_removed_groups_do_not_increase_selection_work(monkeypatch: pytest.Monke
     assert heappop_calls == 1
 
 
-def _mixed_waiter(index: int) -> RequestWaiter:
+def _mixed_waiter(index: int, deadline: float | None = None) -> RequestWaiter:
     # Domains share a provider/model, and some groups differ from their resource.
     domains = [RequestDomain.CHAT, RequestDomain.EMBEDDING, RequestDomain.IMAGE]
     model = f"model-{index % 2}"
@@ -148,6 +149,7 @@ def _mixed_waiter(index: int) -> RequestWaiter:
         waiter_id=f"mixed-{index}",
         item=RequestAdmissionItem(resource=resource, group=RequestGroupSpec(group)),
         enqueued_at=float(index),
+        deadline_monotonic=deadline,
     )
 
 
@@ -165,15 +167,26 @@ def _recount(queue: RequestFairQueue) -> RequestQueueView:
 def test_view_matches_recount_after_random_mutations(seed: int) -> None:
     rng = random.Random(seed)
     queue = RequestFairQueue()
-    pool = [_mixed_waiter(index) for index in range(12)]
+    pool = [_mixed_waiter(index, rng.choice([None, rng.uniform(0.0, 30.0)])) for index in range(12)]
     history: list[tuple[RequestQueueView, RequestQueueView]] = []
 
     for step in range(300):
-        operation = rng.choice(["enqueue", "remove", "commit", "stale_commit"])
+        operation = rng.choice(["enqueue", "remove", "commit", "stale_commit", "expire"])
         if operation == "enqueue":
             queue.enqueue(rng.choice(pool))
         elif operation == "remove":
             queue.remove(rng.choice(pool).waiter_id)
+        elif operation == "expire":
+            now = step / 10
+            expected = {
+                waiter.waiter_id
+                for waiter in queue._queued.values()
+                if waiter.deadline_monotonic is not None and now >= waiter.deadline_monotonic
+            }
+            due = queue.pop_due(now)
+            assert sorted(waiter.waiter_id for waiter in due) == sorted(expected)
+            for waiter in due:
+                assert queue.remove(waiter.waiter_id) is waiter
         else:
             selection = queue.select_next(lambda _waiter, _view: True)
             if selection is not None and operation == "commit":
@@ -210,11 +223,61 @@ class _NoIterationDict(dict[str, RequestWaiter]):
 def test_queue_operations_do_not_iterate_over_waiters() -> None:
     queue = RequestFairQueue()
     queue._queued = _NoIterationDict()
-    waiters = [_waiter("group", index) for index in range(3)]
+    waiters = [_waiter("group", index, deadline=10.0 + index) for index in range(4)]
 
     for waiter in waiters:
         assert queue.enqueue(waiter)
-    assert queue.view().queued_total == 3
+    assert queue.view().queued_total == 4
     assert _select_and_commit(queue) is waiters[0]
     assert queue.remove(waiters[1].waiter_id) is waiters[1]
-    assert queue.queued_total == 1
+    assert queue.pop_due(12.0) == [waiters[2]]
+    assert queue.queued_total == 2
+
+
+def test_pop_due_returns_due_waiters_in_deadline_order() -> None:
+    queue = RequestFairQueue()
+    later = _waiter("group", 0, deadline=20.0)
+    unbounded = _waiter("group", 1)
+    sooner = _waiter("group", 2, deadline=10.0)
+    pending = _waiter("group", 3, deadline=30.0)
+    for waiter in [later, unbounded, sooner, pending]:
+        assert queue.enqueue(waiter)
+
+    assert queue.pop_due(9.0) == []
+    assert queue.pop_due(20.0) == [sooner, later]
+    assert queue.contains(sooner.waiter_id)
+
+
+def test_stale_deadline_does_not_expire_reenqueued_waiter_id() -> None:
+    queue = RequestFairQueue()
+    assert queue.enqueue(_waiter("group", 0, deadline=10.0))
+    assert queue.remove("group-0") is not None
+    replacement = _waiter("group", 0, deadline=20.0)
+    assert queue.enqueue(replacement)
+
+    assert queue.pop_due(15.0) == []
+    assert queue.pop_due(20.0) == [replacement]
+
+
+def test_nan_deadline_does_not_block_other_expiry() -> None:
+    queue = RequestFairQueue()
+    never = _waiter("group", 0, deadline=float("nan"))
+    due = _waiter("group", 1, deadline=10.0)
+    assert queue.enqueue(never)
+    assert queue.enqueue(due)
+
+    assert queue.pop_due(100.0) == [due]
+
+
+@pytest.mark.parametrize("leave", ["commit", "remove"])
+def test_deadline_heap_stays_bounded(leave: str) -> None:
+    queue = RequestFairQueue()
+
+    for index in range(1000):
+        waiter = _waiter("group", index, deadline=1_000_000.0)
+        assert queue.enqueue(waiter)
+        if leave == "commit":
+            assert _select_and_commit(queue) is waiter
+        else:
+            assert queue.remove(waiter.waiter_id) is waiter
+        assert len(queue._deadlines) <= 2 * queue.queued_total + 64
