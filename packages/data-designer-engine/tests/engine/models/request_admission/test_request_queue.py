@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import random
 from collections import Counter
+from collections.abc import Iterator
+from typing import NoReturn
 
 import pytest
 
 import data_designer.engine.models.request_admission.queue as queue_module
-from data_designer.engine.models.request_admission.queue import RequestFairQueue, RequestWaiter
+from data_designer.engine.models.request_admission.queue import RequestFairQueue, RequestQueueView, RequestWaiter
 from data_designer.engine.models.request_admission.resources import (
     RequestAdmissionItem,
     RequestDomain,
@@ -133,3 +136,85 @@ def test_removed_groups_do_not_increase_selection_work(monkeypatch: pytest.Monke
     assert selection is not None
     assert selection.waiter is waiter
     assert heappop_calls == 1
+
+
+def _mixed_waiter(index: int) -> RequestWaiter:
+    # Domains share a provider/model, and some groups differ from their resource.
+    domains = [RequestDomain.CHAT, RequestDomain.EMBEDDING, RequestDomain.IMAGE]
+    model = f"model-{index % 2}"
+    resource = RequestResourceKey("nvidia", model, domains[index % 3])
+    group = RequestResourceKey("nvidia", model, domains[index % 4 % 3])
+    return RequestWaiter(
+        waiter_id=f"mixed-{index}",
+        item=RequestAdmissionItem(resource=resource, group=RequestGroupSpec(group)),
+        enqueued_at=float(index),
+    )
+
+
+def _recount(queue: RequestFairQueue) -> RequestQueueView:
+    items = [waiter.item for waiter in queue._queued.values()]
+    return RequestQueueView(
+        queued_total=len(items),
+        queued_by_group=dict(Counter(item.group.key for item in items)),
+        queued_demand_by_resource=dict(Counter(item.resource for item in items)),
+        aggregate_provider_model_waiters=dict(Counter(item.resource.provider_model_key for item in items)),
+    )
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_view_matches_recount_after_random_mutations(seed: int) -> None:
+    rng = random.Random(seed)
+    queue = RequestFairQueue()
+    pool = [_mixed_waiter(index) for index in range(12)]
+    history: list[tuple[RequestQueueView, RequestQueueView]] = []
+
+    for step in range(300):
+        operation = rng.choice(["enqueue", "remove", "commit", "stale_commit"])
+        if operation == "enqueue":
+            queue.enqueue(rng.choice(pool))
+        elif operation == "remove":
+            queue.remove(rng.choice(pool).waiter_id)
+        else:
+            selection = queue.select_next(lambda _waiter, _view: True)
+            if selection is not None and operation == "commit":
+                assert queue.commit(selection) is selection.waiter
+            elif selection is not None:
+                later = _mixed_waiter(100 + step)
+                assert queue.enqueue(later)
+                assert queue.commit(selection) is None
+                assert queue.contains(selection.waiter_id)
+                assert queue.remove(later.waiter_id) is later
+
+        view = queue.view()
+        assert view == _recount(queue)
+        assert queue.queued_total == view.queued_total
+        history.append((view, _recount(queue)))
+
+    assert all(view == expected for view, expected in history)
+
+
+class _NoIterationDict(dict[str, RequestWaiter]):
+    def __iter__(self) -> Iterator[str]:
+        raise AssertionError("queue operation iterated over every waiter")
+
+    def keys(self) -> NoReturn:
+        raise AssertionError("queue operation iterated over every waiter")
+
+    def values(self) -> NoReturn:
+        raise AssertionError("queue operation iterated over every waiter")
+
+    def items(self) -> NoReturn:
+        raise AssertionError("queue operation iterated over every waiter")
+
+
+def test_queue_operations_do_not_iterate_over_waiters() -> None:
+    queue = RequestFairQueue()
+    queue._queued = _NoIterationDict()
+    waiters = [_waiter("group", index) for index in range(3)]
+
+    for waiter in waiters:
+        assert queue.enqueue(waiter)
+    assert queue.view().queued_total == 3
+    assert _select_and_commit(queue) is waiters[0]
+    assert queue.remove(waiters[1].waiter_id) is waiters[1]
+    assert queue.queued_total == 1

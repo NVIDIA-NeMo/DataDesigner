@@ -636,3 +636,53 @@ async def test_async_cancellation_after_waiter_assignment_releases_lease() -> No
     assert snapshot.active_lease_count == 0
     assert snapshot.in_flight_count == 0
     assert snapshot.waiters == 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_admission_order_across_weighted_groups_with_cancel_and_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(
+        "data_designer.engine.models.request_admission.controller.time",
+        SimpleNamespace(monotonic=lambda: now),
+    )
+    controller = _controller(cap=1)
+    monkeypatch.setattr(controller, "_wait_seconds_locked", lambda _item, _now, _deadline: 10.0)
+    hold = controller.try_acquire(_item())
+    assert isinstance(hold, RequestAdmissionLease)
+    groups = {"c": (RequestDomain.CHAT, 2.0), "e": (RequestDomain.EMBEDDING, 1.0), "i": (RequestDomain.IMAGE, 1.0)}
+    timeouts = {"e0": 30.0, "c2": 5.0, "i2": 5.0, "e3": 30.0}
+    admitted: list[str] = []
+    leases: asyncio.Queue[RequestAdmissionLease] = asyncio.Queue()
+
+    async def acquire(name: str) -> None:
+        domain, weight = groups[name[0]]
+        resource = RequestResourceKey("nvidia", "nemotron", domain)
+        item = RequestAdmissionItem(
+            resource=resource,
+            group=RequestGroupSpec(resource, weight=weight),
+            queue_wait_timeout_seconds=timeouts.get(name),
+        )
+        lease = await controller.acquire_async(item)
+        admitted.append(name)
+        leases.put_nowait(lease)
+
+    names = [f"{group}{index}" for index in range(4) for group in groups] + ["c4"]
+    tasks = {name: asyncio.create_task(acquire(name)) for name in names}
+    await asyncio.sleep(0)
+    tasks["e1"].cancel()
+    await asyncio.sleep(0)
+
+    lease = hold
+    for step in range(len(names) - len(["e1", "c2", "i2"])):
+        if step == 2:
+            now = 110.0
+        controller.release(lease, RequestReleaseOutcome(kind="success"))
+        lease = await asyncio.wait_for(leases.get(), timeout=0.5)
+    controller.release(lease, RequestReleaseOutcome(kind="success"))
+    results = dict(zip(tasks, await asyncio.gather(*tasks.values(), return_exceptions=True), strict=True))
+
+    assert [name for name, result in results.items() if isinstance(result, RequestAdmissionError)] == ["c2", "i2"]
+    assert isinstance(results["e1"], asyncio.CancelledError)
+    assert admitted == ["c0", "e0", "i0", "c1", "e2", "i1", "c3", "c4", "e3", "i3"]

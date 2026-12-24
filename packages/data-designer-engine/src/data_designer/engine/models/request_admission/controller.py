@@ -501,7 +501,7 @@ class AdaptiveRequestAdmissionController(RequestPressureSnapshotProvider):
         if self._queue.enqueue(waiter):
             self._get_or_create_state(waiter.item.resource).waiters += 1
             self._sequence += 1
-            if self._queue.view().queued_total == 1:
+            if self._queue.queued_total == 1:
                 events.append(self._request_event_locked("request_queue_formed", item=waiter.item))
             events.append(self._request_event_locked("request_wait_started", item=waiter.item))
 

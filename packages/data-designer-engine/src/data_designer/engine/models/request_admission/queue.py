@@ -50,6 +50,9 @@ class RequestFairQueue:
         self._queues: dict[RequestResourceKey, deque[RequestWaiter]] = {}
         self._queued: dict[str, RequestWaiter] = {}
         self._waiter_groups: dict[str, RequestResourceKey] = {}
+        self._queued_by_group: Counter[RequestResourceKey] = Counter()
+        self._demand_by_resource: Counter[RequestResourceKey] = Counter()
+        self._provider_model_waiters: Counter[ProviderModelKey] = Counter()
         self._group_finish: dict[RequestResourceKey, float] = {}
         self._active_heap_entries: dict[RequestResourceKey, tuple[float, int]] = {}
         self._sequence = 0
@@ -59,6 +62,10 @@ class RequestFairQueue:
     @property
     def has_waiters(self) -> bool:
         return bool(self._queued)
+
+    @property
+    def queued_total(self) -> int:
+        return len(self._queued)
 
     def contains(self, waiter_id: str) -> bool:
         return waiter_id in self._queued
@@ -74,6 +81,7 @@ class RequestFairQueue:
         queue.append(waiter)
         self._queued[waiter.waiter_id] = waiter
         self._waiter_groups[waiter.waiter_id] = key
+        self._count(waiter, 1)
         self._activate_group(key)
         self._sequence_version += 1
         return True
@@ -82,6 +90,7 @@ class RequestFairQueue:
         waiter = self._queued.pop(waiter_id, None)
         if waiter is None:
             return None
+        self._count(waiter, -1)
         key = self._waiter_groups.pop(waiter_id, None)
         if key is not None:
             self._purge_queue_head(key)
@@ -132,7 +141,7 @@ class RequestFairQueue:
             return None
 
         waiter = queue.popleft()
-        self._queued.pop(waiter.waiter_id, None)
+        self._count(self._queued.pop(waiter.waiter_id), -1)
         self._waiter_groups.pop(waiter.waiter_id, None)
         self._active_heap_entries.pop(key, None)
         weight = max(selection.item.group.weight, 1.0)
@@ -146,20 +155,23 @@ class RequestFairQueue:
         return waiter
 
     def view(self) -> RequestQueueView:
-        queued_by_group: Counter[RequestResourceKey] = Counter()
-        demand_by_resource: Counter[RequestResourceKey] = Counter()
-        aggregate_waiters: Counter[ProviderModelKey] = Counter()
-        for waiter in self._queued.values():
-            resource = waiter.item.resource
-            queued_by_group[waiter.item.group.key] += 1
-            demand_by_resource[resource] += 1
-            aggregate_waiters[resource.provider_model_key] += 1
         return RequestQueueView(
-            queued_total=len(self._queued),
-            queued_by_group=dict(queued_by_group),
-            queued_demand_by_resource=dict(demand_by_resource),
-            aggregate_provider_model_waiters=dict(aggregate_waiters),
+            queued_total=self.queued_total,
+            queued_by_group=dict(self._queued_by_group),
+            queued_demand_by_resource=dict(self._demand_by_resource),
+            aggregate_provider_model_waiters=dict(self._provider_model_waiters),
         )
+
+    def _count(self, waiter: RequestWaiter, delta: int) -> None:
+        resource = waiter.item.resource
+        for counts, key in (
+            (self._queued_by_group, waiter.item.group.key),
+            (self._demand_by_resource, resource),
+            (self._provider_model_waiters, resource.provider_model_key),
+        ):
+            counts[key] += delta
+            if not counts[key]:
+                del counts[key]
 
     def _activate_group(self, key: RequestResourceKey) -> None:
         self._purge_queue_head(key)
