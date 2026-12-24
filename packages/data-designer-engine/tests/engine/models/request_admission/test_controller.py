@@ -18,6 +18,7 @@ from data_designer.engine.models.request_admission.controller import (
     RequestAdmissionLease,
 )
 from data_designer.engine.models.request_admission.outcomes import RequestReleaseOutcome
+from data_designer.engine.models.request_admission.queue import RequestWaiter
 from data_designer.engine.models.request_admission.resources import (
     RequestAdmissionItem,
     RequestDomain,
@@ -635,4 +636,103 @@ async def test_async_cancellation_after_waiter_assignment_releases_lease() -> No
     assert snapshot is not None
     assert snapshot.active_lease_count == 0
     assert snapshot.in_flight_count == 0
+    assert snapshot.waiters == 0
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_admission_order_across_weighted_groups_with_cancel_and_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(
+        "data_designer.engine.models.request_admission.controller.time",
+        SimpleNamespace(monotonic=lambda: now),
+    )
+    controller = _controller(cap=1)
+    monkeypatch.setattr(controller, "_wait_seconds_locked", lambda _item, _now, _deadline: 10.0)
+    hold = controller.try_acquire(_item())
+    assert isinstance(hold, RequestAdmissionLease)
+    groups = {"c": (RequestDomain.CHAT, 2.0), "e": (RequestDomain.EMBEDDING, 1.0), "i": (RequestDomain.IMAGE, 1.0)}
+    timeouts = {"e0": 30.0, "c2": 5.0, "i2": 5.0, "e3": 30.0}
+    admitted: list[str] = []
+    leases: asyncio.Queue[RequestAdmissionLease] = asyncio.Queue()
+
+    async def acquire(name: str) -> None:
+        domain, weight = groups[name[0]]
+        resource = RequestResourceKey("nvidia", "nemotron", domain)
+        item = RequestAdmissionItem(
+            resource=resource,
+            group=RequestGroupSpec(resource, weight=weight),
+            queue_wait_timeout_seconds=timeouts.get(name),
+        )
+        lease = await controller.acquire_async(item)
+        admitted.append(name)
+        leases.put_nowait(lease)
+
+    names = [f"{group}{index}" for index in range(4) for group in groups] + ["c4"]
+    tasks = {name: asyncio.create_task(acquire(name)) for name in names}
+    await asyncio.sleep(0)
+    tasks["e1"].cancel()
+    await asyncio.sleep(0)
+
+    lease = hold
+    for step in range(len(names) - len(["e1", "c2", "i2"])):
+        if step == 2:
+            now = 110.0
+        controller.release(lease, RequestReleaseOutcome(kind="success"))
+        lease = await asyncio.wait_for(leases.get(), timeout=0.5)
+    controller.release(lease, RequestReleaseOutcome(kind="success"))
+    outcomes = await asyncio.wait_for(asyncio.gather(*tasks.values(), return_exceptions=True), timeout=0.5)
+    results = dict(zip(tasks, outcomes, strict=True))
+
+    assert [name for name, result in results.items() if isinstance(result, RequestAdmissionError)] == ["c2", "i2"]
+    assert isinstance(results["e1"], asyncio.CancelledError)
+    assert admitted == ["c0", "e0", "i0", "c1", "e2", "i1", "c3", "c4", "e3", "i3"]
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_cancelling_queued_waiter_with_deadline_admits_the_next_waiter() -> None:
+    controller = _controller(cap=1)
+    lease = controller.try_acquire(_item(RequestDomain.CHAT))
+    assert isinstance(lease, RequestAdmissionLease)
+    queued = _item(RequestDomain.EMBEDDING, timeout=30.0)
+
+    cancelled_task = asyncio.create_task(controller.acquire_async(queued))
+    behind_task = asyncio.create_task(controller.acquire_async(queued))
+    await asyncio.sleep(0)
+    snapshot = controller.pressure.snapshot(queued.resource)
+    assert snapshot is not None
+    assert snapshot.waiters == 2
+    cancelled_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await cancelled_task
+
+    view = controller._queue.view()
+    assert view.queued_total == 1
+    assert view.queued_by_group == {queued.group.key: 1}
+    snapshot = controller.pressure.snapshot(queued.resource)
+    assert snapshot is not None
+    assert snapshot.waiters == 1
+    controller.release(lease, RequestReleaseOutcome(kind="success"))
+    behind_lease = await asyncio.wait_for(behind_task, timeout=0.5)
+    controller.release(behind_lease, RequestReleaseOutcome(kind="success"))
+
+
+def test_failed_wakeup_does_not_strand_other_expired_waiters() -> None:
+    controller = _controller(cap=1)
+    item = _item()
+
+    def fail() -> None:
+        raise RuntimeError("Event loop is closed")
+
+    for waiter_id, wakeup in [("closed-loop", fail), ("healthy", None)]:
+        waiter = RequestWaiter(waiter_id, item, enqueued_at=0.0, deadline_monotonic=10.0, wakeup=wakeup)
+        controller._enqueue_waiter_locked(waiter, [])
+
+    with pytest.raises(RuntimeError, match="Event loop is closed"):
+        controller._expire_waiters_locked(100.0)
+
+    assert controller._queue.queued_total == 0
+    snapshot = controller.pressure.snapshot(item.resource)
+    assert snapshot is not None
     assert snapshot.waiters == 0
