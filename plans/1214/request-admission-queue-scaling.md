@@ -1,6 +1,6 @@
 ---
 date: 2026-12-10
-status: draft
+status: implemented-pending-merge
 issue: 1214
 ---
 
@@ -12,7 +12,8 @@ Tracked in [#1214](https://github.com/NVIDIA-NeMo/DataDesigner/issues/1214).
 
 Request admission does work proportional to the number of queued waiters (N) on every enqueue,
 admission attempt, and poll. Paths below are under
-`packages/data-designer-engine/src/data_designer/engine/models/request_admission/`.
+`packages/data-designer-engine/src/data_designer/engine/models/request_admission/`. Line numbers in
+this document refer to the code before the change.
 
 - `queue.py:148-162`: `RequestFairQueue.view()` recounts every waiter. `select_next()` calls it
   unconditionally (`queue.py:96`).
@@ -60,6 +61,18 @@ The prototype drops expiry altogether, so its time is a lower bound.
 The case sets no queue timeout, so it measures the counters and the empty-heap path. Unit tests cover
 deadline expiry and cancellation.
 
+### Results
+
+Measured with the implementation at 1246855c9 and its base commit ea772cb50, on the same machine with
+the same scripts and package versions as above.
+
+| Rows | Max waiters | Base | Implementation | Median loop lag, base | Median loop lag, implementation |
+|---|---|---|---|---|---|
+| 256 | 252 | 6.2 s | 4.0 s | 0.003 s | 0.001 s |
+| 1,000 | 996 | 481.7 s | 13.5 s | 0.551 s | 0.001 s |
+
+Each figure is from one run. The 1,000-row case meets the 20 s target.
+
 ## Goals
 
 - `enqueue`, `remove`, `commit`, and `view` do not iterate over all waiters, apart from amortized O(1)
@@ -96,8 +109,10 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
    entries, only for waiters that have a deadline. `sequence` comes from its own counter, separate
    from `_sequence` and `_sequence_version`. The queue does not read the clock: the controller passes
    `now` in, so tests that patch `controller.time` keep working. The queue returns all due waiters that
-   are still queued without removing them, and the controller removes and wakes each one through
-   `_remove_waiter_locked()`, which keeps `AdaptiveRequestLimitState.waiters` correct.
+   are still queued without removing them, and the controller removes them through
+   `_remove_waiter_locked()`, which keeps `AdaptiveRequestLimitState.waiters` correct. It removes all of
+   them before waking any, because their heap entries are already popped and a wakeup that raises must
+   not leave the rest queued.
    `default_queue_wait_timeout_seconds` defaults to `None` (`config.py:21`), so the heap is empty
    unless a timeout is configured.
    - An entry is live only if its waiter is still queued and its `sequence` matches the one recorded
@@ -170,8 +185,8 @@ direction, or the task scheduler (`engine/dataset_builders/scheduling/`). The qu
   behind it is admitted next. The existing controller test covers only cancellation after assignment.
 - Timeouts: expiry with mixed deadline and no-deadline waiters, a waiter expired by another caller
   still raising `queue_timeout`, stale entries expiring nothing, a waiter re-enqueued under the same
-  id with a later deadline, a NaN deadline alongside a due finite one, and a bounded heap after many
-  admissions with long deadlines.
+  id with a later deadline, a NaN deadline alongside a due finite one, a wakeup that raises while other
+  waiters are due, and a bounded heap after many admissions with long deadlines.
 - Existing request admission tests, `make check-all-fix`, `make test`.
 
 ## Delivery
