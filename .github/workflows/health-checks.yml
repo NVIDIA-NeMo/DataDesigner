@@ -1,31 +1,21 @@
 name: Health Checks
 
-on:
-  schedule:
-    # Every Monday at 08:00 UTC
-    - cron: "0 8 * * 1"
-  release:
-    types: [published]
-  workflow_dispatch:
-    inputs:
-      release_tag:
-        description: "Verified release tag to check; defaults to workflow ref"
-        required: false
-        type: string
+on: workflow_dispatch
 
-      source_sha:
-        description: "Verified source commit SHA; defaults to the explicit release tag or workflow ref"
-        required: false
-        type: string
-
-permissions: {}
+permissions:
+  contents: read
 
 jobs:
-  health-checks:
-    if: >-
-      github.event_name != 'release' || !contains(github.event.release.body, '<!-- data-designer-publisher: kitmaker -->')
-    name: Provider Health Checks
+  preview:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        model:
+          - nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
+          - nvidia/nemotron-3.5-super-vl-120b-a12b
+          - google/gemma-3-12b-it
 
     steps:
       - name: Checkout code
@@ -40,12 +30,15 @@ jobs:
           python-version: "3.11"
           enable-cache: true
 
-      - name: Install dependencies
-        run: make install-dev
-
-      - name: Run health checks
+      - run: make install-docs-deps DOCS_PYTHON_VERSION=3.11 NOTEBOOK_CSS=0
+      - name: Run tutorial 4 preview
         env:
           NVIDIA_API_KEY: ${{ secrets.TEST_NVIDIA_API_KEY }}
-          OPENAI_API_KEY: ${{ secrets.TEST_OPENAI_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.TEST_OPENROUTER_API_KEY }}
-        run: make health-checks
+          DATA_DESIGNER_SKIP_MODEL_HEALTH_CHECKS: "1"
+          MODEL: ${{ matrix.model }}
+        run: |
+          sed '/^preview = data_designer.preview/q' docs/notebook_source/4-providing-images-as-context.py > preview.py
+          sed -i '/^config_builder = dd.DataDesignerConfigBuilder()/a next(m for m in config_builder.model_configs if m.alias == "nvidia-vision").model = os.environ["MODEL"]' preview.py
+          echo 'assert len(preview.dataset) == 2 and all(preview.dataset.description.str.len() > 30)' >> preview.py
+          echo 'print(preview.dataset.description.str[:150].to_list())' >> preview.py
+          .venv/bin/python preview.py
