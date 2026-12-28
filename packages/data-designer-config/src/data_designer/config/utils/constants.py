@@ -366,7 +366,7 @@ PREDEFINED_PROVIDERS_MODEL_MAP = {
             "inference_parameters": NEMOTRON_3_NANO_OMNI_30B_A3B_REASONING_INFERENCE_PARAMS,
         },
         "embedding": {
-            "model": "nvidia/llama-3.2-nv-embedqa-1b-v1",
+            "model": "nvidia/nv-embedqa-mistral-7b-v2",
             "inference_parameters": DEFAULT_EMBEDDING_INFERENCE_PARAMS | {"extra_body": {"input_type": "query"}},
         },
     },
