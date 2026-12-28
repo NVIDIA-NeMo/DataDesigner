@@ -12,10 +12,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        model:
-          - nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
-          - nvidia/nemotron-3.5-super-vl:free
-          - google/gemma-4-26b-a4b-it:free
+        include:
+          - model: google/gemma-4-31b-it:free
+            alias: openrouter-vision
+          - model: qwen/qwen4-35b-a3b
+            alias: nvidia-vision
+          - model: moonshotai/kimi-k3.1-pro
+            alias: nvidia-vision
 
     steps:
       - name: Checkout code
@@ -33,12 +36,14 @@ jobs:
       - run: make install-docs-deps DOCS_PYTHON_VERSION=3.11 NOTEBOOK_CSS=0
       - name: Run tutorial 4 preview
         env:
+          NVIDIA_API_KEY: ${{ secrets.TEST_NVIDIA_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.TEST_OPENROUTER_API_KEY }}
           DATA_DESIGNER_SKIP_MODEL_HEALTH_CHECKS: "1"
+          ALIAS: ${{ matrix.alias }}
           MODEL: ${{ matrix.model }}
         run: |
-          sed 's/nvidia-vision/openrouter-vision/g; /^preview = data_designer.preview/q' docs/notebook_source/4-providing-images-as-context.py > preview.py
-          sed -i '/^config_builder = dd.DataDesignerConfigBuilder()/a next(m for m in config_builder.model_configs if m.alias == "openrouter-vision").model = os.environ["MODEL"]' preview.py
+          sed "s/nvidia-vision/$ALIAS/g; /^preview = data_designer.preview/q" docs/notebook_source/4-providing-images-as-context.py > preview.py
+          sed -i '/^config_builder = dd.DataDesignerConfigBuilder()/a next(m for m in config_builder.model_configs if m.alias == os.environ["ALIAS"]).model = os.environ["MODEL"]' preview.py
           echo 'assert len(preview.dataset) == 2 and all(preview.dataset.description.str.len() > 30)' >> preview.py
           echo 'print(preview.dataset.description.str[:150].to_list())' >> preview.py
-          .venv/bin/python preview.py
+          timeout 320 .venv/bin/python preview.py
