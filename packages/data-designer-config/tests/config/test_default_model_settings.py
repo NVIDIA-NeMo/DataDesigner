@@ -75,7 +75,7 @@ def test_get_builtin_model_configs():
     assert builtin_model_configs[2].model == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
     assert builtin_model_configs[2].provider == "nvidia"
     assert builtin_model_configs[3].alias == "nvidia-embedding"
-    assert builtin_model_configs[3].model == "nvidia/nemotron-3-embed-1b"
+    assert builtin_model_configs[3].model == "nvidia/nemotron-3.5-embed-1b"
     assert builtin_model_configs[3].provider == "nvidia"
     assert builtin_model_configs[4].alias == "openai-text"
     assert builtin_model_configs[4].model == "gpt-6-luna"
@@ -100,8 +100,13 @@ def test_get_builtin_model_configs():
     assert builtin_model_configs[7].model == "text-embedding-3-large"
     assert builtin_model_configs[7].provider == "openai"
     assert builtin_model_configs[8].alias == "openrouter-text"
-    assert builtin_model_configs[8].model == "nvidia/nemotron-3-nano-30b-a3b"
+    assert builtin_model_configs[8].model == "nvidia/nemotron-3.5-lightning"
     assert builtin_model_configs[8].provider == "openrouter"
+    assert builtin_model_configs[8].inference_parameters == ChatCompletionInferenceParams(
+        temperature=1.0,
+        top_p=0.95,
+        extra_body={"reasoning": {"enabled": False}},
+    )
     assert builtin_model_configs[9].alias == "openrouter-reasoning"
     assert builtin_model_configs[9].model == "openai/gpt-oss-20b"
     assert builtin_model_configs[9].provider == "openrouter"
