@@ -28,7 +28,7 @@ jobs:
     env:
       DATA_DESIGNER_FLUX_2_PRO_CREATE_NUM_RECORDS: ${{ github.event_name == 'schedule' && '2' || '5' }}
       DATA_DESIGNER_SKIP_MODEL_HEALTH_CHECKS: "1"
-      NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+      NVIDIA_API_KEY: ${{ secrets.TEST_NVIDIA_API_KEY }}
       NOTEBOOK_CACHE_ENABLED: ${{ inputs.use_cache && '1' || '0' }}
       NOTEBOOK_EXECUTION_PROFILE: ${{ github.event_name == 'schedule' && 'flux-2-pro-2-records' || 'flux-2-pro-5-records' }}
       NOTEBOOK_EXECUTION_ATTEMPTS: "3"

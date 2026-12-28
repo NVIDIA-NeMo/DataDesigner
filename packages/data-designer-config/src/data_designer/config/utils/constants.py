@@ -337,7 +337,6 @@ DEFAULT_TEXT_INFERENCE_PARAMS = {"temperature": 0.85, "top_p": 0.95}
 DEFAULT_REASONING_INFERENCE_PARAMS = {"temperature": 0.35, "top_p": 0.95}
 DEFAULT_VISION_INFERENCE_PARAMS = {"temperature": 0.85, "top_p": 0.95}
 DEFAULT_EMBEDDING_INFERENCE_PARAMS = {"encoding_format": "float"}
-NEMOTRON_3_NANO_30B_A3B_INFERENCE_PARAMS = {"temperature": 1.0, "top_p": 1.0}
 NEMOTRON_3_5_LIGHTNING_30B_A3B_INFERENCE_PARAMS = {
     "temperature": 1.0,
     "top_p": 0.95,
@@ -367,7 +366,7 @@ PREDEFINED_PROVIDERS_MODEL_MAP = {
             "inference_parameters": NEMOTRON_3_NANO_OMNI_30B_A3B_REASONING_INFERENCE_PARAMS,
         },
         "embedding": {
-            "model": "nvidia/nemotron-3-embed-1b",
+            "model": "nvidia/nemotron-3.5-embed-1b",
             "inference_parameters": DEFAULT_EMBEDDING_INFERENCE_PARAMS | {"extra_body": {"input_type": "query"}},
         },
     },
@@ -379,8 +378,9 @@ PREDEFINED_PROVIDERS_MODEL_MAP = {
     },
     OPENROUTER_PROVIDER_NAME: {
         "text": {
-            "model": "nvidia/nemotron-3-nano-30b-a3b",
-            "inference_parameters": NEMOTRON_3_NANO_30B_A3B_INFERENCE_PARAMS,
+            "model": "nvidia/nemotron-3.5-lightning",
+            "inference_parameters": NEMOTRON_3_5_LIGHTNING_30B_A3B_INFERENCE_PARAMS
+            | {"extra_body": {"reasoning": {"enabled": False}}},
         },
         "reasoning": {"model": "openai/gpt-oss-20b", "inference_parameters": DEFAULT_REASONING_INFERENCE_PARAMS},
         "vision": {
