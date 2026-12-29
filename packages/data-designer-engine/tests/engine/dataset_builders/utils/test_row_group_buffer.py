@@ -75,6 +75,28 @@ def test_typed_seed_column_follows_row_selection_and_processor_replacement(tmp_p
     assert manager.get_dataframe(0)["id"].tolist() == ["updated", "by", "processor"]
 
 
+def test_checkpoint_saves_exact_integers_beside_omitted_and_null_values(tmp_path: Path) -> None:
+    storage = ArtifactStorage(artifact_path=tmp_path)
+    manager = RowGroupBufferManager(storage)
+    manager.init_row_group(0, 3)
+    manager.update_batch(0, "full", [2**53 + 1, 2**53 + 3, 2**53 + 5])
+    # Row 1 omits both keys and row 2 holds an explicit None.
+    for column, value in {"id": 2**53 + 1, "score": 1.25}.items():
+        manager.update_cell(0, 0, column, value)
+        manager.update_cell(0, 2, column, None)
+
+    manager.checkpoint_row_group(0)
+
+    table = lazy.pq.read_table(storage.final_dataset_path)
+    assert table.select(["id", "score", "full"]).to_pydict() == {
+        "id": [2**53 + 1, None, None],
+        "score": [1.25, None, None],
+        "full": [2**53 + 1, 2**53 + 3, 2**53 + 5],
+    }
+    assert table.schema.field("id").type == lazy.pa.int64()
+    assert table.schema.field("score").type == lazy.pa.float64()
+
+
 def test_get_dataframe_excludes_dropped() -> None:
     mgr = RowGroupBufferManager(_mock_artifact_storage())
     mgr.init_row_group(0, 3)
