@@ -194,7 +194,7 @@ def test_seed_dataset_column_generator_generate_from_scratch_valid_records(stub_
 
     result = gen.generate_from_scratch(3)
 
-    gen._reset_batch_reader.assert_called_once_with(3)
+    gen._reset_batch_reader.assert_called_once_with(3, record_offset=0)
     gen._sample_records.assert_called_once_with(3)
     assert len(result) == 3
 
@@ -306,6 +306,31 @@ def test_seed_dataset_column_generator_ordered_generation_uses_row_group_offset(
     gen.resource_provider.seed_reader.create_batch_reader.assert_called_once_with(
         batch_size=1,
         index_range=IndexRange(start=3, end=999),
+        shuffle=False,
+    )
+
+
+@pytest.mark.parametrize(("row_group_offset", "expected_start"), [(None, 2), (4, 6)])
+def test_seed_dataset_column_generator_applies_configured_start_offset(
+    stub_seed_dataset_generator,
+    row_group_offset: int | None,
+    expected_start: int,
+) -> None:
+    gen = stub_seed_dataset_generator
+    gen.config.start_offset = 2
+    mock_batch_reader = Mock()
+    mock_batch_reader.read_next_batch.return_value.to_pandas.return_value = lazy.pd.DataFrame({"col1": [0]})
+    gen.resource_provider.seed_reader.create_batch_reader.return_value = mock_batch_reader
+
+    token = current_row_group_start_offset.set(row_group_offset)
+    try:
+        gen.generate_from_scratch(1)
+    finally:
+        current_row_group_start_offset.reset(token)
+
+    gen.resource_provider.seed_reader.create_batch_reader.assert_called_once_with(
+        batch_size=1,
+        index_range=IndexRange(start=expected_start, end=999),
         shuffle=False,
     )
 

@@ -347,6 +347,8 @@ def _validate_sharding_constraints(
             raise SlurmConfigResolutionError("multi-shard runs do not support shuffled seed input")
         if seed_config.get("selection_strategy") is not None:
             raise SlurmConfigResolutionError("multi-shard runs do not support authored seed selection strategies")
+        if seed_config.get("start_offset"):
+            raise SlurmConfigResolutionError("multi-shard runs do not support authored seed start offsets")
         if authored.invocation.input_bindings.seed_path is None:
             raise SlurmConfigResolutionError("multi-shard seed input requires a typed seed_path binding")
 

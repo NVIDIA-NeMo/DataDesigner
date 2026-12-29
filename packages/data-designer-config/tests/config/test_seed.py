@@ -3,7 +3,8 @@
 
 import pytest
 
-from data_designer.config.seed import IndexRange, PartitionBlock
+from data_designer.config.seed import IndexRange, PartitionBlock, SamplingStrategy, SeedConfig
+from data_designer.config.seed_source import HuggingFaceSeedSource
 
 
 def test_index_range_validation():
@@ -54,3 +55,10 @@ def test_partition_block_to_index_range():
     assert index_range.start == 90
     assert index_range.end == 104
     assert index_range.size == 15
+
+
+def test_start_offset_requires_ordered_sampling() -> None:
+    source = HuggingFaceSeedSource(path="datasets/x/y/data.csv")
+    assert SeedConfig(source=source, start_offset=3).start_offset == 3
+    with pytest.raises(ValueError, match="requires ordered sampling"):
+        SeedConfig(source=source, start_offset=3, sampling_strategy=SamplingStrategy.SHUFFLE)

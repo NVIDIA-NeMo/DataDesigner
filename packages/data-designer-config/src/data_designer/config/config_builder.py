@@ -153,6 +153,7 @@ class DataDesignerConfigBuilder:
                 seed_config.source,
                 sampling_strategy=seed_config.sampling_strategy,
                 selection_strategy=seed_config.selection_strategy,
+                start_offset=seed_config.start_offset,
             )
 
         for processor in data_designer_config.processors or []:
@@ -635,6 +636,7 @@ class DataDesignerConfigBuilder:
         *,
         sampling_strategy: SamplingStrategy = SamplingStrategy.ORDERED,
         selection_strategy: IndexRange | PartitionBlock | None = None,
+        start_offset: int = 0,
     ) -> Self:
         """Add a seed dataset to the current Data Designer configuration.
 
@@ -647,6 +649,8 @@ class DataDesignerConfigBuilder:
                 Defaults to ORDERED sampling.
             selection_strategy: An optional selection strategy to use when generating data from the seed dataset.
                 Defaults to None.
+            start_offset: Number of selected rows to skip before the first record. Only valid with ORDERED
+                sampling. Defaults to 0.
 
         Returns:
             The current Data Designer config builder instance.
@@ -655,6 +659,7 @@ class DataDesignerConfigBuilder:
             source=seed_source,
             sampling_strategy=sampling_strategy,
             selection_strategy=selection_strategy,
+            start_offset=start_offset,
         )
         return self
 
