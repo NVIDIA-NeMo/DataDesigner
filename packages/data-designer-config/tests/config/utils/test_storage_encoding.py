@@ -12,6 +12,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -20,6 +21,7 @@ import pytest
 from data_designer.config.errors import InvalidFileFormatError
 from data_designer.config.utils.io_helpers import read_parquet_dataset
 from data_designer.config.utils.storage_encoding import (
+    create_logical_dataframe,
     decode_storage_dataframe,
     decode_storage_table,
     encode_storage_table,
@@ -593,6 +595,38 @@ def test_editing_a_native_sibling_keeps_new_fields_and_fractional_values() -> No
     encoded = encode_storage_table(logical, plan)
     assert encoded.schema.field("record").type.field("id").type == pa.float64()
     assert decode_storage_table(encoded).to_dict("records") == logical.to_dict("records")
+
+
+@pytest.mark.parametrize("missing", [{}, {"id": None}, {"id": float("nan")}], ids=["omitted", "none", "nan"])
+@pytest.mark.parametrize(
+    "value, dtype",
+    [(2**53 + 1, pa.int64()), (-(2**53) - 1, pa.int64()), (2**64 - 1, pa.uint64()), (np.int64(2**53 + 1), pa.int64())],
+)
+@pytest.mark.parametrize("json_columns", [[], ["payload"]], ids=["native", "beside-json"])
+def test_integers_beside_missing_values_stay_exact(
+    missing: dict[str, Any], value: int, dtype: pa.DataType, json_columns: list[str]
+) -> None:
+    records = [{"id": value, "payload": {"a": 1}}, {**missing, "payload": None}]
+
+    frame = create_logical_dataframe(records, json_columns, index=[4, 2])
+
+    assert frame["id"].dtype == pd.ArrowDtype(dtype)
+    assert frame[["id"]].to_dict("records") == [{"id": value}, {"id": None}]
+    assert frame.index.tolist() == [4, 2]
+    assert frame.columns.tolist() == ["id", "payload"]
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[1.25, None], [2, 1.5, None], [2.0, None], [float("nan"), None], [-1, 2**63]],
+    ids=["fractions", "mixed", "whole-floats", "all-missing", "no-common-integer-type"],
+)
+def test_other_numeric_columns_keep_pandas_inference(values: list[Any]) -> None:
+    records = [*({"score": value} for value in values), {}]
+
+    frame = create_logical_dataframe(records, [])
+
+    pd.testing.assert_frame_equal(frame, pd.DataFrame(records))
 
 
 def test_native_null_normalization_does_not_relax_annotated_json_values() -> None:

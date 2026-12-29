@@ -31,6 +31,17 @@ def flag_missing_value(row: dict[str, Any]) -> dict[str, Any]:
     return {**row, "flag": "MISSING" if row["value"] is None else "PRESENT"}
 
 
+@custom_column_generator(required_columns=["row"], side_effect_columns=["external_id", "score"])
+def add_partial_numbers(row: dict[str, Any]) -> dict[str, Any]:
+    present = row["row"] == 0
+    return {
+        **row,
+        "result": "ok",
+        "external_id": 2**53 + 1 if present else None,
+        "score": 1.25 if present else None,
+    }
+
+
 @pytest.fixture
 def designer(tmp_path: Path, stub_model_providers: list[ModelProvider]) -> DataDesigner:
     managed = tmp_path / "managed"
@@ -113,6 +124,25 @@ def test_recipe_preserves_nullable_and_nested_seed_integers(
         assert rows == stored.to_pylist()
         observed = stored["observed"].to_pylist()
     assert observed == [f"{value + 1}|{value + 1}:True", "missing|empty", "missing|no-record", "missing|no-list"]
+
+
+def test_create_saves_exact_generated_integers_beside_none(designer: DataDesigner) -> None:
+    config = DataDesignerConfigBuilder().with_seed_dataset(
+        DataFrameSeedSource(df=pd.DataFrame({"row": [0, 1]})), sampling_strategy=SamplingStrategy.ORDERED
+    )
+    config.add_column(CustomColumnConfig(name="result", generator_function=add_partial_numbers))
+    config.add_column(
+        ExpressionColumnConfig(
+            name="observed", expr="{{ 'missing' if external_id is none else external_id }}", dtype="str"
+        )
+    )
+
+    result = designer.create(config, num_records=2, dataset_name="generated_integers")
+
+    stored = pq.read_table(result.artifact_storage.final_dataset_path)
+    assert stored["external_id"].to_pylist() == [2**53 + 1, None]
+    assert stored["score"].to_pylist() == [1.25, None]
+    assert stored["observed"].to_pylist() == [str(2**53 + 1), "missing"]
 
 
 def test_create_round_trips_null_fixed_size_seed_lists(designer: DataDesigner) -> None:

@@ -79,18 +79,49 @@ def create_logical_dataframe(
     *,
     index: list[int] | None = None,
     column_dtypes: Mapping[str, pd.ArrowDtype | str] | None = None,
+    exact_integers: bool = True,
 ) -> pd.DataFrame:
-    """Build rows with their declared dtypes and object dtype for logical JSON values."""
+    """Build rows with their declared dtypes and object dtype for logical JSON values.
+
+    pandas infers float64 for integers beside a missing value, which rounds those
+    beyond 2**53. Unless ``exact_integers`` is False, such columns use an Arrow integer dtype.
+    """
     dtypes = {**(column_dtypes or {}), **dict.fromkeys(json_columns, object)}
     protected = [name for name in dtypes if any(name in row for row in records)]
     if not protected:
-        return lazy.pd.DataFrame(records, index=index)
+        frame = lazy.pd.DataFrame(records, index=index)
+        return _restore_exact_integers(frame, records) if exact_integers else frame
     column_names = list(dict.fromkeys(name for row in records for name in row))
     native_records = [{name: value for name, value in row.items() if name not in protected} for row in records]
     frame = lazy.pd.DataFrame(native_records, index=index)
+    if exact_integers:
+        frame = _restore_exact_integers(frame, native_records)
     for name in protected:
         frame[name] = lazy.pd.Series([row.get(name) for row in records], index=frame.index, dtype=dtypes[name])
     return frame.loc[:, column_names]
+
+
+def _restore_exact_integers(frame: pd.DataFrame, records: list[dict[str, Any]]) -> pd.DataFrame:
+    for name in frame.columns[frame.dtypes == "float64"]:
+        values = [row.get(name) for row in records]
+        if (dtype := _nullable_integer_dtype(values)) is not None:
+            values = [None if lazy.pd.isna(value) else value for value in values]
+            frame[name] = lazy.pd.Series(values, index=frame.index, dtype=dtype)
+    return frame
+
+
+def _nullable_integer_dtype(values: list[Any]) -> pd.ArrowDtype | None:
+    """Return the Arrow dtype that holds every value, or None unless all present values are integers."""
+    if not all(isinstance(value, Integral) or lazy.pd.isna(value) for value in values):
+        return None
+    integers = [int(value) for value in values if isinstance(value, Integral)]
+    if not integers:
+        return None
+    for dtype in (lazy.np.int64, lazy.np.uint64):
+        limits = lazy.np.iinfo(dtype)
+        if limits.min <= min(integers) and max(integers) <= limits.max:
+            return lazy.pd.ArrowDtype(lazy.pa.from_numpy_dtype(dtype))
+    return None
 
 
 def encode_storage_table(dataframe: pd.DataFrame, plan: JsonStoragePlan) -> pa.Table:

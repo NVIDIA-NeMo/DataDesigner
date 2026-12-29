@@ -97,6 +97,8 @@ Processed previews carry the active contract too; preview projections filter it 
 and processors that drop an encoded column remove its carried policy.
 Row-buffer and batch-generator DataFrames preserve protected columns as Python objects, preventing
 pandas inference from replacing JSON nulls or rounding integers before encoding.
+Unprotected integer columns with omitted or null values use Arrow integer dtypes, so large values stay
+exact in Parquet. Columns that contain any float keep pandas inference.
 Schema-transform outputs use the same logical materialization helper, and CSV normalization preserves
 object cells to retain protected scalar numbers and nulls through export.
 Schema transforms skip batches with no rows before checking output storage names, allowing later
