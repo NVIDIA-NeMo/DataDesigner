@@ -501,7 +501,7 @@ class AdaptiveRequestAdmissionController(RequestPressureSnapshotProvider):
         if self._queue.enqueue(waiter):
             self._get_or_create_state(waiter.item.resource).waiters += 1
             self._sequence += 1
-            if self._queue.view().queued_total == 1:
+            if self._queue.queued_total == 1:
                 events.append(self._request_event_locked("request_queue_formed", item=waiter.item))
             events.append(self._request_event_locked("request_wait_started", item=waiter.item))
 
@@ -514,10 +514,12 @@ class AdaptiveRequestAdmissionController(RequestPressureSnapshotProvider):
         self._sequence += 1
 
     def _expire_waiters_locked(self, now: float) -> None:
-        for waiter in self._queue.waiters():
-            if waiter.deadline_monotonic is not None and now >= waiter.deadline_monotonic:
-                self._remove_waiter_locked(waiter)
-                self._wake_waiter_locked(waiter)
+        due = self._queue.pop_due(now)
+        # Remove all before waking: their deadlines are consumed, so a failed wakeup must not strand any.
+        for waiter in due:
+            self._remove_waiter_locked(waiter)
+        for waiter in due:
+            self._wake_waiter_locked(waiter)
 
     def _admit_waiters_locked(self, events: list[RequestAdmissionEvent]) -> None:
         while self._queue.has_waiters:
