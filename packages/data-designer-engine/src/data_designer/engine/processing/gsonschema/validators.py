@@ -7,22 +7,21 @@ import functools
 import logging
 import re
 from collections.abc import Iterator
+from contextvars import ContextVar
 from copy import deepcopy
-from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal, overload
 
 import data_designer.lazy_heavy_imports as lazy
+from data_designer.engine.processing.gsonschema import decimals
 from data_designer.engine.processing.gsonschema.exceptions import JSONSchemaValidationError
 from data_designer.engine.processing.gsonschema.schema_transformers import forbid_additional_properties
 from data_designer.engine.processing.gsonschema.types import DataObjectT, JSONSchemaT, T_primitive
 
-
-@functools.lru_cache(maxsize=1)
-def _get_default_validator() -> type:
-    return lazy.jsonschema.Draft202012Validator
-
-
 logger = logging.getLogger(__name__)
+
+# Preserve the standalone helper's original import path.
+normalize_decimal_fields = decimals.normalize_decimal_fields
+_strict_check = ContextVar("strict_check", default=False)
 
 
 def prune_additional_properties(
@@ -98,11 +97,13 @@ def _validate_alternatives_with_pruning(
         return
 
     if keyword == "oneOf":
-        # An explicit dialect selects the stock validator while evolve retains reference scope.
-        strict_validator = validator.evolve(
-            schema={"$schema": _get_default_validator().META_SCHEMA["$id"], "oneOf": alternatives}
-        )
-        final_errors = list(strict_validator.iter_errors(matches[0]))
+        # Keep the current reference scope and keyword extensions during the strict recheck.
+        token = _strict_check.set(True)
+        try:
+            strict_validator = validator.evolve(schema={"oneOf": alternatives})
+            final_errors = list(strict_validator.iter_errors(matches[0]))
+        finally:
+            _strict_check.reset(token)
         if final_errors:
             yield from final_errors
             return
@@ -176,65 +177,32 @@ def extend_jsonschema_validator_with_pruning(validator):
         Type[jsonschema.Validator]: A validator class that will
             prune extra fields.
     """
+
+    def unless_strict(keyword: str, prune: Any) -> Any:
+        # Older drafts may lack a pruning keyword. The original recheck used Draft 2020-12.
+        strict = validator.VALIDATORS.get(keyword, lazy.jsonschema.Draft202012Validator.VALIDATORS[keyword])
+
+        def check(*args: Any) -> Iterator[Any]:
+            return strict(*args) if _strict_check.get() else prune(*args)
+
+        return check
+
     return lazy.jsonschema.validators.extend(
         validator,
         {
-            "additionalProperties": prune_additional_properties,
-            "anyOf": _validate_any_of_with_pruning,
-            "oneOf": _validate_one_of_with_discriminator,
+            "additionalProperties": unless_strict("additionalProperties", prune_additional_properties),
+            "anyOf": unless_strict("anyOf", _validate_any_of_with_pruning),
+            "oneOf": unless_strict("oneOf", _validate_one_of_with_discriminator),
         },
     )
 
 
-def _get_decimal_info_from_anyof(schema: dict) -> tuple[bool, int | None]:
-    """Check if schema is a Decimal anyOf and extract decimal places.
-
-    Returns (is_decimal, decimal_places) where decimal_places is None if no constraint.
-    """
-    any_of = schema.get("anyOf")
-    if not isinstance(any_of, list):
-        return False, None
-
-    has_number = any(item.get("type") == "number" for item in any_of)
-    if not has_number:
-        return False, None
-
-    for item in any_of:
-        if item.get("type") == "string" and "pattern" in item:
-            match = re.search(r"\\d\{0,(\d+)\}", item["pattern"])
-            if match:
-                return True, int(match.group(1))
-            return True, None  # Decimal without precision constraint
-    return False, None
-
-
-def normalize_decimal_fields(obj: DataObjectT, schema: JSONSchemaT) -> DataObjectT:
-    """Normalize Decimal-like anyOf fields to floats with proper precision."""
-    if not isinstance(obj, dict):
-        return obj
-
-    defs = schema.get("$defs", {})
-    obj_schema = defs.get(schema.get("$ref", "")[len("#/$defs/") :], schema)
-    props = obj_schema.get("properties", {})
-
-    for key, value in obj.items():
-        field_schema = props.get(key, {})
-        if "$ref" in field_schema:
-            field_schema = defs.get(field_schema["$ref"][len("#/$defs/") :], {})
-
-        if isinstance(value, dict):
-            obj[key] = normalize_decimal_fields(value, schema)
-        elif isinstance(value, list):
-            obj[key] = [normalize_decimal_fields(v, schema) if isinstance(v, dict) else v for v in value]
-        elif isinstance(value, (int, float, str)) and not isinstance(value, bool):
-            is_decimal, decimal_places = _get_decimal_info_from_anyof(field_schema)
-            if is_decimal:
-                d = Decimal(str(value))
-                if decimal_places is not None:
-                    d = d.quantize(Decimal(f"0.{'0' * decimal_places}"), rounding=ROUND_HALF_UP)
-                obj[key] = float(d)
-
-    return obj
+@functools.lru_cache(maxsize=2)
+def _validation_class(pruning: bool) -> type:
+    base = lazy.jsonschema.Draft202012Validator
+    if pruning:
+        base = extend_jsonschema_validator_with_pruning(base)
+    return decimals.extend_with_decimal_validation(base)
 
 
 ## We don't expect the outer data type (e.g. dict, list, or const) to be
@@ -295,18 +263,12 @@ def validate(
             schema.
     """
     final_object = deepcopy(obj)
-    validator = _get_default_validator()
-    if pruning:
-        validator = extend_jsonschema_validator_with_pruning(validator)
-
     if no_extra_properties:
         schema = forbid_additional_properties(schema)
 
     try:
-        validator(schema).validate(final_object)
+        _validation_class(pruning)(schema).validate(final_object)
     except lazy.jsonschema.ValidationError as exc:
-        raise JSONSchemaValidationError(str(exc)) from exc
+        raise JSONSchemaValidationError(str(exc), path=exc.absolute_path) from exc
 
-    final_object = normalize_decimal_fields(final_object, schema)
-
-    return final_object
+    return decimals.normalize_validated_decimals(final_object, schema)

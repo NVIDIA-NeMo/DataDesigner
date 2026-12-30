@@ -250,6 +250,8 @@ def profile_init_command(
     cluster: str = typer.Option("default", "--cluster"),
     account: str | None = typer.Option(None, "--account"),
     partition: str | None = typer.Option(None, "--partition", help="GPU partition or comma-separated partitions"),
+    qos: str | None = typer.Option(None, "--qos", help="Default Slurm QOS for generation and retries"),
+    image_build_qos: str | None = typer.Option(None, "--image-build-qos", help="Slurm QOS for image and merge jobs"),
     host_pattern: list[str] | None = typer.Option(None, "--host-pattern"),
 ) -> None:
     """Create a safe portable starter profile without overwriting."""
@@ -262,6 +264,8 @@ def profile_init_command(
             cluster=cluster,
             account=account,
             partition=partition,
+            qos=qos,
+            image_build_qos=image_build_qos,
             host_patterns=tuple(host_pattern or ()),
         ),
     )

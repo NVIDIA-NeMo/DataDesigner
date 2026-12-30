@@ -62,3 +62,58 @@ def test_remote_endpoint_client(httpx_mock: HTTPXMock):
     )
     response = client.post_to_remote_endpoint({"sample_content": {"text": ["Sample text"]}})
     assert response["sample_text"] == ["Sample text"]
+
+
+@pytest.fixture()
+def no_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("httpx_retries.Retry.sleep", lambda self, response: None)
+
+
+@pytest.mark.usefixtures("no_retry_sleep")
+@pytest.mark.parametrize("status_code", [429, 500, 502, 503, 504])
+def test_remote_validator_retries_post_on_retryable_status(
+    httpx_mock: HTTPXMock, stub_data: list[dict], status_code: int
+) -> None:
+    httpx_mock.add_response(method="POST", url="http://localhost:8080", status_code=status_code)
+    httpx_mock.add_response(method="POST", url="http://localhost:8080", json={"data": [{"is_valid": True}]})
+
+    validator = RemoteValidator(RemoteValidatorParams(endpoint_url="http://localhost:8080", max_retries=3))
+
+    results = validator.run_validation(stub_data)
+
+    assert len(httpx_mock.get_requests()) == 2
+    assert results[0].is_valid is True
+
+
+@pytest.mark.usefixtures("no_retry_sleep")
+def test_remote_validator_stops_after_max_retries(httpx_mock: HTTPXMock, stub_data: list[dict]) -> None:
+    httpx_mock.add_response(method="POST", url="http://localhost:8080", status_code=503, is_reusable=True)
+
+    validator = RemoteValidator(RemoteValidatorParams(endpoint_url="http://localhost:8080", max_retries=2))
+
+    with pytest.raises(lazy.httpx.HTTPStatusError):
+        validator.run_validation(stub_data)
+
+    assert len(httpx_mock.get_requests()) == 3
+
+
+def test_remote_validator_no_retry_when_max_retries_is_zero(httpx_mock: HTTPXMock, stub_data: list[dict]) -> None:
+    httpx_mock.add_response(method="POST", url="http://localhost:8080", status_code=503)
+
+    validator = RemoteValidator(RemoteValidatorParams(endpoint_url="http://localhost:8080", max_retries=0))
+
+    with pytest.raises(lazy.httpx.HTTPStatusError):
+        validator.run_validation(stub_data)
+
+    assert len(httpx_mock.get_requests()) == 1
+
+
+def test_remote_validator_does_not_retry_client_errors(httpx_mock: HTTPXMock, stub_data: list[dict]) -> None:
+    httpx_mock.add_response(method="POST", url="http://localhost:8080", status_code=400)
+
+    validator = RemoteValidator(RemoteValidatorParams(endpoint_url="http://localhost:8080", max_retries=3))
+
+    with pytest.raises(lazy.httpx.HTTPStatusError):
+        validator.run_validation(stub_data)
+
+    assert len(httpx_mock.get_requests()) == 1

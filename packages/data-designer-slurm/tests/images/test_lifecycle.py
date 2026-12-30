@@ -112,12 +112,18 @@ def test_prepare_existing_sqsh_inspects_in_place_without_oci_identity(tmp_path: 
     assert f'DD_INSPECTION_SQSH="{prepared.plan.job_directory}/verified.sqsh"' in script
 
 
-def test_image_lifecycle_renderer_uses_explicit_cpu_profile_and_safe_mounts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("image_build_qos", (None, "cpu-normal"))
+def test_image_lifecycle_renderer_uses_explicit_cpu_profile_and_safe_mounts(
+    tmp_path: Path, image_build_qos: str | None
+) -> None:
     workspace = tmp_path / "workspace-safe"
     source = f"registry.example.test/team/image:release@sha256:{'b' * 64}"
+    profile = _get_selected_profile(workspace).profile
+    scheduler = profile.scheduler.model_copy(update={"qos": "gpu-normal"})
+    image_build = profile.image_build.model_copy(update={"qos": image_build_qos})
     prepared = prepare_image_lifecycle_job(
         ImageBuildRequest(name="serving", kind="serving", source=source),
-        _get_selected_profile(workspace),
+        injected_profile(profile.model_copy(update={"scheduler": scheduler, "image_build": image_build})),
         lifecycle_id="image-job-0003",
     )
 
@@ -125,6 +131,8 @@ def test_image_lifecycle_renderer_uses_explicit_cpu_profile_and_safe_mounts(tmp_
 
     assert "#SBATCH --account=research" in script
     assert "#SBATCH --partition=image-build" in script
+    qos_directives = [line for line in script.splitlines() if line.startswith("#SBATCH --qos")]
+    assert qos_directives == ([] if image_build_qos is None else [f"#SBATCH --qos={image_build_qos}"])
     assert "#SBATCH --nodes=1" in script
     assert "#SBATCH --cpus-per-task=2" in script
     assert "#SBATCH --mem=8G" in script

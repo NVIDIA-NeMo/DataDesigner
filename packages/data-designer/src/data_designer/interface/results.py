@@ -314,7 +314,8 @@ def _export_jsonl(batch_files: list[Path], output: Path) -> None:
             try:
                 table = lazy.pq.ParquetFile(batch_file).read()
                 plan = read_storage_plan(table.schema)
-                chunk = table.to_pandas()
+                # Keep nullable integers exact, including those inside lists and structs.
+                chunk = table.to_pandas(integer_object_nulls=True)
             except (OSError, lazy.pa.ArrowException) as e:
                 raise ArtifactStorageError(f"Failed to read dataset artifact {batch_file}: {e}") from e
             content = chunk.to_json(orient="records", lines=True, force_ascii=False, date_format="iso")

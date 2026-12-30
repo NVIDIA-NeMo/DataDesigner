@@ -236,6 +236,7 @@ def _build_generation_directives(
         ("job-name", plan.submission.job_name if job_name is None else job_name),
         ("account", plan.submission.account),
         ("partition", plan.submission.partition),
+        ("qos", plan.submission.qos),
         ("nodes", str(node_count)),
         cpu_directive,
         ("time", plan.submission.time_limit),

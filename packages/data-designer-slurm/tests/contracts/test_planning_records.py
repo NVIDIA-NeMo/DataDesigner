@@ -330,6 +330,7 @@ def test_inline_builder_validation_rederives_identity(
     [
         {"time_limit": "invalid"},
         {"comment": "bad\ncomment"},
+        {"qos": "gpu\n#SBATCH --exclusive"},
     ],
 )
 def test_resolved_submission_preserves_authored_validation(update: dict[str, object]) -> None:

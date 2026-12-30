@@ -23,9 +23,11 @@ from data_designer.slurm.state.errors import StateConflictError
 
 
 @pytest.mark.parametrize("memory", (None, "16G"))
+@pytest.mark.parametrize("image_build_qos", (None, "cpu-normal"))
 def test_collection_renderer_uses_plan_bound_native_python_and_no_gpu_directives(
     multi_node_plan: ResolvedSlurmRunPlan,
     memory: str | None,
+    image_build_qos: str | None,
 ) -> None:
     workspace_mount = ContainerMount(source="/workspace", target="/workspace", read_only=False)
     output_mount = ContainerMount(
@@ -34,7 +36,9 @@ def test_collection_renderer_uses_plan_bound_native_python_and_no_gpu_directives
         read_only=False,
     )
     mounts = (workspace_mount, output_mount)
-    profile = multi_node_plan.selected_profile.profile.model_copy(update={"container_mounts": list(mounts)})
+    profile = multi_node_plan.selected_profile.profile
+    image_build = profile.image_build.model_copy(update={"qos": image_build_qos})
+    profile = profile.model_copy(update={"container_mounts": list(mounts), "image_build": image_build})
     selection = multi_node_plan.selected_profile.model_copy(
         update={
             "profile": profile,
@@ -48,7 +52,8 @@ def test_collection_renderer_uses_plan_bound_native_python_and_no_gpu_directives
             )
         )
     )
-    plan = plan.model_copy(update={"submission": plan.submission.model_copy(update={"memory": memory})})
+    submission = plan.submission.model_copy(update={"memory": memory, "qos": "gpu-normal"})
+    plan = plan.model_copy(update={"submission": submission})
     destination = CollectionDestinationResolver().resolve(plan)
     collection = CollectionPlan(
         schema_version=1,
@@ -80,6 +85,8 @@ def test_collection_renderer_uses_plan_bound_native_python_and_no_gpu_directives
     assert f"#SBATCH --job-name={collection.submission_job_name}" in script
     assert "#SBATCH --partition=cpu" in script
     assert "#SBATCH --partition=batch" not in script
+    qos_directives = [line for line in script.splitlines() if line.startswith("#SBATCH --qos")]
+    assert qos_directives == ([] if image_build_qos is None else [f"#SBATCH --qos={image_build_qos}"])
     assert ("#SBATCH --mem=16G" in script) == (memory is not None)
     assert f"dd-collect-{plan.run_id}" not in script
     assert (
