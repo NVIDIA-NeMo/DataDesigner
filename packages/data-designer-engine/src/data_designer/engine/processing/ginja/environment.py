@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import re
 import threading
-from collections import ChainMap, OrderedDict
+from collections import OrderedDict
 from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from functools import partial, wraps
-from typing import Any
+from typing import Any, Self
 
 from jinja2 import Template, meta
 from jinja2 import nodes as j_nodes
@@ -128,8 +128,7 @@ class _CompiledTemplate:
     root_render_func: Callable[[Any], Any]
     blocks: dict[str, Callable[..., Any]]
     globals_ref: MutableMapping[str, Any]
-    tail_globals_len: int
-    base_globals: dict[str, Any]
+    globals_len: int
     globals_keys: set[str]
 
 
@@ -139,7 +138,6 @@ class _CachedTemplateSandboxEnvironment(ImmutableSandboxedEnvironment):
     _max_template_cache_size: int
     _template_cache: OrderedDict[str, _CompiledTemplate]
     _template_cache_lock: threading.Lock
-    _globals_maps: list[MutableMapping[str, Any]]
 
     def __init__(self, *, max_template_cache_size: int = DEFAULT_TEMPLATE_CACHE_SIZE, **kwargs: Any) -> None:
         if max_template_cache_size < 0:
@@ -148,17 +146,32 @@ class _CachedTemplateSandboxEnvironment(ImmutableSandboxedEnvironment):
         self._max_template_cache_size = max_template_cache_size
         self._template_cache = OrderedDict()
         self._template_cache_lock = threading.Lock()
-        self._globals_maps = self.globals.maps if isinstance(self.globals, ChainMap) else []
+
+    def overlay(
+        self,
+        *args: Any,
+        max_template_cache_size: int | None = None,
+        **kwargs: Any,
+    ) -> Self:
+        if max_template_cache_size is not None and max_template_cache_size < 0:
+            raise ValueError("max_template_cache_size must be non-negative.")
+        rv = super().overlay(*args, **kwargs)
+        rv._max_template_cache_size = (
+            self._max_template_cache_size if max_template_cache_size is None else max_template_cache_size
+        )
+        rv._template_cache = OrderedDict()
+        rv._template_cache_lock = threading.Lock()
+        if rv.globals is self.globals:
+            rv.globals = dict(self.globals)
+        return rv
 
     def _wrap_compiled_template(self, template: Template) -> _CompiledTemplate:
-        tail_globals_len = len(self.globals.maps[-1]) if isinstance(self.globals, ChainMap) else 0
         return _CompiledTemplate(
             template=template,
             root_render_func=template.root_render_func,
             blocks=dict(template.blocks),
             globals_ref=self.globals,
-            tail_globals_len=tail_globals_len,
-            base_globals=dict(self.globals),
+            globals_len=len(self.globals),
             globals_keys=set(self.globals),
         )
 
@@ -192,23 +205,14 @@ class _CachedTemplateSandboxEnvironment(ImmutableSandboxedEnvironment):
             return template.render(record)
 
         vars_dict = record if type(record) is dict else dict(record)
-        maps = self._globals_maps
-        if (
-            self.globals is compiled.globals_ref
-            and len(maps) == 2
-            and not maps[0]
-            and len(maps[1]) == compiled.tail_globals_len
-        ):
-            if keys_are_str:
-                parent = compiled.base_globals.copy()
-                parent.update(vars_dict)
-            else:
-                parent = dict(compiled.base_globals, **vars_dict)
-            ctx = self.context_class(self, parent, template.name, compiled.blocks, globals=template.globals)
-            ctx.globals_keys = compiled.globals_keys
+        if keys_are_str and type(self.globals) is dict:
+            parent = self.globals.copy()
+            parent.update(vars_dict)
         else:
             parent = dict(self.globals, **vars_dict)
-            ctx = self.context_class(self, parent, template.name, compiled.blocks, globals=template.globals)
+        ctx = self.context_class(self, parent, template.name, compiled.blocks, globals=template.globals)
+        if self.globals is compiled.globals_ref and len(self.globals) == compiled.globals_len:
+            ctx.globals_keys = compiled.globals_keys
         try:
             return self.concat(compiled.root_render_func(ctx))
         except Exception:

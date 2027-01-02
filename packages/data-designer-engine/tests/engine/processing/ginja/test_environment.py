@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ from data_designer.engine.processing.ginja.environment import (
     NativeJinjaSandboxEnvironment,
     UserTemplateSandboxEnvironment,
     WithJinja2UserTemplateRendering,
+    _CachedTemplateSandboxEnvironment,
     is_jinja_template,
     jsonpath_jinja_filter,
 )
@@ -486,7 +488,9 @@ def test_empty_dict_iterable_reported_as_culprit() -> None:
         lambda: NativeJinjaSandboxEnvironment(allowed_references=["a", "b"]),
     ],
 )
-def test_compiled_template_is_cached_per_environment(env_factory) -> None:
+def test_compiled_template_is_cached_per_environment(
+    env_factory: Callable[[], _CachedTemplateSandboxEnvironment],
+) -> None:
     env = env_factory()
     render = env.safe_render if isinstance(env, UserTemplateSandboxEnvironment) else env.render_template
     record = {"a": "hello", "b": 42}
@@ -509,7 +513,9 @@ def test_compiled_template_is_cached_per_environment(env_factory) -> None:
         lambda size: NativeJinjaSandboxEnvironment(allowed_references=["x"], max_template_cache_size=size),
     ],
 )
-def test_template_cache_is_bounded_lru(env_factory) -> None:
+def test_template_cache_is_bounded_lru(
+    env_factory: Callable[[int], _CachedTemplateSandboxEnvironment],
+) -> None:
     env = env_factory(2)
     render = env.safe_render if isinstance(env, UserTemplateSandboxEnvironment) else env.render_template
     record = {"x": 1}
@@ -543,7 +549,9 @@ def test_template_cache_is_bounded_lru(env_factory) -> None:
         lambda: NativeJinjaSandboxEnvironment(allowed_references=["x"], max_template_cache_size=0),
     ],
 )
-def test_template_cache_disabled_when_size_zero(env_factory) -> None:
+def test_template_cache_disabled_when_size_zero(
+    env_factory: Callable[[], _CachedTemplateSandboxEnvironment],
+) -> None:
     env = env_factory()
     render = env.safe_render if isinstance(env, UserTemplateSandboxEnvironment) else env.render_template
 
@@ -559,7 +567,7 @@ def test_template_cache_disabled_when_size_zero(env_factory) -> None:
     "env_cls",
     [UserTemplateSandboxEnvironment, NativeJinjaSandboxEnvironment],
 )
-def test_negative_template_cache_size_raises(env_cls) -> None:
+def test_negative_template_cache_size_raises(env_cls: type[_CachedTemplateSandboxEnvironment]) -> None:
     with pytest.raises(ValueError, match="non-negative"):
         env_cls(allowed_references=["x"], max_template_cache_size=-1)
 
@@ -576,6 +584,37 @@ def test_template_cache_is_scoped_to_each_environment() -> None:
 
     assert env_upper.safe_render("{{ x }}", {"x": "Hello"}) == "HELLO"
     assert env_lower.safe_render("{{ x }}", {"x": "Hello"}) == "hello"
+
+
+@pytest.mark.parametrize(
+    "env_cls",
+    [UserTemplateSandboxEnvironment, NativeJinjaSandboxEnvironment],
+)
+def test_overlay_environment_isolates_template_cache_and_globals(
+    env_cls: type[_CachedTemplateSandboxEnvironment],
+) -> None:
+    base = env_cls(
+        allowed_references=["x"],
+        finalize=lambda value: str(value).upper(),
+    )
+    overlay = base.overlay(
+        finalize=lambda value: str(value).lower(),
+        max_template_cache_size=4,
+    )
+    render_base = base.safe_render if isinstance(base, UserTemplateSandboxEnvironment) else base.render_template
+    render_overlay = (
+        overlay.safe_render if isinstance(overlay, UserTemplateSandboxEnvironment) else overlay.render_template
+    )
+
+    assert render_base("{{ x }}", {"x": "Hello"}) == "HELLO"
+    assert render_overlay("{{ x }}", {"x": "Hello"}) == "hello"
+    assert overlay._template_cache is not base._template_cache
+    assert overlay._template_cache_lock is not base._template_cache_lock
+    assert overlay._max_template_cache_size == 4
+
+    overlay.globals["overlay_only"] = "ok"
+    assert "overlay_only" not in base.globals
+    assert render_overlay("{{ overlay_only }}", {}, skip_template_validation=True) == "ok"
 
 
 def test_invalid_templates_are_not_cached() -> None:
@@ -642,7 +681,9 @@ def test_native_sandbox_rejects_non_string_record_keys() -> None:
         lambda: NativeJinjaSandboxEnvironment(allowed_references=["x"], max_template_cache_size=8),
     ],
 )
-def test_template_cache_thread_safety(env_factory) -> None:
+def test_template_cache_thread_safety(
+    env_factory: Callable[[], _CachedTemplateSandboxEnvironment],
+) -> None:
     env = env_factory()
     render = env.safe_render if isinstance(env, UserTemplateSandboxEnvironment) else env.render_template
     templates = [f"{{{{ x }}}} {i}" for i in range(16)]
