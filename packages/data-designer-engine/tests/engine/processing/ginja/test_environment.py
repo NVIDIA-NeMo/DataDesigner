@@ -1,11 +1,16 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
 import pytest
+from jinja2 import Environment as Jinja2Env
 
 from data_designer.config.run_config import JinjaRenderingEngine
 from data_designer.engine.processing.ginja.environment import (
     ALLOWED_JINJA_FILTERS,
+    DEFAULT_TEMPLATE_CACHE_SIZE,
     NativeJinjaSandboxEnvironment,
     UserTemplateSandboxEnvironment,
     WithJinja2UserTemplateRendering,
@@ -461,7 +466,7 @@ def test_empty_collection_iterable_reported_as_culprit():
     assert "items (resolved to empty collection)" in msg
 
 
-def test_empty_dict_iterable_reported_as_culprit():
+def test_empty_dict_iterable_reported_as_culprit() -> None:
     renderer = _make_secure_renderer(
         "{% for k in data %}{{ k }}{% endfor %}",
         dataset_variables=["data"],
@@ -472,3 +477,185 @@ def test_empty_dict_iterable_reported_as_culprit():
 
     msg = str(exc_info.value)
     assert "data (resolved to empty collection)" in msg
+
+
+@pytest.mark.parametrize(
+    "env_factory",
+    [
+        lambda: UserTemplateSandboxEnvironment(allowed_references=["a", "b"]),
+        lambda: NativeJinjaSandboxEnvironment(allowed_references=["a", "b"]),
+    ],
+)
+def test_compiled_template_is_cached_per_environment(env_factory) -> None:
+    env = env_factory()
+    render = env.safe_render if isinstance(env, UserTemplateSandboxEnvironment) else env.render_template
+    record = {"a": "hello", "b": 42}
+
+    with patch.object(Jinja2Env, "compile", autospec=True, side_effect=Jinja2Env.compile) as compile_spy:
+        for _ in range(25):
+            assert render("{{ a | upper }}-{{ b }}", record, skip_template_validation=True) == "HELLO-42"
+        for _ in range(25):
+            assert render("{{ a }}={{ b }}", record, skip_template_validation=True) == "hello=42"
+
+    assert compile_spy.call_count == 2
+    assert len(env._template_cache) == 2
+    assert len(env._template_cache) <= DEFAULT_TEMPLATE_CACHE_SIZE
+
+
+@pytest.mark.parametrize(
+    "env_factory",
+    [
+        lambda size: UserTemplateSandboxEnvironment(allowed_references=["x"], max_template_cache_size=size),
+        lambda size: NativeJinjaSandboxEnvironment(allowed_references=["x"], max_template_cache_size=size),
+    ],
+)
+def test_template_cache_is_bounded_lru(env_factory) -> None:
+    env = env_factory(2)
+    render = env.safe_render if isinstance(env, UserTemplateSandboxEnvironment) else env.render_template
+    record = {"x": 1}
+
+    with patch.object(Jinja2Env, "compile", autospec=True, side_effect=Jinja2Env.compile) as compile_spy:
+        assert render("{{ x }}", record, skip_template_validation=True) == "1"  # compiles t1 -> [t1]
+        assert render("a{{ x }}", record, skip_template_validation=True) == "a1"  # compiles t2 -> [t1, t2]
+        # Touch t1 so t2 becomes least-recently used -> [t2, t1]
+        assert render("{{ x }}", record, skip_template_validation=True) == "1"
+        assert compile_spy.call_count == 2
+
+        # Compiling t3 evicts t2 -> [t1, t3]
+        assert render("b{{ x }}", record, skip_template_validation=True) == "b1"
+        assert compile_spy.call_count == 3
+        assert len(env._template_cache) == 2
+
+        # t1 is still cached
+        assert render("{{ x }}", record, skip_template_validation=True) == "1"
+        assert compile_spy.call_count == 3
+
+        # t2 was evicted, so rendering it recompiles
+        assert render("a{{ x }}", record, skip_template_validation=True) == "a1"
+        assert compile_spy.call_count == 4
+        assert len(env._template_cache) == 2
+
+
+@pytest.mark.parametrize(
+    "env_factory",
+    [
+        lambda: UserTemplateSandboxEnvironment(allowed_references=["x"], max_template_cache_size=0),
+        lambda: NativeJinjaSandboxEnvironment(allowed_references=["x"], max_template_cache_size=0),
+    ],
+)
+def test_template_cache_disabled_when_size_zero(env_factory) -> None:
+    env = env_factory()
+    render = env.safe_render if isinstance(env, UserTemplateSandboxEnvironment) else env.render_template
+
+    with patch.object(Jinja2Env, "compile", autospec=True, side_effect=Jinja2Env.compile) as compile_spy:
+        assert render("{{ x }}", {"x": "ok"}, skip_template_validation=True) == "ok"
+        assert render("{{ x }}", {"x": "ok"}, skip_template_validation=True) == "ok"
+
+    assert compile_spy.call_count == 2
+    assert len(env._template_cache) == 0
+
+
+@pytest.mark.parametrize(
+    "env_cls",
+    [UserTemplateSandboxEnvironment, NativeJinjaSandboxEnvironment],
+)
+def test_negative_template_cache_size_raises(env_cls) -> None:
+    with pytest.raises(ValueError, match="non-negative"):
+        env_cls(allowed_references=["x"], max_template_cache_size=-1)
+
+
+def test_template_cache_is_scoped_to_each_environment() -> None:
+    env_upper = UserTemplateSandboxEnvironment(
+        allowed_references=["x"],
+        finalize=lambda value: str(value).upper(),
+    )
+    env_lower = UserTemplateSandboxEnvironment(
+        allowed_references=["x"],
+        finalize=lambda value: str(value).lower(),
+    )
+
+    assert env_upper.safe_render("{{ x }}", {"x": "Hello"}) == "HELLO"
+    assert env_lower.safe_render("{{ x }}", {"x": "Hello"}) == "hello"
+
+
+def test_invalid_templates_are_not_cached() -> None:
+    secure_env = UserTemplateSandboxEnvironment(allowed_references=["x"], max_template_cache_size=4)
+    with pytest.raises(UserTemplateUnsupportedFiltersError):
+        secure_env.safe_render("{{ x | nonexistent }}", {"x": "a"}, skip_template_validation=True)
+    assert len(secure_env._template_cache) == 0
+
+    native_env = NativeJinjaSandboxEnvironment(allowed_references=["x"], max_template_cache_size=4)
+    with pytest.raises(UserTemplateUnsupportedFiltersError):
+        native_env.render_template("{{ x | nonexistent }}", {"x": "a"}, skip_template_validation=True)
+    assert len(native_env._template_cache) == 0
+
+
+def test_cached_template_preserves_sandbox_validation() -> None:
+    env = UserTemplateSandboxEnvironment(allowed_references=["a"])
+    # Even if a template was rendered once with skip_template_validation=True,
+    # a subsequent call with skip_template_validation=False must still validate it.
+    assert env.safe_render("{{ b }}", {"b": 1}, skip_template_validation=True) == "1"
+    with pytest.raises(UserTemplateError, match="Unknown variable references"):
+        env.safe_render("{{ b }}", {"b": 1}, skip_template_validation=False)
+
+    # Updating allowed_references after a valid render must still be enforced.
+    assert env.safe_render("{{ a }}", {"a": 1}, skip_template_validation=False) == "1"
+    env.allowed_references = ["other"]
+    with pytest.raises(UserTemplateError, match="Unknown variable references"):
+        env.safe_render("{{ a }}", {"a": 1}, skip_template_validation=False)
+
+
+def test_native_sandbox_preserves_autoescape_set_block_and_globals_mutation() -> None:
+    env = NativeJinjaSandboxEnvironment(allowed_references=["text"])
+    tpl = "{% autoescape true %}{{ text }}{% endautoescape %}"
+
+    assert env.render_template(tpl, {"text": "<b>"}) == "&lt;b&gt;"
+    # autoescape must not leak to subsequent plain template renders on the same env.
+    assert env.render_template("{{ text }}", {"text": "<b>"}) == "<b>"
+
+    # {% set %}, {% block %}, and Jinja builtins like range() work on cached templates.
+    assert env.render_template("{% set v = text | upper %}{{ v }}", {"text": "hi"}) == "HI"
+    assert env.render_template("{% block body %}{{ text }}{% endblock %}", {"text": "ok"}) == "ok"
+    assert env.render_template("{% for i in range(2) %}{{ text }}{{ i }}{% endfor %}", {"text": "x"}) == "x0x1"
+
+    # Mutating env.globals after compilation is still visible to subsequent renders.
+    env.globals["custom_prefix"] = "PRE:"
+    assert env.render_template("{{ custom_prefix }}{{ text }}", {"text": "ok"}) == "PRE:ok"
+
+    # Replacing env.globals with a plain dict and mutating it in-place is also visible.
+    env.globals = {"custom_prefix": "V1:"}
+    assert env.render_template("{{ custom_prefix }}{{ text }}", {"text": "ok"}) == "V1:ok"
+    env.globals["custom_prefix"] = "V2:"
+    assert env.render_template("{{ custom_prefix }}{{ text }}", {"text": "ok"}) == "V2:ok"
+
+
+def test_native_sandbox_rejects_non_string_record_keys() -> None:
+    env = NativeJinjaSandboxEnvironment(allowed_references=["a"])
+    with pytest.raises(UserTemplateError, match="keywords must be strings"):
+        env.render_template("{{ a }}", {1: "x"}, skip_template_validation=True)
+
+
+@pytest.mark.parametrize(
+    "env_factory",
+    [
+        lambda: UserTemplateSandboxEnvironment(allowed_references=["x"], max_template_cache_size=8),
+        lambda: NativeJinjaSandboxEnvironment(allowed_references=["x"], max_template_cache_size=8),
+    ],
+)
+def test_template_cache_thread_safety(env_factory) -> None:
+    env = env_factory()
+    render = env.safe_render if isinstance(env, UserTemplateSandboxEnvironment) else env.render_template
+    templates = [f"{{{{ x }}}} {i}" for i in range(16)]
+
+    def worker(idx: int) -> None:
+        tpl_idx = idx % len(templates)
+        tpl = templates[tpl_idx]
+        for _ in range(20):
+            expected = f"val-{idx}-{tpl_idx} {tpl_idx}"
+            assert render(tpl, {"x": f"val-{idx}-{tpl_idx}"}, skip_template_validation=True) == expected
+            assert len(env._template_cache) <= 8
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(worker, i) for i in range(32)]
+        for future in futures:
+            future.result()

@@ -4,14 +4,16 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+import threading
+from collections import ChainMap, OrderedDict
+from collections.abc import Callable, MutableMapping
+from dataclasses import dataclass
 from functools import partial, wraps
 from typing import Any
 
-from jinja2 import meta
+from jinja2 import Template, meta
 from jinja2 import nodes as j_nodes
 from jinja2.exceptions import SecurityError, TemplateSyntaxError, UndefinedError
-from jinja2.nodes import Template
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from jsonpath_rust_bindings import Finder
 
@@ -35,6 +37,7 @@ from data_designer.engine.processing.ginja.record import sanitize_record
 MAX_RENDERED_LEN = 512_000
 MAX_AST_NODE_COUNT = 600
 MAX_AST_DEPTH = 10
+DEFAULT_TEMPLATE_CACHE_SIZE = 256
 ALLOWED_JINJA_FILTERS = [
     ## Jinja2 Builtin Filters
     "abs",
@@ -70,6 +73,10 @@ ALLOWED_JINJA_FILTERS = [
 USER_PROMPT_TEMPLATE_ERROR_MESSAGE = """\
 User provided prompt generation template is invalid.\
 """
+_BUILTIN_DESCRIPTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("<built-in method ", re.compile(r"<built-in method (.*?) of (.*?) object at 0x(.*?)>")),
+    ("<function ", re.compile(r"<function (.*?) at (.*?)>")),
+)
 UNSUPPORTED_AST_NODES = [
     j_nodes.Import,  # No {% include ... %}
     j_nodes.Macro,  # No {% macro ... %}
@@ -115,7 +122,101 @@ def is_jinja_template(user_template: str) -> bool:
     return False
 
 
-class UserTemplateSandboxEnvironment(ImmutableSandboxedEnvironment):
+@dataclass(frozen=True, slots=True)
+class _CompiledTemplate:
+    template: Template
+    root_render_func: Callable[[Any], Any]
+    blocks: dict[str, Callable[..., Any]]
+    globals_ref: MutableMapping[str, Any]
+    tail_globals_len: int
+    base_globals: dict[str, Any]
+    globals_keys: set[str]
+
+
+class _CachedTemplateSandboxEnvironment(ImmutableSandboxedEnvironment):
+    """Immutable sandboxed environment with a bounded, instance-scoped template cache."""
+
+    _max_template_cache_size: int
+    _template_cache: OrderedDict[str, _CompiledTemplate]
+    _template_cache_lock: threading.Lock
+    _globals_maps: list[MutableMapping[str, Any]]
+
+    def __init__(self, *, max_template_cache_size: int = DEFAULT_TEMPLATE_CACHE_SIZE, **kwargs: Any) -> None:
+        if max_template_cache_size < 0:
+            raise ValueError("max_template_cache_size must be non-negative.")
+        super().__init__(**kwargs)
+        self._max_template_cache_size = max_template_cache_size
+        self._template_cache = OrderedDict()
+        self._template_cache_lock = threading.Lock()
+        self._globals_maps = self.globals.maps if isinstance(self.globals, ChainMap) else []
+
+    def _wrap_compiled_template(self, template: Template) -> _CompiledTemplate:
+        tail_globals_len = len(self.globals.maps[-1]) if isinstance(self.globals, ChainMap) else 0
+        return _CompiledTemplate(
+            template=template,
+            root_render_func=template.root_render_func,
+            blocks=dict(template.blocks),
+            globals_ref=self.globals,
+            tail_globals_len=tail_globals_len,
+            base_globals=dict(self.globals),
+            globals_keys=set(self.globals),
+        )
+
+    def _compile_template(self, user_template: str) -> _CompiledTemplate:
+        if self._max_template_cache_size == 0:
+            return self._wrap_compiled_template(self.from_string(user_template))
+
+        with self._template_cache_lock:
+            cached = self._template_cache.get(user_template)
+            if cached is not None:
+                self._template_cache.move_to_end(user_template)
+                return cached
+
+        compiled = self._wrap_compiled_template(self.from_string(user_template))
+
+        with self._template_cache_lock:
+            existing = self._template_cache.get(user_template)
+            if existing is not None:
+                self._template_cache.move_to_end(user_template)
+                return existing
+            self._template_cache[user_template] = compiled
+            if len(self._template_cache) > self._max_template_cache_size:
+                self._template_cache.popitem(last=False)
+            return compiled
+
+    def _render_template(
+        self, compiled: _CompiledTemplate, record: dict[str, Any], *, keys_are_str: bool = False
+    ) -> str:
+        template = compiled.template
+        if type(template) is not Template or self.is_async or self.extensions:
+            return template.render(record)
+
+        vars_dict = record if type(record) is dict else dict(record)
+        maps = self._globals_maps
+        if (
+            self.globals is compiled.globals_ref
+            and len(maps) == 2
+            and not maps[0]
+            and len(maps[1]) == compiled.tail_globals_len
+        ):
+            if keys_are_str:
+                parent = compiled.base_globals.copy()
+                parent.update(vars_dict)
+            else:
+                parent = dict(compiled.base_globals, **vars_dict)
+            ctx = self.context_class(self, parent, template.name, compiled.blocks, globals=template.globals)
+            ctx.globals_keys = compiled.globals_keys
+        else:
+            parent = dict(self.globals, **vars_dict)
+            ctx = self.context_class(self, parent, template.name, compiled.blocks, globals=template.globals)
+        try:
+            return self.concat(compiled.root_render_func(ctx))
+        except Exception:
+            self.handle_exception()
+            raise
+
+
+class UserTemplateSandboxEnvironment(_CachedTemplateSandboxEnvironment):
     """Defines a robust environment for rendering Gretel's Jinja2 subset.
 
     The use of Jinja2 sandboxing is critical. We are taking Jinja2
@@ -311,13 +412,8 @@ class UserTemplateSandboxEnvironment(ImmutableSandboxedEnvironment):
         Further, if the user made a mistake, we'd rather error out
         rather than continue task processing, for instance.
         """
-        patterns = [
-            r"<built-in method (.*?) of (.*?) object at 0x(.*?)>",
-            r"<function (.*?) at (.*?)>",
-        ]
-        for pattern in patterns:
-            matches = re.search(pattern, rendered_text)
-            if bool(matches):
+        for literal_prefix, pattern in _BUILTIN_DESCRIPTION_PATTERNS:
+            if literal_prefix in rendered_text and pattern.search(rendered_text):
                 raise UserTemplateError("User template has uncalled __builtin__ method.")
 
     def _assert_rendered_text_not_empty(
@@ -393,8 +489,8 @@ class UserTemplateSandboxEnvironment(ImmutableSandboxedEnvironment):
         record = sanitize_record(record)
 
         try:
-            template = self.from_string(user_template)
-            rendered_text = template.render(record)
+            template = self._compile_template(user_template)
+            rendered_text = self._render_template(template, record, keys_are_str=True)
         except SecurityError:
             raise UserTemplateError("Non-permitted operations in Jinja template.")
         except OverflowError:
@@ -442,7 +538,7 @@ class UserTemplateSandboxEnvironment(ImmutableSandboxedEnvironment):
         return meta.find_undeclared_variables(ast)
 
 
-class NativeJinjaSandboxEnvironment(ImmutableSandboxedEnvironment):
+class NativeJinjaSandboxEnvironment(_CachedTemplateSandboxEnvironment):
     """Jinja2's built-in sandbox with Data Designer's reference whitelist."""
 
     allowed_references: list[str]
@@ -487,8 +583,8 @@ class NativeJinjaSandboxEnvironment(ImmutableSandboxedEnvironment):
             self.validate_template(user_template)
 
         try:
-            template = self.from_string(user_template)
-            return template.render(record)
+            template = self._compile_template(user_template)
+            return self._render_template(template, record)
         except SecurityError as exception:
             raise UserTemplateError("Non-permitted operations in Jinja template.") from exception
         except UndefinedError as exception:
