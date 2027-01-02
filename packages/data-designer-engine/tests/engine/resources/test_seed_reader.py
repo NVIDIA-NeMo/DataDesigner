@@ -24,6 +24,8 @@ from data_designer.config.seed_source import (
     LocalFileSeedSource,
 )
 from data_designer.config.seed_source_dataframe import DataFrameSeedSource
+from data_designer.config.utils.storage_encoding import encode_storage_table
+from data_designer.config.utils.storage_schema import JsonStoragePlan
 from data_designer.engine.resources.seed_reader import (
     AgentRolloutSeedReader,
     DataFrameSeedReader,
@@ -32,6 +34,7 @@ from data_designer.engine.resources.seed_reader import (
     FileSystemSeedReader,
     LocalFileSeedReader,
     LocalFileSystemProvider,
+    SeedReader,
     SeedReaderConfigError,
     SeedReaderError,
     SeedReaderFileSystemContext,
@@ -944,6 +947,120 @@ def test_local_file_seed_reader_uses_load_time_runtime_path_when_cwd_changes(
     assert source.path == "seed.parquet"
     assert reader.get_dataset_uri() == str((initial_root / "seed.parquet").resolve())
     assert list(df["value"]) == [1]
+
+
+def _read_all_batches(
+    reader: LocalFileSeedReader,
+    *,
+    batch_size: int,
+    index_range: IndexRange | None,
+    shuffle: bool,
+) -> lazy.pd.DataFrame:
+    batch_reader = reader.create_batch_reader(batch_size=batch_size, index_range=index_range, shuffle=shuffle)
+    frames = []
+    while True:
+        try:
+            frames.append(batch_reader.read_next_batch().to_pandas())
+        except StopIteration:
+            break
+    return lazy.pd.concat(frames, ignore_index=True)
+
+
+@pytest.mark.parametrize(
+    "relative_path",
+    [
+        "o'brien/seed.parquet",
+        "it''s/seed.parquet",
+        "'quoted'/seed.parquet",
+        "user's_seed.parquet",
+    ],
+    ids=["single-apostrophe-dir", "consecutive-apostrophes", "leading-trailing-quotes", "apostrophe-filename"],
+)
+def test_local_file_seed_reader_handles_single_quotes_in_path(tmp_path: Path, relative_path: str) -> None:
+    seed_path = tmp_path / relative_path
+    seed_path.parent.mkdir(parents=True, exist_ok=True)
+    expected = lazy.pd.DataFrame({"row_id": [0, 1, 2, 3, 4], "name": ["a", "b", "c", "d", "e"]})
+    expected.to_parquet(seed_path, index=False)
+
+    reader = LocalFileSeedReader()
+    reader.attach(LocalFileSeedSource(path=str(seed_path)), PlaintextResolver())
+
+    # get_dataset_uri() must keep returning the raw path for filesystem/glob consumers.
+    assert reader.get_dataset_uri() == str(seed_path.resolve())
+    assert reader.get_seed_dataset_size() == 5
+    assert reader.get_column_names() == ["row_id", "name"]
+
+    full_df = _read_all_batches(reader, batch_size=2, index_range=None, shuffle=False)
+    assert list(full_df["row_id"]) == [0, 1, 2, 3, 4]
+    assert list(full_df["name"]) == ["a", "b", "c", "d", "e"]
+
+    shuffled_full_df = _read_all_batches(reader, batch_size=3, index_range=None, shuffle=True)
+    assert sorted(shuffled_full_df["row_id"]) == [0, 1, 2, 3, 4]
+
+    ranged_df = _read_all_batches(reader, batch_size=2, index_range=IndexRange(start=1, end=3), shuffle=False)
+    assert list(ranged_df["row_id"]) == [1, 2, 3]
+    assert list(ranged_df["name"]) == ["b", "c", "d"]
+
+    shuffled_ranged_df = _read_all_batches(reader, batch_size=2, index_range=IndexRange(start=1, end=3), shuffle=True)
+    assert sorted(shuffled_ranged_df["row_id"]) == [1, 2, 3]
+
+
+def test_local_file_seed_reader_handles_single_quotes_in_wildcard_path(tmp_path: Path) -> None:
+    seed_dir = tmp_path / "o'brien" / "it''s"
+    seed_dir.mkdir(parents=True)
+    lazy.pd.DataFrame({"row_id": [0, 1], "label": ["x", "y"]}).to_parquet(seed_dir / "part_0.parquet", index=False)
+    lazy.pd.DataFrame({"row_id": [2, 3], "label": ["z", "w"]}).to_parquet(seed_dir / "part_1.parquet", index=False)
+
+    wildcard_path = str(seed_dir / "*.parquet")
+    reader = LocalFileSeedReader()
+    reader.attach(LocalFileSeedSource(path=wildcard_path), PlaintextResolver())
+
+    assert reader.get_dataset_uri() == str(seed_dir.resolve() / "*.parquet")
+    assert reader.get_seed_dataset_size() == 4
+    assert reader.get_column_names() == ["row_id", "label"]
+
+    full_df = _read_all_batches(reader, batch_size=2, index_range=None, shuffle=False)
+    assert sorted(full_df["row_id"]) == [0, 1, 2, 3]
+
+    ranged_df = _read_all_batches(reader, batch_size=2, index_range=IndexRange(start=1, end=2), shuffle=False)
+    assert len(ranged_df) == 2
+    assert set(ranged_df["row_id"]).issubset({0, 1, 2, 3})
+    assert len(set(ranged_df["row_id"])) == 2
+
+
+def test_local_file_seed_reader_single_quote_preserves_storage_plan(tmp_path: Path) -> None:
+    seed_path = tmp_path / "o'brien" / "mixed.parquet"
+    seed_path.parent.mkdir(parents=True)
+    plan = JsonStoragePlan(columns={"payload": [[]]})
+    frame = lazy.pd.DataFrame({"row_id": [0, 1], "payload": [{"a": 1}, {"a": "two"}]})
+    # Storage-plan discovery reads the raw get_dataset_uri() path via Path/glob before DuckDB queries run.
+    lazy.pq.write_table(encode_storage_table(frame, plan), seed_path)
+
+    reader = LocalFileSeedReader()
+    reader.attach(LocalFileSeedSource(path=str(seed_path)), PlaintextResolver())
+
+    assert reader.get_dataset_uri() == str(seed_path.resolve())
+    assert reader.get_storage_plan() == plan
+    assert reader.get_seed_dataset_size() == 2
+    batch_df = _read_all_batches(reader, batch_size=2, index_range=None, shuffle=False)
+    assert batch_df["payload"].tolist() == [{"a": 1}, {"a": "two"}]
+
+
+def test_build_dataset_read_query_escapes_single_quotes() -> None:
+    uri = "/tmp/o'brien/it''s/'quoted'.parquet"
+    escaped = "/tmp/o''brien/it''''s/''quoted''.parquet"
+
+    full_query = SeedReader.build_dataset_read_query(dataset_uri=uri, index_range=None, shuffle=False)
+    assert full_query == f"SELECT * FROM '{escaped}'"
+
+    ranged_query = SeedReader.build_dataset_read_query(
+        dataset_uri=uri,
+        index_range=IndexRange(start=2, end=4),
+        shuffle=True,
+    )
+    assert f"FROM '{escaped}'" in ranged_query
+    assert "LIMIT 3 OFFSET 2" in ranged_query
+    assert ranged_query.endswith(" ORDER BY RANDOM()")
 
 
 def test_directory_seed_reader_uses_read_time_runtime_path_when_cwd_changes(

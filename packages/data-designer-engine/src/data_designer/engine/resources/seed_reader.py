@@ -336,7 +336,7 @@ class SeedReader(ABC, Generic[SourceT]):
     def get_seed_dataset_size(self) -> int:
         self._ensure_attached()
         conn = self._get_duckdb_connection()
-        return conn.execute(f"SELECT COUNT(*) FROM '{self.get_dataset_uri()}'").fetchone()[0]
+        return conn.execute(f"SELECT COUNT(*) FROM {_quote_sql_string_literal(self.get_dataset_uri())}").fetchone()[0]
 
     def create_batch_reader(
         self,
@@ -387,7 +387,7 @@ class SeedReader(ABC, Generic[SourceT]):
         """Returns the seed dataset's column names"""
         self._ensure_attached()
         conn = self._get_duckdb_connection()
-        describe_query = f"DESCRIBE SELECT * FROM '{self.get_dataset_uri()}'"
+        describe_query = f"DESCRIBE SELECT * FROM {_quote_sql_string_literal(self.get_dataset_uri())}"
         column_descriptions = conn.execute(describe_query).fetchall()
         return [col[0] for col in column_descriptions]
 
@@ -410,18 +410,19 @@ class SeedReader(ABC, Generic[SourceT]):
         index_range: IndexRange | None,
         shuffle: bool,
     ) -> str:
+        quoted_uri = _quote_sql_string_literal(dataset_uri)
         shuffle_query = " ORDER BY RANDOM()" if shuffle else ""
 
         if index_range is not None:
             offset_value = index_range.start
             limit_value = index_range.end - index_range.start + 1
             read_query = f"""
-                SELECT * FROM '{dataset_uri}'
+                SELECT * FROM {quoted_uri}
                 LIMIT {limit_value} OFFSET {offset_value}
             """
             return f"SELECT * FROM ({read_query}){shuffle_query}"
 
-        return f"SELECT * FROM '{dataset_uri}'{shuffle_query}"
+        return f"SELECT * FROM {quoted_uri}{shuffle_query}"
 
     def get_seed_type(self) -> str:
         """Return the seed_type of the source class this reader is generic over."""
@@ -866,6 +867,11 @@ def _build_metadata_record(
         "relative_path": relative_path,
         "file_name": PurePosixPath(relative_path).name,
     }
+
+
+def _quote_sql_string_literal(value: str) -> str:
+    # DuckDB escapes single quotes inside standard SQL string literals by doubling them.
+    return "'" + value.replace("'", "''") + "'"
 
 
 def _normalize_relative_path(path: str) -> str:
